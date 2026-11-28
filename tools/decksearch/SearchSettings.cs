@@ -22,6 +22,7 @@ internal sealed record SearchSettings
     public int PolicyTrainingPairs { get; init; } = 8;
     public int SimulationBudget { get; init; } = 8;
     public bool? UseOmega { get; init; }
+    public string ConstructionMethod { get; init; } = "surrogate";
     public AiSettings[] Ais { get; init; } = Array.Empty<AiSettings>();
 
     internal static JsonSerializerOptions JsonOptions { get; } = new()
@@ -35,6 +36,8 @@ internal sealed record SearchSettings
 
     internal void Validate()
     {
+        if (ConstructionMethod is not ("surrogate" or "random" or "single-swap" or "map-elites"))
+            throw new ArgumentException("constructionMethod must be surrogate, random, single-swap, or map-elites.");
         if (Workers < 1 || Generations < 1 || PopulationPerAi < 2
             || SurvivorsPerAi < 1 || SurvivorsPerAi >= PopulationPerAi
             || OpponentsPerAi < 1 || ScreeningPairs < 1 || FinalPairs < 1 || MaxDecisions < 1
@@ -51,7 +54,7 @@ internal sealed record SearchSettings
     internal bool ShouldUseOmega(string gameRoot)
     {
         if (UseOmega.HasValue) return UseOmega.Value;
-        string rnetPath = Path.Combine(gameRoot, "tools", "decksearch", "models", "sv2_01_omega.rnet");
+        var (_, rnetPath) = Omega.OmegaModelRegistry.Resolve(gameRoot);
         // 不仅要「文件存在」，还要「当前代码读得懂」：格式升级或特征扩维后，
         // 旧 .rnet 存在也不再是可用的 Omega 权重，此时应回落到对照基线，
         // 而不是让整个流程在推理阶段抛异常。

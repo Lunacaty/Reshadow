@@ -97,7 +97,9 @@ internal sealed record OmegaMetaReport(
     double[][] PayoffMatrix,
     string[] MatrixLabels,
     IReadOnlyList<CardAblationEntry> ChampionCardAblation,
-    IReadOnlyList<EcologyRoundSnapshot> RoundHistory = null);
+    IReadOnlyList<EcologyRoundSnapshot> RoundHistory = null,
+    string ConstructionMethod = null,
+    string WeightsSha256 = null);
 
 internal sealed record RatedArchetypeEntry(
     string Id,
@@ -350,21 +352,20 @@ internal static class OmegaEcologyLab
             gameRoot,
             settings,
             metaGenerations,
-            allowCheckpointResume: true,
+            allowCheckpointResume: Environment.GetEnvironmentVariable("OMEGA_RESUME_ECOLOGY") == "1",
             onLog: msg => ProgressDocLogger.Log(Directory.GetParent(gameRoot)!.FullName, msg),
             onProgress: null,
             onSample: null,
             cancellation: CancellationToken.None);
 
-        string outMetaPath = Path.Combine(gameRoot, "tools", "decksearch", "sv2-01-ecology.result.json");
-        File.WriteAllText(outMetaPath, JsonSerializer.Serialize(omegaReport, SearchSettings.JsonOptions));
-
-        string samplePath = Path.Combine(gameRoot, "tools", "decksearch", "sv2-01-ecology.sample.json");
-        File.WriteAllText(samplePath, JsonSerializer.Serialize(sampleReplay, SearchSettings.JsonOptions));
+        string reportDir = OmegaResearchRun.CreateRunDirectory(gameRoot, "ecology");
+        string outMetaPath = Path.Combine(reportDir, "ecology-report.json");
+        OmegaResearchRun.WriteJson(outMetaPath, omegaReport);
+        OmegaResearchRun.WriteJson(Path.Combine(reportDir, "sample-replay.json"), sampleReplay);
 
         WritePublishedDashboardRun(gameRoot, settings, omegaReport, compatReport, sampleReplay);
         if (verbose)
-            Console.WriteLine($"[Stage 6&7 完成] 28 流派生态报告已落盘：{outMetaPath}");
+            ProgressDocLogger.Log("", $"[Stage 6&7 完成] 28 流派生态报告已落盘：{outMetaPath}");
         return omegaReport;
     }
 
@@ -428,11 +429,16 @@ internal static class OmegaEcologyLab
     {
         var sw = Stopwatch.StartNew();
         string repoRoot = Directory.GetParent(gameRoot)!.FullName;
-        string workDir = Path.Combine(gameRoot, ".omega-work");
+        string workDir = allowCheckpointResume ? Path.Combine(gameRoot, ".omega-work")
+            : OmegaResearchRun.CreateRunDirectory(gameRoot, "ecology");
         Directory.CreateDirectory(workDir);
-        string modelsDir = Path.Combine(gameRoot, "tools", "decksearch", "models");
-        string ckptModelPath = Path.Combine(modelsDir, "sv2_01_omega.pt");
-        string rnetPath = Path.Combine(modelsDir, "sv2_01_omega.rnet");
+        var (ckptModelPath, rnetPath) = OmegaModelRegistry.Resolve(gameRoot);
+        string explicitWeights = Environment.GetEnvironmentVariable("OMEGA_ECOLOGY_WEIGHTS");
+        if (!string.IsNullOrWhiteSpace(explicitWeights))
+        {
+            rnetPath = Path.GetFullPath(explicitWeights);
+            ckptModelPath = Path.ChangeExtension(rnetPath, ".pt");
+        }
         if (!File.Exists(rnetPath))
             throw new FileNotFoundException("未找到训练完成的 sv2_01_omega.rnet，请先运行 --train-omega。", rnetPath);
 
@@ -467,8 +473,7 @@ internal static class OmegaEcologyLab
         string astBankPath = isCanonicalSv201
             ? Path.Combine(workDir, "sv2_01_ast_bank.json")
             : Path.Combine(workDir, $"ast_bank_{poolSig}.json");
-        if (!File.Exists(astBankPath) || !isCanonicalSv201)
-            encoder.SaveAstBankJson(astBankPath);
+        encoder.SaveAstBankJson(astBankPath);
 
         using var inferencer = ManagedCudaInferencer.CreateBestAvailable(
             repoRoot, astBankPath, ckptModelPath, rnetPath, encoder.NumCards, preferCuda: true, encoder: encoder, cancellation: cancellation);
@@ -484,6 +489,8 @@ internal static class OmegaEcologyLab
             ai => ai.Id,
             ai => new SynergyDeckGenerator(masterPool, masterView, ai, encoder.SemanticProfiles),
             StringComparer.OrdinalIgnoreCase);
+        var factories = settings.ConstructionMethod == "surrogate" ? null
+            : profiles.ToDictionary(ai => ai.Id, ai => new DeckFactory(masterPool, masterView, ai));
 
         var rng = new Random(settings.Seed);
         var elites = new List<ArchetypeSlot>(profiles.Length * FourNiches.Length);
@@ -520,7 +527,13 @@ internal static class OmegaEcologyLab
         int startGen = 1;
         var surrogateGenReports = new List<JsonElement>();
         var roundSnapshots = new List<EcologyRoundSnapshot>();
-        string ckptFile = Path.Combine(workDir, "omega_meta_ckpt_v3.json");
+        string weightsHash = OmegaResearchRun.HashFile(rnetPath);
+        var runIdentity = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            settings, weightsHash, astHash = OmegaResearchRun.HashFile(astBankPath)
+        }, SearchSettings.JsonOptions);
+        string runKey = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(runIdentity))[..16];
+        string ckptFile = Path.Combine(workDir, $"omega_meta_ckpt_{runKey}.json");
 
         var validMasterPacks = masterPool.EnabledPackIds
             .Where(p => !p.StartsWith("testset", StringComparison.OrdinalIgnoreCase))
@@ -621,29 +634,33 @@ internal static class OmegaEcologyLab
             string topClanSummary = string.Join(" | ", eq.ClanShares.OrderByDescending(kv => kv.Value).Take(3).Select(kv => $"{kv.Key}:{kv.Value:P1}"));
             onLog?.Invoke($"[Stage 6 Gen-{genIdx}] 当前均衡前三职业：{topClanSummary} (NashConv={eq.EpsilonFloorNashConv:E2}, Hodge循环度={eq.Hodge.CyclicRpsRatio:P1})");
 
-            string reqJson = Path.Combine(workDir, $"cmamae_req_g{genIdx}.json");
-            string outJson = Path.Combine(workDir, $"cmamae_out_g{genIdx}.json");
-            ExportSurrogateRequest(reqJson, elites, eq, pairCache, allObservedDecks, generators, profiles, encoder, masterPool, sharedProfiles);
+            JsonElement proposedProp = default;
+            if (settings.ConstructionMethod == "surrogate")
+            {
+                string reqJson = Path.Combine(workDir, $"cmamae_req_g{genIdx}.json");
+                string outJson = Path.Combine(workDir, $"cmamae_out_g{genIdx}.json");
+                ExportSurrogateRequest(reqJson, elites, eq, pairCache, allObservedDecks, generators, profiles, encoder, masterPool, sharedProfiles);
 
-            Stage3SelfTest.RunPython([
-                surrogatePy,
-                "--ast-bank", astBankPath,
-                "--request-json", reqJson,
-                "--out-json", outJson,
-                "--epochs", "36",
-                "--cma-pop", cmaPop.ToString(),
-                "--cma-iters", "28",
-                "--challengers-per-clan", challengersPerGroup.ToString(),
-                "--seed", (20260500 + genIdx).ToString()
-            ], cancellation);
+                Stage3SelfTest.RunPython([
+                    surrogatePy,
+                    "--ast-bank", astBankPath,
+                    "--request-json", reqJson,
+                    "--out-json", outJson,
+                    "--epochs", "36",
+                    "--cma-pop", cmaPop.ToString(),
+                    "--cma-iters", "28",
+                    "--challengers-per-clan", challengersPerGroup.ToString(),
+                    "--seed", (20260500 + genIdx).ToString()
+                ], cancellation);
 
-            var surDoc = JsonDocument.Parse(File.ReadAllText(outJson)).RootElement.Clone();
-            surrogateGenReports.Add(surDoc);
-            int vEvals = surDoc.GetProperty("virtualDecksEvaluated").GetInt32();
-            double tau = surDoc.GetProperty("kendallTau").GetDouble();
-            onLog?.Invoke($"[Stage 6 Gen-{genIdx}] CMA-MAE 完成 {vEvals} 套虚拟构筑代理寻优 (留出集 Kendall tau={tau:F2})，进入 Sequential Halving 真实引擎复核...");
+                var surDoc = JsonDocument.Parse(File.ReadAllText(outJson)).RootElement.Clone();
+                surrogateGenReports.Add(surDoc);
+                int vEvals = surDoc.GetProperty("virtualDecksEvaluated").GetInt32();
+                double tau = surDoc.GetProperty("kendallTau").GetDouble();
+                onLog?.Invoke($"[Stage 6 Gen-{genIdx}] CMA-MAE 完成 {vEvals} 套虚拟构筑代理寻优 (留出集 Kendall tau={tau:F2})，进入 Sequential Halving 真实引擎复核...");
 
-            var proposedProp = surDoc.GetProperty("proposedByClan");
+                proposedProp = surDoc.GetProperty("proposedByClan");
+            }
             var metaPanel = elites
                 .OrderByDescending(e => eq.ArchetypeShares[e.Id])
                 .Take(panelSize)
@@ -656,6 +673,29 @@ internal static class OmegaEcologyLab
                 challengersByGroup[gIdx] = new List<Candidate>();
                 var ai = profiles[gIdx];
                 var gen = generators[ai.Id];
+                if (factories != null)
+                {
+                    var incumbents = elites.Where(e => e.Candidate.Ai.Id == ai.Id).ToArray();
+                    var factory = factories[ai.Id];
+                    var seen = incumbents.Select(e => e.Candidate.Key).ToHashSet();
+                    var proposals = challengersByGroup[gIdx];
+                    for (int trial = 0; proposals.Count < challengersPerGroup && trial < 64 * challengersPerGroup; trial++)
+                    {
+                        var parent = settings.ConstructionMethod == "single-swap"
+                            ? incumbents.MaxBy(e => eq.ExpectedMetaWinRates[e.Id]).Candidate
+                            : incumbents[trial % incumbents.Length].Candidate;
+                        var proposal = settings.ConstructionMethod switch
+                        {
+                            "single-swap" => factory.ProposeSingleSwap(rng, parent),
+                            "map-elites" => factory.Propose(rng, parent),
+                            _ => factory.Propose(rng, null)
+                        };
+                        if (proposal == null || !seen.Add(proposal.Key)) continue;
+                        proposals.Add(proposal);
+                        allObservedDecks[proposal.Key] = proposal;
+                    }
+                    continue;
+                }
                 if (!proposedProp.TryGetProperty(ai.Id, out var arr) || arr.GetArrayLength() == 0) continue;
                 foreach (var item in arr.EnumerateArray())
                 {
@@ -899,7 +939,9 @@ internal static class OmegaEcologyLab
             jaggedMat,
             orderedMatrixSlots.Select(e => e.Id).ToArray(),
             ablations,
-            roundSnapshots);
+            roundSnapshots,
+            settings.ConstructionMethod,
+            weightsHash);
 
         var compatReport = BuildCompatDashboardReport(
             gameRoot, masterPool, settings, omegaReport, elites, pairCache, holdoutIntervals, isCanonicalSv201);
@@ -909,7 +951,7 @@ internal static class OmegaEcologyLab
             try { File.Delete(ckptFile); } catch { }
         }
 
-        onLog?.Invoke($"[Stage 6 PASS] 第一弹 100% 零先验 72/28 生态实证完成！累计 {totalGames} 局，无效对局对 {invalidPairs}，NashConv={eq72.EpsilonFloorNashConv:E2}，耗时 {omegaReport.ElapsedSeconds:F1}s。");
+        onLog?.Invoke($"[Stage 6] {settings.ConstructionMethod} 完成，{activeClans.Length} 个职业，{totalGames} 局，无效对子 {invalidPairs}，有限矩阵响应差 {eq72.EpsilonFloorNashConv:E2}，耗时 {omegaReport.ElapsedSeconds:F1}s。");
         return (omegaReport, compatReport, sampleReplay);
     }
 

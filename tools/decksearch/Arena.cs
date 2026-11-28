@@ -111,6 +111,7 @@ internal sealed class Arena(CardPoolRuntime runtime, int maxDecisions)
     /// </summary>
     internal static List<PlayerAction> SmartLegalActions(MatchRunner runner)
     {
+        using var timing = Omega.OmegaTiming.Begin("legal-actions");
         var actions = runner.GetLegalActions();
         var fuseGroups = actions.Where(x => x.Kind == PlayerActionKind.FuseCards).GroupBy(x => x.Subject).ToArray();
         foreach (var group in fuseGroups)
@@ -133,6 +134,7 @@ internal sealed class Arena(CardPoolRuntime runtime, int maxDecisions)
         if (actions.Count > Omega.OmegaEncoder.MaxActions)
         {
             int maxAct = Omega.OmegaEncoder.MaxActions;
+            Omega.OmegaTiming.Count("pruned-legal-actions", actions.Count - maxAct);
             actions = actions
                 .OrderBy(a => a.Kind switch
                 {

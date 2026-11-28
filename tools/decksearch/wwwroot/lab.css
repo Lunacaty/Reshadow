@@ -248,6 +248,7 @@ dialog::backdrop { background: #08050fbd; }
 }
 .gate-list li.pass { border-left: 3px solid #3f9b6d; }
 .gate-list li.fail { border-left: 3px solid #b85450; }
+.gate-list li.pending { border-left: 3px solid #b58a38; }
 .artifact-list li { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; opacity: .88; }
 
 .log-tail {

@@ -126,12 +126,30 @@ public sealed partial class BattleState
         // 会直接拿对手真实的暗牌手牌与牌库洗牌，突破战争迷雾隔离。
         // 只有调用方真的传 null（无信念可用，例如不带模型的确定性推演）才允许退回纯洗牌。
         if (opponentDeckPosterior != null)
+        {
             SampleOpponentFromBelief(clone, foe, opponentDeckPosterior, opponentSlotBeliefs, clone.Rng);
+            SampleUnrevealedExArea(clone, foe);
+        }
         else
             DeterminizeShuffleOpponent(clone, foe, clone.Rng, opponentSlotBeliefs);
         ReconcileOpponentHiddenHistory(clone, foe);
 
         return clone;
+    }
+
+    private static void SampleUnrevealedExArea(BattleState clone, PlayerState foe)
+    {
+        if (!foe.ExArea.Any(e => !e.IsRevealed)) return;
+        string clan = foe.Leader?.Def?.Clan.Name;
+        var candidates = clone._cardPool.Values
+            .Where(c => c.Kind is CardKind.Follower or CardKind.Spell or CardKind.Amulet)
+            .Where(c => string.IsNullOrEmpty(clan) || !c.Clan.IsValid || c.Clan.Name == "中立" || c.Clan.Name == clan)
+            .OrderBy(c => c.CardId).ToArray();
+        if (candidates.Length == 0)
+            throw new InvalidOperationException("Cannot sample an unrevealed extra-area card without public candidates.");
+        foreach (var entity in foe.ExArea)
+            if (!entity.IsRevealed)
+                RebindHiddenEntity(clone, entity, candidates[clone.Rng.Next(candidates.Length)], ZoneRef.ExArea, 0);
     }
 
     private static void StripOpponentHiddenFuseMaterials(BattleState clone, PlayerState foe)
@@ -519,10 +537,9 @@ public sealed partial class BattleState
                     sampledDefs[replaceIdx--] = faithDef;
                 }
 
-                // 极端微型测试夹具（全卡池总容量 < 未知张数）下仅复用原未知实体自身定义兜底
-                var fallbackEntities = preRepUnknownEntities.Count > 0 ? preRepUnknownEntities : postRepUnknownEntities;
+                // A sparse pool can require synthetic copies, but must never recover a real hidden identity.
                 for (int fallbackIdx = 0; sampledDefs.Count < totalNormalNeeded; fallbackIdx++)
-                    sampledDefs.Add(fallbackEntities[fallbackIdx % fallbackEntities.Count].Def ?? ticketPool[fallbackIdx % ticketPool.Count].Card);
+                    sampledDefs.Add(ticketPool[fallbackIdx % ticketPool.Count].Card);
             }
         }
 
@@ -633,7 +650,8 @@ public sealed partial class BattleState
                 && !string.Equals(cClan, foeClan, StringComparison.OrdinalIgnoreCase)) continue;
             pool.Add(c);
         }
-        if (pool.Count == 0) return;   // 连职业卡池都拿不到：保持原样，交给调用方的自测兜底
+        if (pool.Count == 0)
+            throw new InvalidOperationException("Cannot sample an opponent world without public card candidates.");
 
         // 公开区已消耗的拷贝数：与 SampleOpponentFromBelief 同口径，
         // 用于把「有放回均匀抽样」换成「带单卡上限的无放回签池」。
@@ -660,9 +678,11 @@ public sealed partial class BattleState
             if (h.IsRevealed) RecordObserved(h.EntityId, h.OriginalDef ?? h.Def);
             else untrackedHandIds.Add(h.EntityId);
         }
-        foreach (var z in new[] { foe.Board, foe.Cemetery, foe.Banished, foe.CrestArea, foe.ExArea })
+        foreach (var z in new[] { foe.Board, foe.Cemetery, foe.Banished, foe.CrestArea })
             foreach (var e in z)
                 if (e != null) RecordObserved(e.EntityId, e.OriginalDef ?? e.Def);
+        foreach (var e in foe.ExArea)
+            if (e is { IsRevealed: true }) RecordObserved(e.EntityId, e.OriginalDef ?? e.Def);
         foreach (var snap in foe.PlayedSnapshotsThisMatch)
             if (snap != null && !untrackedHandIds.Contains(snap.EntityId))
             {
@@ -702,15 +722,7 @@ public sealed partial class BattleState
         // 包括战场与已打出快照，并考虑变形前的 OriginalDef ——
         // 漏掉任何一处都会把「已经现身但被变形/上场」的信仰卡又塞一遍。
         var pendingFaith = activeFaithCardIds
-            .Where(fid =>
-            {
-                bool Seen(IEnumerable<RuntimeEntity> zone) => zone.Any(x =>
-                    x != null && ((x.OriginalDef ?? x.Def)?.CardId == fid || x.Def?.CardId == fid));
-                if (Seen(foe.Hand) || Seen(foe.Board) || Seen(foe.Cemetery) || Seen(foe.Banished)) return false;
-                if (foe.PlayedSnapshotsThisMatch.Any(s => s != null
-                        && (s.CardId == fid || s.BaseCardId == fid))) return false;
-                return true;
-            })
+            .Where(fid => observedCopies.GetValueOrDefault(fid) == 0)
             .Select(fid => clone.CardDefOf(fid))
             .Where(d => d != null)
             .ToList();

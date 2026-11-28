@@ -104,6 +104,22 @@ internal sealed class DeckFactory
         return Validate(counts);
     }
 
+    internal Candidate ProposeSingleSwap(Random rng, Candidate parent)
+    {
+        var counts = parent.Deck.Cards.ToDictionary(x => x.cardId, x => x.count);
+        var previous = new Dictionary<int, int>(counts);
+        if (!RemoveOne(counts, rng)) return null;
+        var choices = _eligible.Where(card =>
+        {
+            int copies = counts.GetValueOrDefault(card.CardId);
+            return copies == previous.GetValueOrDefault(card.CardId) && copies < _copyLimits[card.CardId];
+        }).ToArray();
+        if (choices.Length == 0) return null;
+        int id = choices[rng.Next(choices.Length)].CardId;
+        counts[id] = counts.GetValueOrDefault(id) + 1;
+        return Validate(counts);
+    }
+
     private Candidate Validate(Dictionary<int, int> counts)
     {
         var deck = MakeDeck(counts);

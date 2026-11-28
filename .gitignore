@@ -70,6 +70,7 @@ build/
 # 超参与门禁结果记录在 models/sv2_01_training_ablation.json 与 docs/ 中。
 /tools/decksearch/models/*.pt
 /tools/decksearch/models/*.rnet
+/tools/decksearch/models/omega-active.json
 !models/*.json
 /tools/decksearch/models/adapted_*
 

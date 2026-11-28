@@ -9,6 +9,20 @@ internal static class Program
         try
         {
             if (args.Length > 0 && args[0] == "--web") return Dashboard.Start(args[1..]);
+            if (args is ["--omega-contract-test"])
+                return Omega.OmegaContractChecks.Run();
+            if (args is ["--omega-promote", var candidateManifest, var evaluationReport])
+                return Omega.OmegaModelRegistry.Promote(candidateManifest, evaluationReport);
+            if (args.Length is >= 1 and <= 7 && args[0] == "--omega-baseline")
+                return Omega.OmegaResearchRun.Run(args.ElementAtOrDefault(1) ?? "all",
+                    args.Length > 2 ? int.Parse(args[2]) : 32, args.Length > 3 ? int.Parse(args[3]) : 0,
+                    args.Length > 4 ? int.Parse(args[4]) : Math.Clamp(Environment.ProcessorCount, 1, 12),
+                    args.Length > 5 ? int.Parse(args[5]) : 20261128, args.ElementAtOrDefault(6));
+            if (args is ["--omega-transfer", var transferPanel, var candidateWeights, var referenceWeights])
+                return Omega.OmegaTransferStudy.Run(transferPanel, candidateWeights, referenceWeights);
+            if (args.Length is 7 or 8 && args[0] == "--omega-population")
+                return Omega.OmegaPopulationStudy.Run(Path.GetFullPath(args[1]), int.Parse(args[2]), int.Parse(args[3]),
+                    int.Parse(args[4]), int.Parse(args[5]), int.Parse(args[6]), args.Length == 8 ? int.Parse(args[7]) : 25);
             if (args is ["--self-test"])
             {
                 SelfTest.Run();
@@ -27,16 +41,15 @@ internal static class Program
                 // 走统一入口而不是直接 new NativeSimdInferencer(旧路径)：
                 // 该入口会先校验 RNET 魔数/维度契约/卡序，必要时从 .pt 重新导出适配权重。
                 // 直接读旧 .rnet 会在格式升级后抛异常，或在维度变更时静默读错权重。
-                string modelsDir = Path.Combine(gameRoot, "tools", "decksearch", "models");
+                var (checkpoint, weightsPath) = Omega.OmegaModelRegistry.Resolve(gameRoot);
                 string workDir = Path.Combine(gameRoot, ".omega-work");
                 Directory.CreateDirectory(workDir);
                 string astBank = Path.Combine(workDir, "sv2_01_ast_bank.json");
                 enc.SaveAstBankJson(astBank);
                 using var inf = Omega.ManagedCudaInferencer.CreateBestAvailable(
                     Directory.GetParent(gameRoot)!.FullName, astBank,
-                    Path.Combine(modelsDir, "sv2_01_omega.pt"),
-                    Path.Combine(modelsDir, "sv2_01_omega.rnet"),
-                    enc.NumCards, preferCuda: false, encoder: enc);
+                    checkpoint, weightsPath,
+                    enc.NumCards, preferCuda: true, encoder: enc);
                 var res = TacticalBenchmarkSuite.EvaluateAll(pool,
                     (rt, d) => new Omega.GumbelSearchPilot(rt, enc, inf, d, simulationBudget: 16, enableExactLethalVerifier: true),
                     verbose: true);
@@ -54,9 +67,9 @@ internal static class Program
                 Omega.OmegaTrainingPipeline.RunFullCurriculum(verbose: true);
                 return 0;
             }
-            if (args is ["--refine-v6"])
+            if (args.Length is 1 or 2 && args[0] == "--refine-v6")
             {
-                Omega.OmegaTrainingPipeline.RunCleanStage5Refinement(verbose: true);
+                Omega.OmegaTrainingPipeline.RunCleanStage5Refinement(args.ElementAtOrDefault(1), verbose: true);
                 return 0;
             }
             if (args.Length >= 1 && args[0] == "--verify-and-meta")
@@ -76,6 +89,9 @@ internal static class Program
                 Console.Error.WriteLine("用法：DeckSearch <配置.json> [结果.json]");
                 Console.Error.WriteLine("自测：DeckSearch --self-test | --stage3-test | --puzzle-test | --puzzle-omega");
                 Console.Error.WriteLine("训练：DeckSearch --train-omega | --refine-v6 | --verify-and-meta [代数]");
+                Console.Error.WriteLine("研究：DeckSearch --omega-baseline [条件|all] [区块数] [首区块] [workers] [种子] [RNET]");
+                Console.Error.WriteLine("泛化：DeckSearch --omega-transfer <面板.json> <候选.rnet> <参照.rnet>");
+                Console.Error.WriteLine("种群：DeckSearch --omega-population <RNET> <轮数> <重复数> <workers> <种子> <每格对子数> [人数]");
                 Console.Error.WriteLine("演化：DeckSearch --run-sv2-01-meta [代数]");
                 Console.Error.WriteLine("实验台：DeckSearch --web [端口]");
                 return args.Length == 1 ? 0 : 2;

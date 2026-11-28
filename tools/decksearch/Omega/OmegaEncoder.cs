@@ -6,6 +6,7 @@ using System.Text.Json;
 using ShadowverseFan.KernelV3.Ast;
 using ShadowverseFan.KernelV3.Battle;
 using ShadowverseFan.KernelV3.Core;
+using ShadowverseFan.KernelV3.Lang;
 using ShadowverseFan.KernelV3.Packs;
 using ShadowverseFan.KernelV3.Vm;
 
@@ -25,7 +26,9 @@ internal sealed record ExportedCardEntry(
     bool IsToken,
     double PaceRole,
     double BurstRole,
-    ExportedAstToken[] Tokens);
+    ExportedAstToken[] Tokens,
+    string OrderedRules,
+    string RuleDescription);
 
 internal sealed record ExportedAstBank(
     string PoolId,
@@ -136,12 +139,28 @@ internal sealed class OmegaEncoder
 
             _entries[i] = new ExportedCardEntry(
                 i, c.CardId, Arena.CardName(c) ?? c.Name, clanName, clanIdx, (int)c.Kind,
-                c.BaseCost, c.BaseAttack, c.BaseLife, c.IsToken, pace, burst, expTokens);
+                c.BaseCost, c.BaseAttack, c.BaseLife, c.IsToken, pace, burst, expTokens, OrderedRules(c), null);
         }
     }
 
+    internal static string OrderedRules(CardDef card)
+    {
+        string rules = AstCanonicalPrinter.PrintCard(card).Replace("\r\n", "\n", StringComparison.Ordinal);
+        int body = rules.IndexOf('\n');
+        int attributes = rules.LastIndexOf(" (", (body < 0 ? rules.Length : body) - 1, StringComparison.Ordinal);
+        if (attributes < 0) throw new InvalidDataException($"Canonical card {card.CardId} has no attribute header.");
+        // The outer name and card number are identity, not executable semantics.
+        rules = rules[attributes..].Trim();
+        return System.Text.RegularExpressions.Regex.Replace(rules,
+            @"(?m)^(\s+(?:crest|faith|accelerate|crystallize)) #\d+(?= \(cost=)", "$1");
+    }
+
     public ExportedAstBank BuildAstBank()
-        => new(_pool.PoolId, CanonicalClans, _vocab, _entries);
+    {
+        var printer = new ChineseCardPrinter(_pool.Glossary);
+        return new(_pool.PoolId, CanonicalClans, _vocab, _entries.Select((entry, i) =>
+            entry with { RuleDescription = printer.PrintCardBody(_idxToDef[i]) }).ToArray());
+    }
 
     public void SaveAstBankJson(string filePath)
     {

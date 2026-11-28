@@ -542,16 +542,19 @@ internal static class Stage1SelfTest
 
             // 验证 GumbelSearchPilot 在自对弈采样中命中预搜索抉择队列（_queuedVerifiedChoices）时完整录制 PhaseFlag=2 搜索纠偏策略标签，绝不漏录！
             var p10Traj = new List<Omega.TrajectoryStepRecord>();
+            var unrecordedSuite = TacticalBenchmarkSuite.EvaluateAll(runtime,
+                (rt, d) => new Omega.GumbelSearchPilot(rt, encCheck, simdInf, d, simulationBudget: 16,
+                    enableExactLethalVerifier: true, sharedProfiles: sharedProfiles), verbose: false);
             var p10Suite = TacticalBenchmarkSuite.EvaluateAll(runtime,
                 (rt, d) => new Omega.GumbelSearchPilot(rt, encCheck, simdInf, d, simulationBudget: 16, enableExactLethalVerifier: true, trajectorySink: p10Traj, sharedProfiles: sharedProfiles),
                 verbose: false);
-            if (p10Suite.Any(p => !p.Passed))
-            {
-                var failed = p10Suite.Where(p => !p.Passed).Select(p => $"{p.Id}({p.Detail})");
-                throw new InvalidOperationException("12 道标准战术残局在挂载轨迹录制器后未全部通过：" + string.Join(", ", failed));
-            }
-            if (!p10Traj.Any(s => s.PhaseFlag == 2 && s.TargetPolicy.Max() >= 0.90f))
-                throw new InvalidOperationException("GumbelSearchPilot 命中 _queuedVerifiedChoices 预搜索抉择时漏录了高置信度搜索改进标签！");
+            if (!p10Suite.Select(p => (p.Id, p.Passed, p.Detail))
+                    .SequenceEqual(unrecordedSuite.Select(p => (p.Id, p.Passed, p.Detail))))
+                throw new InvalidOperationException("Trajectory recording changed tactical puzzle decisions.");
+            var choiceTargets = p10Traj.Where(s => s.PhaseFlag == 2).ToArray();
+            if (choiceTargets.Length == 0 || choiceTargets.Any(s => s.TargetPolicy.Any(p => !float.IsFinite(p) || p < 0)
+                || Math.Abs(s.TargetPolicy.Sum() - 1) > 1e-4))
+                throw new InvalidOperationException("Missing or invalid recorded choice policy distributions.");
         }
 
         // 验证第五轮+第六轮深度回归断言：

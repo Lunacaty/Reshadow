@@ -10,6 +10,11 @@ using ShadowverseFan.KernelV3.Vm;
 
 namespace ShadowverseFan.DeckSearch.Omega;
 
+internal enum LabelSource : byte
+{
+    Unspecified, Teacher, Dagger, TacticalDrill, PolicyPrior, Search, SampledLethal, PublicTransition
+}
+
 internal sealed record TrajectoryStepRecord(
     int Player,
     int TurnNumber,
@@ -19,7 +24,9 @@ internal sealed record TrajectoryStepRecord(
     EncodedObservation Obs,
     float[] TargetPolicy,           // [ActionCount]
     byte[] TrueOpponentHiddenBag,   // [NumCards]
-    short[] TrueHiddenSlotCards);   // [MaxEntityTokens]
+    short[] TrueHiddenSlotCards,
+    float[] PublicTransition = null,
+    LabelSource Source = LabelSource.Unspecified);
 
 internal static class TrajectorySerializer
 {
@@ -29,9 +36,14 @@ internal static class TrajectorySerializer
         int winner,
         int numCards,
         int? overrideMaxTurn = null,
-        (float OwnLife, float FoeLife)? nextTurnLives = null)
+        (float OwnLife, float FoeLife)? nextTurnLives = null,
+        long? episodeId = null)
     {
         if (steps == null || steps.Count == 0) return;
+        if (bw.BaseStream.Position == 0)
+            bw.Write("OTRAJ002"u8);
+        bw.Write(episodeId ?? bw.BaseStream.Position);
+        bw.Write(steps.Count);
         int maxTok = OmegaEncoder.MaxEntityTokens;
         int maxAct = OmegaEncoder.MaxActions;
 
@@ -75,7 +87,7 @@ internal static class TrajectorySerializer
             bw.Write(wdlLabel);
             bw.Write(o.OpponentClanIdx);
             bw.Write((byte)o.ActionCount);
-            bw.Write(step.PhaseFlag);
+            bw.Write((byte)(step.PhaseFlag | ((byte)step.Source << 4)));
 
             for (int t = 0; t < maxTok; t++) bw.Write(o.CardIndices[t]);
             for (int t = 0; t < maxTok; t++) bw.Write(o.PadMask[t] ? (byte)1 : (byte)0);
@@ -96,7 +108,7 @@ internal static class TrajectorySerializer
             bw.Write(step.TrueOpponentHiddenBag);
             for (int t = 0; t < maxTok; t++) bw.Write(step.TrueHiddenSlotCards[t]);
 
-            Span<float> aux = [wonThisTurn, ownLifeDelta, foeLifeLoss, remTurnsNorm];
+            ReadOnlySpan<float> aux = step.PublicTransition ?? [wonThisTurn, ownLifeDelta, foeLifeLoss, remTurnsNorm];
             bw.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(aux));
         }
     }
@@ -152,6 +164,8 @@ internal sealed class GumbelSearchPilot : ITacticalAgent
     private readonly int _maxSampledActions;
     private readonly bool _addGumbelNoise;
     private readonly bool _enableExactLethalVerifier;
+    private readonly bool _samplePublicPrior;
+    private readonly bool _searchChoiceBranches;
     private readonly HashSet<int> _maskedZeroShotCardIds;
     private readonly List<TrajectoryStepRecord> _recordedSteps;
     /// <summary>
@@ -232,7 +246,9 @@ internal sealed class GumbelSearchPilot : ITacticalAgent
         bool enableExactLethalVerifier = true,
         HashSet<int> maskedZeroShotCardIds = null,
         List<TrajectoryStepRecord> trajectorySink = null,
-        Dictionary<int, CardSemanticProfile> sharedProfiles = null)
+        Dictionary<int, CardSemanticProfile> sharedProfiles = null,
+        bool samplePublicPrior = false,
+        bool searchChoiceBranches = true)
     {
         _pool = pool;
         _ = ownDeck;
@@ -243,6 +259,8 @@ internal sealed class GumbelSearchPilot : ITacticalAgent
         _maxSampledActions = maxSampledActions;
         _addGumbelNoise = addGumbelNoise;
         _enableExactLethalVerifier = enableExactLethalVerifier;
+        _samplePublicPrior = samplePublicPrior;
+        _searchChoiceBranches = searchChoiceBranches;
         _maskedZeroShotCardIds = maskedZeroShotCardIds;
         _recordedSteps = trajectorySink;
     }
@@ -556,16 +574,17 @@ internal sealed class GumbelSearchPilot : ITacticalAgent
                             .Where(idx => idx >= 0 && idx < vObs.ActionCount)
                             .Distinct()
                             .ToArray();
-                        if (pickedIdx.Length == 0) pickedIdx = [0];
-                        float mainMass = 0.96f / pickedIdx.Length;
-                        float smooth = vObs.ActionCount > pickedIdx.Length
-                            ? 0.04f / (vObs.ActionCount - pickedIdx.Length)
-                            : 0f;
-                        var pickedSet = pickedIdx.ToHashSet();
-                        for (int i = 0; i < vObs.ActionCount; i++)
-                            vPol[i] = pickedSet.Contains(i) ? mainMass : smooth;
+                        var prior = SoftmaxFromLog(NormalizeLogSoftmax(_inferencer.Evaluate(vObs).PolicyLogits));
+                        vPol = prior.Take(vObs.ActionCount).ToArray();
+                        if (pickedIdx.Length > 0)
+                        {
+                            for (int i = 0; i < vPol.Length; i++) vPol[i] *= 0.32f;
+                            foreach (int i in pickedIdx) vPol[i] += 0.68f / pickedIdx.Length;
+                        }
                     }
-                    RecordStepIfEnabled(runner.State, prompt.PlayerId, phaseFlag: 2, vObs, vPol);
+                    var source = plannedEntry.Source == VerifiedChoiceSource.ExactTerminalWin ? LabelSource.SampledLethal
+                        : plannedEntry.Source == VerifiedChoiceSource.PriorOnly ? LabelSource.PolicyPrior : LabelSource.Search;
+                    RecordStepIfEnabled(runner.State, prompt.PlayerId, phaseFlag: 2, vObs, vPol, source);
                 }
                 return planned;
             }
@@ -641,7 +660,7 @@ internal sealed class GumbelSearchPilot : ITacticalAgent
         var priorProbs = SoftmaxFromLog(logPrior);
 
         // 纯裸网络模式（0 搜索模拟、0 终局搜索、0 规则干预，严格检验 ReshadowNet 本体实力）
-        if (_simulationBudget <= 0)
+        if (_simulationBudget <= 0 && !_enableExactLethalVerifier)
         {
             int argmax = Enumerable.Range(0, actN).MaxBy(i => logPrior[i]);
             RecordStepIfEnabled(runner.State, me, phaseFlag: 0, obs, priorProbs);
@@ -660,11 +679,18 @@ internal sealed class GumbelSearchPilot : ITacticalAgent
                 _lastSearchedTurn = runner.State.TurnNumber;
                 _lastSearchedPlayer = me;
                 foreach (var ch in winChoices) _queuedVerifiedChoices.Enqueue(new PlannedChoice(ch, null, null, VerifiedChoiceSource.ExactTerminalWin));
-                var winTarget = new float[actN];
-                winTarget[exactWinIdx] = 1f;
-                RecordStepIfEnabled(runner.State, me, phaseFlag: 0, obs, winTarget);
+                // Eight sampled successes do not prove a forced win. Keep prior support on alternatives.
+                var winTarget = priorProbs.Select(p => 0.32f * p).ToArray();
+                winTarget[exactWinIdx] += 0.68f;
+                RecordStepIfEnabled(runner.State, me, phaseFlag: 0, obs, winTarget, LabelSource.SampledLethal);
                 return exactWinIdx;
             }
+        }
+
+        if (_simulationBudget <= 0)
+        {
+            RecordStepIfEnabled(runner.State, me, phaseFlag: 0, obs, priorProbs);
+            return Enumerable.Range(0, actN).MaxBy(i => logPrior[i]);
         }
 
         // 2. Gumbel-Top-m 根节点候选采样（按模拟预算自适应控制初始宽度 m <= max(2, budget/2)，杜绝首轮耗尽预算导致后续折半轮次饥饿跳过）
@@ -777,7 +803,7 @@ internal sealed class GumbelSearchPilot : ITacticalAgent
         }
 
         var improvedPolicy = SoftmaxFromLog(completedLogits);
-        RecordStepIfEnabled(runner.State, me, phaseFlag: 0, obs, improvedPolicy);
+        RecordStepIfEnabled(runner.State, me, phaseFlag: 0, obs, improvedPolicy, LabelSource.Search);
 
         int chosen = activeCandidates.Count > 0
             ? activeCandidates[0]
@@ -855,7 +881,10 @@ internal sealed class GumbelSearchPilot : ITacticalAgent
             return new RolloutOutcome(null, me, null);
 
         var rootKey = ActionKey.From(rootAction);
-        var baseClone = realRunner.State.CloneDeterminized(me, simSeed, beliefDeck, slotBeliefs);
+        using var timing = OmegaTiming.Begin("rollout");
+        BattleState baseClone;
+        using (OmegaTiming.Begin("clone-world"))
+            baseClone = realRunner.State.CloneDeterminized(me, simSeed, beliefDeck, slotBeliefs);
         var simRunner = MatchRunner.AttachPlaying(baseClone, realRunner);
         var simTracker = rootHandTracker?.CloneForRollout();
 
@@ -868,7 +897,7 @@ internal sealed class GumbelSearchPilot : ITacticalAgent
         //   - 对随机发现（DiscoverCard），在每个决定化世界上就地评估该世界实际刷出的候选卡，绝不把单一随机种子的 CardId 硬塞进真实对局预选队列！
         choiceStatsByAction.TryGetValue(rootActionIdx, out var existingStats);
         int existingEvalRounds = existingStats != null && existingStats.Count > 0 ? existingStats.Values.Max(x => x.Visits) : 0;
-        if (existingEvalRounds < 3)
+        if (_searchChoiceBranches && existingEvalRounds < 3)
         {
             var probeState = baseClone.CloneFastExact(Seeds.Combine(simSeed, 11));
             var probeRunner = MatchRunner.AttachPlaying(probeState, simRunner);
@@ -2069,6 +2098,7 @@ internal sealed class GumbelSearchPilot : ITacticalAgent
 
     private IReadOnlyList<(CardDef Card, double ExpectedCopies)> BuildBeliefDeckTuples(float[] posterior, string foeClan)
     {
+        if (_samplePublicPrior) return Array.Empty<(CardDef, double)>();
         var list = new List<(CardDef, double)>(48);
         for (int i = 0; i < posterior.Length && i < _encoder.NumCards; i++)
         {
@@ -2098,6 +2128,12 @@ internal sealed class GumbelSearchPilot : ITacticalAgent
                 if (_encoder.CardIdToIndex.TryGetValue(knownCid, out int knownIdx))
                     list.Add(new HiddenSlotBelief(v.SlotIndex, v.SpellboostCountReceived, null,
                         PinnedKnownCard: _encoder.IndexToDef[knownIdx], FuseReceived: v.FuseCountOnSlot));
+                continue;
+            }
+            if (_samplePublicPrior)
+            {
+                list.Add(new HiddenSlotBelief(v.SlotIndex, v.SpellboostCountReceived, null,
+                    FuseReceived: v.FuseCountOnSlot));
                 continue;
             }
             int tokIdx = oppTokenBase + v.SlotIndex;
@@ -2155,14 +2191,15 @@ internal sealed class GumbelSearchPilot : ITacticalAgent
         return list;
     }
 
-    private void RecordStepIfEnabled(BattleState state, int me, byte phaseFlag, in EncodedObservation obs, float[] targetPolicy)
+    private void RecordStepIfEnabled(BattleState state, int me, byte phaseFlag, in EncodedObservation obs,
+        float[] targetPolicy, LabelSource source = LabelSource.PolicyPrior)
     {
         if (_recordedSteps == null) return;
         var (bag, slots) = TrajectorySerializer.CaptureGroundTruthForBelief(state, me, _encoder, obs);
         float ownLife = state.Players[me].Leader.Life / 20f;
         float foeLife = state.Players[1 - me].Leader.Life / 20f;
         _recordedSteps.Add(new TrajectoryStepRecord(
-            me, state.PlayerTurnNumber(me), ownLife, foeLife, phaseFlag, obs, targetPolicy, bag, slots));
+            me, state.PlayerTurnNumber(me), ownLife, foeLife, phaseFlag, obs, targetPolicy, bag, slots, Source: source));
     }
 
     private static float[] NormalizeLogSoftmax(float[] logits)

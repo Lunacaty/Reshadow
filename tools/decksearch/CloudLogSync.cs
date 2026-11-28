@@ -40,7 +40,10 @@ internal static class CloudLogSync
         string token = Environment.GetEnvironmentVariable("BRIDGE_TOKEN")?.Trim() ?? "";
         if (url.Length == 0 || token.Length == 0) return null;
         string remote = Environment.GetEnvironmentVariable("BRIDGE_TRAIN_LOG")?.Trim() ?? "";
-        if (remote.Length == 0) remote = "/content/reshadow/train_main.log";
+        // 留空表示「自动发现」：训练日志名每轮都不同（train_main / refine2 / refine_main…），
+        // 写死单个文件名会让同步永远拉到一份早已停更的旧文件，
+        // 表现为「点了同步但页面一点没变」。
+        if (remote.Length == 0) remote = "";
         return (url, token, remote);
     }
 
@@ -52,8 +55,21 @@ internal static class CloudLogSync
 
         try
         {
+            // 未显式指定时，先向云端问「哪个 .log 最新」，再下载它。
+            string remotePath = c.RemotePath;
+            if (remotePath.Length == 0)
+            {
+                string disc = DiscoverLatestLog(c.Url, c.Token);
+                Console.Error.WriteLine($"[CloudLogSync] 自动发现结果: {disc ?? "(失败)"}");
+                remotePath = disc ?? "/content/reshadow/train_main.log";
+            }
+            else
+            {
+                Console.Error.WriteLine($"[CloudLogSync] 使用显式 BRIDGE_TRAIN_LOG: {remotePath}");
+            }
+
             // 与 colab_ctl.py 使用同一组端点与鉴权头，保持单一事实来源。
-            string reqUrl = c.Url + "/download?path=" + Uri.EscapeDataString(c.RemotePath);
+            string reqUrl = c.Url + "/download?path=" + Uri.EscapeDataString(remotePath);
             using var req = new HttpRequestMessage(HttpMethod.Get, reqUrl);
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", c.Token);
             req.Headers.UserAgent.ParseAdd("ReshadowCloudLogSync/1.0");
@@ -97,6 +113,58 @@ internal static class CloudLogSync
         {
             // 只回传异常类型与简短消息；绝不含 token。
             return new SyncResult(false, $"拉取失败：{ex.GetType().Name}：{Trim(ex.Message)}", 0, localPath);
+        }
+    }
+
+    /// <summary>
+    /// 问云端「/content/reshadow 下哪个 .log 最新」，返回其绝对路径。
+    /// 走 bridge 的 /exec + /poll：先提交一条只读的 ls，再轮询结果。
+    /// 失败时返回 null，调用方退回默认路径。
+    /// </summary>
+    private static string DiscoverLatestLog(string url, string token)
+    {
+        try
+        {
+            string jobId = "sync-" + Guid.NewGuid().ToString("N")[..12];
+            string cmd = "ls -t /content/reshadow/*.log 2>/dev/null | head -n 1";
+            var body = System.Text.Json.JsonSerializer.Serialize(new { id = jobId, cmd, cwd = "/content/reshadow" });
+            using var req = new HttpRequestMessage(HttpMethod.Post, url + "/exec")
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json"),
+            };
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            req.Headers.UserAgent.ParseAdd("ReshadowCloudLogSync/1.0");
+            using var resp = Client.Send(req);
+            if (!resp.IsSuccessStatusCode) return null;
+
+            // 轮询最多 10 秒：这是本地一条 ls，正常毫秒级返回。
+            for (int i = 0; i < 20; i++)
+            {
+                using var poll = new HttpRequestMessage(HttpMethod.Get, url + "/poll/" + jobId);
+                poll.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                poll.Headers.UserAgent.ParseAdd("ReshadowCloudLogSync/1.0");
+                using var pr = Client.Send(poll);
+                if (!pr.IsSuccessStatusCode) return null;
+                using var doc = System.Text.Json.JsonDocument.Parse(pr.Content.ReadAsStream());
+                if (!doc.RootElement.TryGetProperty("done", out var done) || !done.GetBoolean())
+                {
+                    Thread.Sleep(500);
+                    continue;
+                }
+                if (!doc.RootElement.TryGetProperty("tail", out var tail)) return null;
+                string text = tail.GetString() ?? "";
+                foreach (string line in text.Split('\u000A'))
+                {
+                    string t = line.Trim();
+                    if (t.StartsWith("/content/") && t.EndsWith(".log")) return t;
+                }
+                return null;
+            }
+            return null;
+        }
+        catch
+        {
+            return null;
         }
     }
 

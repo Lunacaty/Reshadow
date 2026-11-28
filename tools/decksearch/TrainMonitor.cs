@@ -15,7 +15,7 @@ namespace ShadowverseFan.DeckSearch;
 /// 解析必须容忍日志的三种既存形态：
 ///   · 进度行前缀是两空格 + 「·」，且中文标签随阶段变化；
 ///   · TRAIN_DONE 是一行 JSON（字段随阶段不同，不能按固定 schema 反序列化）；
-///   · Gate 行有 PASS/FAIL 两种，且可能多次出现（不同代）。
+///   · Gate 行可能通过、失败或精度不足，且可能多次出现（不同代）。
 /// </summary>
 internal static class TrainMonitor
 {
@@ -46,7 +46,12 @@ internal static class TrainMonitor
         RegexOptions.Compiled);
 
     private static readonly Regex GateRx = new(
-        @"\[GATE\s+(?<state>PASS|FAIL)\]\s*(?<name>[^:：]+)[:：]\s*(?<detail>.*)$",
+        @"\[GATE\s+(?<state>PASS|FAIL|INCONCLUSIVE)\]\s*(?<name>[^:：]+)[:：]\s*(?<detail>.*)$",
+        RegexOptions.Compiled);
+
+    // 阶段收尾行：「产出 9674 个单调改进策略步 (1648.4s)」/「采样完成：...」
+    private static readonly Regex StageDoneRx = new(
+        @"(产出\s*\d+\s*个|采样完成[：:]|考核汇总)",
         RegexOptions.Compiled);
 
     private static readonly Regex StageStartRx = new(
@@ -60,15 +65,21 @@ internal static class TrainMonitor
         {
             // 训练日志可达数百 MB（自对弈步数很多），只从尾部读，绝不整文件载入。
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            long take = Math.Min(fs.Length, Math.Max(64 * 1024, count * 512L));
+            long want = Math.Max(64 * 1024, count * 512L);
+            long take = Math.Min(fs.Length, want);
+            // 只有真的从文件中间开始读（take < length）时，首行才可能被切断。
+            // 整文件都读进来的情况下丢掉首行会把唯一一行日志也吞掉 ——
+            // 训练刚启动时日志只有一两行，页面就会显示空白。
+            bool partial = take < fs.Length;
             fs.Seek(-take, SeekOrigin.End);
             var buf = new byte[take];
             int read = fs.Read(buf, 0, buf.Length);
             string text = Encoding.UTF8.GetString(buf, 0, read);
-            var lines = text.Replace("\r\n", "\n").Split('\n');
-            // 首行可能被截断，丢弃
-            if (lines.Length > 1) lines = lines.Skip(1).ToArray();
-            return lines.Length <= count ? lines : lines.Skip(lines.Length - count).ToArray();
+            var lines = text.Replace("\r\n", "\n").Split('\n').ToList();
+            if (partial && lines.Count > 0) lines.RemoveAt(0);
+            // 末尾换行会产生一个空尾元素，去掉以免页面多一个空行
+            while (lines.Count > 0 && lines[^1].Length == 0) lines.RemoveAt(lines.Count - 1);
+            return (lines.Count <= count ? lines : lines.Skip(lines.Count - count)).ToArray();
         }
         catch
         {
@@ -108,11 +119,17 @@ internal static class TrainMonitor
         // 记录「当前阶段」是从第几行开始的：只有该行之后的进度才算数。
         // 否则刚进入 Gen-3 时，页面会显示 Gen-2 遗留的 280/280（100%），
         // 让「已进入新一代」看起来像「已经跑完」，属于会误导人的陈旧数据。
+        // 阶段边界的两种标记：
+        //   · 开始：「[Stage x/y] ...」或「[Refine-X] ...」；
+        //   · 结束：「产出 N 个...」、「采样完成」等收尾行。
+        // 收尾行之后该阶段的进度行就作废了——否则阶段跑完、进入下一段长评估时，
+        // 页面还挂着上一个阶段的「200/220」，让「已完成」看起来像「卡在这里」。
+        // 这正是把 Refine-B 的 (1648.4s) 完成记录误读成实时进度的同一个坑。
         int phaseStartIndex = 0;
         for (int i = 0; i < lines.Length; i++)
         {
-            var mStartProbe = StageStartRx.Match(lines[i].TrimEnd());
-            if (mStartProbe.Success) phaseStartIndex = i;
+            string probe = lines[i].TrimEnd();
+            if (StageStartRx.IsMatch(probe) || StageDoneRx.IsMatch(probe)) phaseStartIndex = i;
         }
 
         for (int lineIdx = 0; lineIdx < lines.Length; lineIdx++)
@@ -195,6 +212,9 @@ internal static class TrainMonitor
             Add("样本(总)", "totalSamples");
             Add("样本(训练)", "trainSamples");
             Add("样本(验证)", "valSamples");
+            Add("对局(训练)", "trainEpisodes");
+            Add("对局(验证)", "valEpisodes");
+            Add("反事实样本", "counterfactualTrainRows");
             Add("轮数", "epochs");
             Add("耗时(秒)", "elapsedSec");
 
@@ -207,7 +227,7 @@ internal static class TrainMonitor
                 if (fm.TryGetProperty("wdlLoss", out var wl) && wl.TryGetDouble(out double wld))
                     list.Add(new Metric("WDL 损失", wld.ToString("0.0000", CultureInfo.InvariantCulture)));
                 if (fm.TryGetProperty("rnadKl", out var rk) && rk.TryGetDouble(out double rkd))
-                    list.Add(new Metric("R-NaD KL", rkd.ToString("0.0000", CultureInfo.InvariantCulture)));
+                    list.Add(new Metric("锚点 KL", rkd.ToString("0.0000", CultureInfo.InvariantCulture)));
             }
 
             if (r.TryGetProperty("beliefRecall", out var br) && br.ValueKind == JsonValueKind.Object)
@@ -247,13 +267,15 @@ internal static class TrainMonitor
                 if (Directory.Exists(cand)) { work = Path.GetFullPath(cand); break; }
             }
             if (work == null) return outList;
-            foreach (var fi in new DirectoryInfo(work)
-                         .EnumerateFiles("*", SearchOption.TopDirectoryOnly)
+            var dirInfo = new DirectoryInfo(work);
+            var recent = dirInfo.EnumerateDirectories().Where(d => d.Name.StartsWith("train-") || d.Name.StartsWith("refine-"))
+                .OrderByDescending(d => d.LastWriteTimeUtc).Take(6);
+            foreach (var fi in recent.Prepend(dirInfo).SelectMany(d => d.EnumerateFiles())
                          .Where(f => f.Extension is ".pt" or ".rnet" or ".otraj" or ".json")
                          .OrderByDescending(f => f.LastWriteTimeUtc)
                          .Take(24))
             {
-                outList.Add($"{fi.Name}  {fi.Length / 1024d / 1024d:0.0} MB  {fi.LastWriteTimeUtc.ToLocalTime():MM-dd HH:mm}");
+                outList.Add($"{Path.GetRelativePath(work, fi.FullName)}  {fi.Length / 1024d / 1024d:0.0} MB  {fi.LastWriteTimeUtc.ToLocalTime():MM-dd HH:mm}");
             }
         }
         catch { }

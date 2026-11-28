@@ -242,6 +242,7 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
 
     public OmegaPrediction Evaluate(in EncodedObservation obs)
     {
+        using var timing = OmegaTiming.Begin("simd-inference");
         var sc = _scratch.Value!;
         int d = ModelDim;
         int maxTok = OmegaEncoder.MaxEntityTokens;
@@ -595,18 +596,20 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
     private readonly string _host;
     private readonly int _port;
     private readonly int _maxBatch;
+    private readonly double _batchWaitUs;
     private readonly object _workerInitLock = new();
     private Channel<(EncodedObservation Obs, TaskCompletionSource<OmegaPrediction> Tcs)> _channel;
     private readonly CancellationTokenSource _cts = new();
     private Task _workerTask;
     private readonly ConcurrentBag<TcpClient> _socketPool = new();
 
-    public CudaTcpBatchClient(string host, int port, int numCards, int maxBatch = 128)
+    public CudaTcpBatchClient(string host, int port, int numCards, int maxBatch = 128, double batchWaitUs = 250)
     {
         _host = host;
         _port = port;
         NumCards = numCards;
         _maxBatch = maxBatch;
+        _batchWaitUs = batchWaitUs;
     }
 
     private void EnsureWorkerStarted()
@@ -622,6 +625,7 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
 
     public OmegaPrediction Evaluate(in EncodedObservation obs)
     {
+        using var timing = OmegaTiming.Begin("cuda-queue-and-request");
         EnsureWorkerStarted();
         var tcs = new TaskCompletionSource<OmegaPrediction>(TaskCreationOptions.RunContinuationsAsynchronously);
         _channel.Writer.WriteAsync((obs, tcs)).AsTask().GetAwaiter().GetResult();
@@ -651,7 +655,8 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
 
     private TcpClient ConnectSocket()
     {
-        var c = new TcpClient { NoDelay = true, SendBufferSize = 1 << 20, ReceiveBufferSize = 1 << 20 };
+        var c = new TcpClient { NoDelay = true, SendBufferSize = 1 << 20, ReceiveBufferSize = 1 << 20,
+            SendTimeout = 15000, ReceiveTimeout = 15000 };
         c.Connect(_host, _port);
         return c;
     }
@@ -668,15 +673,13 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
                 list.Clear();
                 while (list.Count < _maxBatch && _channel.Reader.TryRead(out var item))
                     list.Add(item);
-                // 微批聚合窗口：若并发协程正在源源不断提交局面，短暂自旋聚合凑满更大 GPU Tensor Core 批次！
-                if (list.Count < 24)
+                if (list.Count < _maxBatch && _batchWaitUs > 0)
                 {
-                    var spin = new SpinWait();
-                    for (int s = 0; s < 18 && list.Count < _maxBatch; s++)
+                    long started = Stopwatch.GetTimestamp();
+                    while (list.Count < _maxBatch && Stopwatch.GetElapsedTime(started).TotalMicroseconds < _batchWaitUs)
                     {
-                        spin.SpinOnce();
-                        while (list.Count < _maxBatch && _channel.Reader.TryRead(out var more))
-                            list.Add(more);
+                        if (_channel.Reader.TryRead(out var more)) list.Add(more);
+                        else Thread.SpinWait(32);
                     }
                 }
 
@@ -701,11 +704,18 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
             }
         }
         catch (OperationCanceledException) { }
-        finally { client?.Dispose(); }
+        finally
+        {
+            client?.Dispose();
+            while (_channel.Reader.TryRead(out var pending))
+                pending.Tcs.TrySetCanceled();
+        }
     }
 
     private static OmegaPrediction[] SendBatchOverStream(NetworkStream stream, IReadOnlyList<EncodedObservation> batch, int numCards)
     {
+        using var timing = OmegaTiming.Begin("cuda-socket", batch.Count);
+        OmegaTiming.Batch(batch.Count);
         int b = batch.Count;
         int maxTok = OmegaEncoder.MaxEntityTokens;
         int maxAct = OmegaEncoder.MaxActions;
@@ -806,6 +816,10 @@ internal sealed class ManagedCudaInferencer : IOmegaInferencer
     private readonly string _astBankPath;
     private readonly string _ckptPath;
     private readonly bool _allowCuda;
+    // GPU 优先：默认把单条推理也聚合进 CUDA 守护进程批次。
+    // 只有显式设置 OMEGA_CUDA_AGGREGATE=0 才退回纯 SIMD。
+    // 旧版默认 false，导致守护进程从不启动、GPU 全程 0 MiB —— 那是配置失误而非设计意图。
+    private readonly bool _aggregateSingles = Environment.GetEnvironmentVariable("OMEGA_CUDA_AGGREGATE") != "0";
     private readonly object _daemonLock = new();
     private Process _daemon;
     private int _port;
@@ -814,7 +828,7 @@ internal sealed class ManagedCudaInferencer : IOmegaInferencer
     private readonly NativeSimdInferencer _simdFast;
     public int NumCards => _simdFast.NumCards;
     public string BackendName => _cudaClient != null
-        ? $"Hybrid(CUDA-FP16:{_port} + 12Core-SIMD)"
+        ? $"Hybrid(CUDA-FP16:{_port} + {_simdFast.BackendName})"
         : (_allowCuda ? $"Hybrid(LazyCUDA>=6 + {_simdFast.BackendName})" : _simdFast.BackendName);
 
     private ManagedCudaInferencer(
@@ -847,7 +861,11 @@ internal sealed class ManagedCudaInferencer : IOmegaInferencer
             {
                 _port = PickFreePort();
                 _daemon = Stage3SelfTest.StartDaemon(_scriptPath, _astBankPath, _ckptPath, _port, fp16: true);
-                _cudaClient = new CudaTcpBatchClient("127.0.0.1", _port, NumCards, maxBatch: 128);
+                int maxBatch = int.TryParse(Environment.GetEnvironmentVariable("OMEGA_CUDA_MAX_BATCH"), out int n)
+                    ? Math.Clamp(n, 1, 128) : 128;
+                double wait = int.TryParse(Environment.GetEnvironmentVariable("OMEGA_CUDA_WAIT_US"), out int us)
+                    ? Math.Clamp(us, 0, 2000) : 250;
+                _cudaClient = new CudaTcpBatchClient("127.0.0.1", _port, NumCards, maxBatch, wait);
                 _cudaStartAttempts = 0;
                 return _cudaClient;
             }
@@ -880,7 +898,15 @@ internal sealed class ManagedCudaInferencer : IOmegaInferencer
         }
     }
 
-    public OmegaPrediction Evaluate(in EncodedObservation obs) => _simdFast.Evaluate(obs);
+    public OmegaPrediction Evaluate(in EncodedObservation obs)
+    {
+        if (_aggregateSingles && TryGetOrStartCudaClient() is { } client)
+        {
+            try { return client.Evaluate(obs); }
+            catch { DisableFaultedCudaClient(client); }
+        }
+        return _simdFast.Evaluate(obs);
+    }
 
     public OmegaPrediction[] EvaluateBatch(IReadOnlyList<EncodedObservation> batch)
     {

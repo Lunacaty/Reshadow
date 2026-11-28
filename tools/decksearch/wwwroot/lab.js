@@ -543,8 +543,10 @@ async function refreshTrain() {
     }
     if (st.gates && st.gates.length) {
       parts.push(make('div', 'panel-head', make('div', '', make('h2', '', '门禁结果'))));
-      parts.push(make('ul', 'gate-list', ...st.gates.map(g =>
-        make('li', g.startsWith('FAIL') ? 'gate fail' : 'gate pass', g))));
+      parts.push(make('ul', 'gate-list', ...st.gates.map(g => {
+        const style = g.startsWith('PASS') ? 'pass' : g.startsWith('FAIL') ? 'fail' : 'pending';
+        return make('li', 'gate ' + style, g.replace(/^INCONCLUSIVE/, '精度不足'));
+      })));
     }
     if (st.artifacts && st.artifacts.length) {
       parts.push(make('div', 'panel-head', make('div', '', make('h2', '', '产物（按时间倒序）'))));

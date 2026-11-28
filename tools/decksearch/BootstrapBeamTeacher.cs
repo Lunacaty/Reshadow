@@ -44,6 +44,7 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
     private readonly int _maxDepth;
     private readonly int _bridgeTopK;
     private readonly int _determinizations;
+    private readonly bool _usePrivilegedDeckMultiset;
     private readonly Queue<int[]> _queuedChoices = new();
     public bool LastSearchFoundLethal { get; private set; }
     public double LastBestScore { get; private set; }
@@ -68,7 +69,8 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
         int beamWidth = 18,
         int maxDepth = 13,
         int bridgeTopK = 2,
-        int determinizations = 2)
+        int determinizations = 2,
+        bool usePrivilegedDeckMultiset = false)
     {
         _pool = pool;
         _cardProfiles = sharedProfiles ?? pool.AllCards.Values.ToDictionary(c => c.CardId, c => AstCardRoleScanner.AnalyzeCard(c, pool));
@@ -77,6 +79,7 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
         _maxDepth = maxDepth;
         _bridgeTopK = bridgeTopK;
         _determinizations = determinizations;
+        _usePrivilegedDeckMultiset = usePrivilegedDeckMultiset;
     }
 
     /// <summary>
@@ -413,10 +416,15 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
 
         int me = runner.ActivePlayer;
         var summary = _deckSummary ?? InferLiveSummary(runner.State, me);
+        var posterior = _usePrivilegedDeckMultiset ? null : Array.Empty<(CardDef, double)>();
+        var publicSlots = handTracker?.SnapshotHandViews(runner.State).Select(slot => new HiddenSlotBelief(
+            slot.SlotIndex, slot.SpellboostCountReceived, null,
+            slot.KnownCardId is int id ? _pool.AllCards.GetValueOrDefault(id) : null,
+            slot.FuseCountOnSlot)).ToArray();
 
         // 先在第一个决定化世界展开根节点宏动作列表（单遍克隆执行，零重复开销）
         int w0Seed = Seeds.Combine(stepSeed, 601);
-        var w0RootState = runner.State.CloneDeterminized(me, w0Seed);
+        var w0RootState = runner.State.CloneDeterminized(me, w0Seed, posterior, publicSlots);
         var w0RootRunner = MatchRunner.AttachPlaying(w0RootState, runner);
         var rootExpanded = StepAndBranchAll(w0RootState, w0RootRunner, me, summary, w0Seed, maxChoiceBranches: 4);
         if (rootExpanded.Count == 0) return 0;
@@ -453,7 +461,7 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
             }
             else
             {
-                var detRoot = runner.State.CloneDeterminized(me, wSeed);
+                var detRoot = runner.State.CloneDeterminized(me, wSeed, posterior, publicSlots);
                 var detRunner = MatchRunner.AttachPlaying(detRoot, runner);
                 for (int rIdx = 0; rIdx < rootPlans.Length; rIdx++)
                 {
