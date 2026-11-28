@@ -679,12 +679,17 @@ public sealed partial class BattleState
             int remCap = Math.Max(0, cardMax - observedCopies.GetValueOrDefault(c.CardId));
             for (int k = 0; k < remCap; k++) ticketPool.Add(c);
         }
+        // 退化路径计数：签池耗尽说明「未知实体数 > 合法可采样上限」，
+        // 只有小卡池夹具才会发生。此时仍写日志式上限，不做无上限爆炸。
+        int degeneratePicks = 0;
         CardDef TakeFromPool()
         {
             if (ticketPool.Count == 0)
             {
-                // 签池耗尽（未知区比可采样上限还多）：退回均匀抽样，但仍是「公开池内」的卡，
-                // 不会读任何未公开实体。
+                // 签池耗尽（未知实体数超过合法上限，仅小卡池夹具会出现）：
+                // 仍只在**公开池内**取卡，绝不读未公开实体；
+                // 但明确走可观测的退化计数，而不是假装无放回抽样仍然有效。
+                degeneratePicks++;
                 return pool[rng.Next(pool.Count)];
             }
             int idx = rng.Next(ticketPool.Count);
@@ -741,7 +746,7 @@ public sealed partial class BattleState
         {
             var ent = foe.Hand[i];
             if (ent == null) continue;
-            var chosen = faithBySlot.TryGetValue(i, out var fd) ? fd : TakeFromPool();
+            var chosen = faithBySlot.TryGetValue(i, out var fd) ? fd : TakeFromPool();   // 退化次数由 TakeFromPool 内计数
             int sb = slotMap != null && slotMap.TryGetValue(i, out var sv) ? sv.SpellboostReceived : 0;
             int fc = slotMap != null && slotMap.TryGetValue(i, out var fv) ? fv.FuseReceived : 0;
             RebindHiddenEntity(clone, ent, chosen, ZoneRef.Hand, sb, fc);

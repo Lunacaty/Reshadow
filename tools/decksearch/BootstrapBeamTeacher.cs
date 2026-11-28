@@ -104,12 +104,11 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
     }
 
     /// <summary>
-    /// 对「没有预排队列」的抉择做一次真实的单步克隆评估（而不是退化成恒选第 0 项）。
+    /// 对「没有预排队列」的抉择做一次启发式评估（而不是退化成恒选第 0 项）。
     ///
     /// 覆盖场景：DiscoverCard（每个决定化世界刷出的候选不同，预排必然失配）、
     /// 回合开始/结束自动触发的 SelectMode、以及 DAgger 中学生改道后专家队列被清空的情况。
     ///
-    /// 能否克隆复现，判据必须是 MatchRunner.AttachPlaying 的**同一个守卫**：
     /// 关键事实：调用本方法的每一处都在 `runner.PendingChoice != null` 之后，
     /// 因此 `runner.IsWaitingForInput` **恒为 true**，`AttachPlaying` 必然抛异常 ——
     /// 克隆评估在挂起态是架构上不可能的，不能写在那条路径上。
@@ -860,7 +859,8 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
         // 模式 / 变体 / 发现这三类抉择的候选是「序号或卡号」，不是场上 EntityId，
         // 因此绝不能落进下方按 entityLookup 打分的 ScoreTarget —— 那会把 0,1,2,3
         // 当成实体编号去查表，查不到就一律返回 0，最终退化成按候选顺序排列。
-        // 单选：逐候选项；多选：给出一个合法组合（真实优劣由 SearchImmediateChoice 的克隆评估决定）。
+        // 单选：逐候选项；多选：给出一个合法组合。
+        // 真实优劣不在这里决定 —— 挂起态无法克隆，由 SearchImmediateChoice 的启发式打分排序。
         if (prompt.Kind is ChoiceKind.SelectMode or ChoiceKind.PlayVariant or ChoiceKind.DiscoverCard)
         {
             if (prompt.MinSelect == 1)

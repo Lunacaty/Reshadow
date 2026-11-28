@@ -692,6 +692,54 @@ internal static class Stage1SelfTest
         if (stdPoolCfg.EnabledPackIds.Any(p => p.StartsWith("testset", StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("official-standard.pool.json 仍混入回归测试假卡包 testset！");
 
+        // (L0) 214 #6：模式分支的收益必须按**真实条件与支付能力**求值。
+        //      《理光的证明》10132310 的模式 3 = pay earth_sigil(3) -> 敌方全场打 4。
+        //      0 土印时必须判为不可行（AOE 收益 0），3 土印时必须判为可清场。
+        //      旧实现是纯静态 AST 扫描，两种局面给出完全相同的「能清场」信号，
+        //      等于告诉网络「空过也是清场」，这是训练集里最隐蔽的一类假标签。
+        if (runtime.AllCards.ContainsKey(10132310))
+        {
+            float aoeZero = -1f, aoeThree = -1f;
+            foreach (int sigils in new[] { 0, 3 })
+            {
+                var ricState = runtime.CreateBattleState(3400 + sigils, view, loadInstalledContent: false, captureBattleLogs: false);
+                var ricRunner = new MatchRunner(ricState);
+                ricRunner.StartWithProfiles(0, runeDeck.Deck, runeDeck.Profile, forestDeck.Deck, forestDeck.Profile);
+                ricRunner.ConfirmMulligan();
+                ricState.Players[0].Hand.Clear();
+                ricState.Players[0].Board.Clear();
+                ricState.Players[1].Board.Clear();
+                ricState.WriteCounter(0, ricState.Schema.Counter("pp"), 10);
+                ricState.WriteCounter(0, ricState.Schema.Counter("max_pp"), 10);
+                ricState.WriteCounter(0, ricState.Schema.Counter("earth_sigil"), sigils);
+                ricState.Players[0].Leader.Life = 5;
+                for (int k = 0; k < 3; k++)
+                {
+                    var fe2 = ricState.CreateEntity(90011110, ZoneRef.Board, 1, atk: 3, life: 3);
+                    fe2.EnteredTurn = 0;
+                }
+                var ricEnt = ricState.CreateEntity(10132310, ZoneRef.Hand, 0);
+                var ricPlay = Arena.SmartLegalActions(ricRunner)
+                    .FirstOrDefault(a => a.Kind == PlayerActionKind.PlayCard && a.Subject?.EntityId == ricEnt.EntityId);
+                if (ricPlay == null || !ricRunner.Execute(ricPlay) || ricRunner.PendingChoice is not { } ricPrompt)
+                    throw new InvalidOperationException($"《理光的证明》夹具未挂起（sigils={sigils}）。");
+                var ricDistinct = ricPrompt.Candidates.Distinct().ToArray();
+                var ricObs = encCheck.EncodePendingChoice(ricRunner, ricPrompt, ricDistinct, null, null);
+                int rAf = Omega.OmegaEncoder.ActionFeatureDim;
+                // 模式 3 位于候选下标 2
+                if (ricObs.ActionCount < 3)
+                    throw new InvalidOperationException($"《理光的证明》模式候选不足 3 个：{ricObs.ActionCount}");
+                float feat = ricObs.ActionFeatures[2 * rAf + 2];
+                if (sigils == 0) aoeZero = feat; else aoeThree = feat;
+            }
+            if (aoeZero > 0.01f)
+                throw new InvalidOperationException(
+                    $"0 土印时《理光的证明》模式 3 仍被标为可清场（aoeFeat={aoeZero:F3}）：支付能力未被纳入分支求值。");
+            if (aoeThree < 0.01f)
+                throw new InvalidOperationException(
+                    $"3 土印时《理光的证明》模式 3 未被标为可清场（aoeFeat={aoeThree:F3}）：条件求值把可用分支也拦掉了。");
+        }
+
         // (L) 跨卡池适配在「无 encoder + 词表卡数不匹配」时必须给出可诊断的异常，
         //     而不是把 null 塞进 ProcessStartInfo.ArgumentList（那会抛 ArgumentNullException，
         //     且错误信息完全不指向真实原因）。

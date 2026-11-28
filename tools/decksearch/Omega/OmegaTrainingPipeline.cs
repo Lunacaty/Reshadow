@@ -1163,12 +1163,6 @@ internal static class OmegaTrainingPipeline
 
         public int[] AnswerPendingChoice(MatchRunner runner, PendingChoice prompt, PublicHandTracker handTracker = null)
         {
-            // 模式 / 发现 / 变体这类没有客观优劣的抉择，教师侧 RankChoiceOptions 原样返回候选顺序，
-            // FirstOrDefault() 恒等于「永远选第 1 项」，写成 0.96 专家标签就是系统性灌入「无脑选第 1 项」。
-            //
-            // 但也不能直接 return 学生结果 —— 那会让这三类抉择彻底不落盘（从「假标签」变成「零样本」）。
-            // 正确做法：动作交给学生网络决定，标签按**学生自己的先验分布**如实记录，
-            // 语义与 GumbelSearchPilot 的 PriorOnly 完全一致。
             // 先问专家这一步有没有束搜索支撑（而不是按 Kind 或 PreAction 猜）。
             bool expertHasPlan = bootstrapExpert != null && bootstrapExpert.HasPlannedChoiceFor(prompt);
             if (!expertHasPlan)
