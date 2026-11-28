@@ -713,7 +713,10 @@ internal sealed class OmegaEncoder
     /// 与 PreChoiceInspector.Walk 的判据保持一致（只认自身能力、只认 Choose 型模式派发），
     /// 保证编码器看到的分支列表和玩家真正会看到的选项一一对应。
     /// </summary>
-    private static IReadOnlyList<IReadOnlyList<EffectNode>> ResolvePreActionModeOptions(
+    /// <remarks>internal 而非 private：BootstrapBeamTeacher 在挂起态给模式候选排序时
+    /// 必须复用**同一套**分支解析，否则两份实现会各自漂移（曾导致教师看不到分支、
+    /// 三个模式候选同分而恒选第 0 项）。</remarks>
+    internal static IReadOnlyList<IReadOnlyList<EffectNode>> ResolvePreActionModeOptions(
         MatchRunner runner, RuntimeEntity sourceEntity, ChoiceKind kind)
     {
         if (kind != ChoiceKind.SelectMode || runner.PreAction is not { } pre) return null;

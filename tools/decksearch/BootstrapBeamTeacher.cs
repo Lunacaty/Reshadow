@@ -197,11 +197,15 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
         if (sourceEntity == null && runner.Vm.Frames.LastOrDefault()?.Scope.Source is { } srcRef)
             sourceEntity = st.GetLive(srcRef.EntityId, srcRef.EntrySerial);
         var frame = runner.Vm.Frames.LastOrDefault();
+        // 预选阶段（PreAction）没有 VM 帧可查 —— 这正是《理光的证明》这类
+        // 「先选模式再扣费上场」的卡所处的状态。必须回退到卡面 AST 解析分支，
+        // 且复用 OmegaEncoder 的同一套判据，避免两份实现漂移。
         var branches = (frame != null && frame.Ip >= 0 && frame.Ip < frame.Code.Count
-            ? frame.Code[frame.Ip] as BranchModeNode : null)?.Options;
+            ? frame.Code[frame.Ip] as BranchModeNode : null)?.Options
+            ?? Omega.OmegaEncoder.ResolvePreActionModeOptions(runner, sourceEntity, prompt.Kind);
         if (branches != null && candidate >= 0 && candidate < branches.Count)
         {
-            var (aid, harm, aoeDmg, healAmt) = AnalyzeModeBranchForScoring(branches[candidate]);
+            var (aid, harm, aoeDmg, healAmt) = AnalyzeModeBranchForScoring(st, me, sourceEntity, branches[candidate]);
             double s = aid + harm;
             if (aoeDmg > 0)
                 s += foe.Board.Count(e => e.Def?.Kind == CardKind.Follower
@@ -240,29 +244,85 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
     /// 不做任何「依据敌方隐藏信息」的判断：分支内容来自卡面 AST，
     /// 是否命中敌方随从只按公开场面计数。
     /// </summary>
+    /// <remarks>
+    /// ⚠ 与 OmegaEncoder.AnalyzeModeBranch 是**同一套语义**的两份实现，必须同步演进：
+    /// 那份负责喂给网络的边特征，这份负责教师在挂起态给候选排序。
+    /// 曾经只修了前者而漏掉这里，导致教师仍按「条件两支取最大 + 单体算 AOE +
+    /// 无视支付能力」打分：《理光的证明》在 0 土印与 3 土印下都选模式 0（加土印），
+    /// 5 血面对 3 个 3/3 场攻时等于主动放弃清场苟活。
+    /// </remarks>
     private static (double Aid, double Harm, int AoeDmg, int HealAmt) AnalyzeModeBranchForScoring(
-        IEnumerable<EffectNode> nodes)
+        BattleState s, int viewer, RuntimeEntity source, IEnumerable<EffectNode> nodes)
     {
         double aid = 0, harm = 0;
         int aoeDmg = 0, healAmt = 0;
+
+        var scope = new VmScope
+        {
+            Owner = ZoneScope.Self,
+            Controller = viewer,
+            Source = source != null ? EntityRef.From(source) : default,
+            Trigger = source != null ? EntityRef.From(source) : default,
+        };
+        var own = s.Players[viewer];
+
+        bool ResourcePayable(ModifyCounterNode mc)
+        {
+            string name = mc.Counter.Name ?? "";
+            if (mc.Op is not (CounterOp.SpendEarthRite or CounterOp.SpendNecromancy
+                or CounterOp.SpendPlayPoints or CounterOp.SpendEvolutionPoints)) return true;
+            int need = mc.Delta is { Op: NumOp.Const } d ? Math.Max(0, d.Value) : 1;
+            int have = name switch
+            {
+                "earth_sigil" => s.ReadCounter(viewer, s.Schema.Counter("earth_sigil")),
+                "shadow" => s.ReadCounter(viewer, s.Schema.Counter("shadow")),
+                "pp" => s.ReadCounter(viewer, s.Schema.Counter("pp")) + own.BonusPp,
+                "ep" => s.ReadCounter(viewer, s.Schema.Counter("ep")),
+                "sep" => s.ReadCounter(viewer, s.Schema.Counter("sep")),
+                _ => int.MaxValue,
+            };
+            return have >= need;
+        }
+
         foreach (var n in nodes ?? Enumerable.Empty<EffectNode>())
         {
+            if (n == null) continue;
+            // 挂在节点上的前置条件是权威判据；不成立则整段效果不生效。
+            if (n.If != null && !EvalBoolSafe(s, scope, n.If)) continue;
+
             switch (n)
             {
+                case ModifyCounterNode mc:
+                    if (!ResourcePayable(mc))
+                        return (aid, harm, aoeDmg, healAmt);   // 支付失败：后续效果全不生效
+                    // 「加土印 / 存资源」本身不是即时战力，给极小权重，
+                    // 避免它在危局里盖过真正的解场与回血（这正是原来的 bug）。
+                    aid += 0.2;
+                    break;
+
                 case DealDamageNode d:
                 {
                     int dv = d.Amount is { Op: NumOp.Const } c ? c.Value : 3;
                     harm += dv * 0.8;
-                    aoeDmg = Math.Max(aoeDmg, dv);
+                    bool hitsFoeBoard = d.Target == null
+                        || (d.Target.Owner != ZoneScope.Self && d.Target.Zone == ZoneRef.Board);
+                    if (!hitsFoeBoard) break;
+                    bool isAll = d.Target?.Mode == SelectMode.All && !d.IsSplit;
+                    if (isAll) aoeDmg = Math.Max(aoeDmg, dv);
                     break;
                 }
+
                 case RestoreLifeNode r:
                 {
                     int rv = r.Amount is { Op: NumOp.Const } rc ? rc.Value : 3;
                     aid += rv * 0.6;
-                    healAmt += rv;
+                    bool healsLeader = r.Target == null
+                        || (r.Target.Owner != ZoneScope.Opponent
+                            && (r.Target.Zone == ZoneRef.Leader || r.Target.IncludeLeader));
+                    if (healsLeader) healAmt += rv;
                     break;
                 }
+
                 case MoveZoneNode m when m.IsDestroy || m.ToZone == ZoneRef.Banished:
                     harm += 3.0;
                     break;
@@ -272,22 +332,41 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
                 case ModifyStatsNode:
                     aid += 1.8;
                     break;
-                case ModifyCounterNode:
-                    aid += 1.4;
-                    break;
+
                 case ConditionalNode cond:
                 {
-                    var t = AnalyzeModeBranchForScoring(cond.Then);
-                    var e = AnalyzeModeBranchForScoring(cond.Else);
-                    aid += Math.Max(t.Aid, e.Aid);
-                    harm += Math.Max(t.Harm, e.Harm);
-                    aoeDmg = Math.Max(aoeDmg, Math.Max(t.AoeDmg, e.AoeDmg));
-                    healAmt += Math.Max(t.HealAmt, e.HealAmt);
+                    bool takeThen = EvalBoolSafe(s, scope, cond.Condition);
+                    var sub = AnalyzeModeBranchForScoring(s, viewer, source, takeThen ? cond.Then : cond.Else);
+                    aid += sub.Aid;
+                    harm += sub.Harm;
+                    aoeDmg = Math.Max(aoeDmg, sub.AoeDmg);
+                    healAmt += sub.HealAmt;
+                    break;
+                }
+
+                case LoopNode lp when lp.Count is { Op: NumOp.Const, Value: > 0 and <= 10 } lc:
+                {
+                    for (int k = 0; k < lc.Value; k++)
+                    {
+                        var sub = AnalyzeModeBranchForScoring(s, viewer, source, lp.Body);
+                        aid += sub.Aid;
+                        harm += sub.Harm;
+                        aoeDmg = Math.Max(aoeDmg, sub.AoeDmg);
+                        healAmt += sub.HealAmt;
+                    }
                     break;
                 }
             }
         }
         return (aid, harm, aoeDmg, healAmt);
+    }
+
+    /// <summary>条件求值：不可判时保守按成立，与 OmegaEncoder.EvalBoolSafe 同策。</summary>
+    private static bool EvalBoolSafe(BattleState s, VmScope scope, BoolExpr cond)
+    {
+        if (cond == null) return true;
+        try { return new VmEval(s).EvalBool(cond, scope); }
+        catch { return true; }
     }
 
     public int[] Mulligan(BattleState state, int player)

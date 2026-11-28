@@ -738,6 +738,49 @@ internal static class Stage1SelfTest
             if (aoeThree < 0.01f)
                 throw new InvalidOperationException(
                     $"3 土印时《理光的证明》模式 3 未被标为可清场（aoeFeat={aoeThree:F3}）：条件求值把可用分支也拦掉了。");
+
+            // 教师的模式排序必须与实际支付能力一致，且必须能看见预选期分支。
+            // 曾经的 bug：教师侧没复用 ResolvePreActionModeOptions，PreAction 期
+            // Vm.Frames 为空 -> branches=null -> 落到卡号分支 -> 模式下标 0/1/2
+            // 被当成 CardId 查表失败 -> 三个候选同分 -> 恒选模式 0（加土印），
+            // 5 血面对 3 个 3/3 时等于主动放弃解场与苟活。
+            var ricProfiles = runtime.AllCards.Values.ToDictionary(
+                c => c.CardId, c => AstCardRoleScanner.AnalyzeCard(c, runtime));
+            var ricTeacher = new BootstrapBeamTeacher(runtime, runeDeck.Deck, ricProfiles, beamWidth: 2, maxDepth: 2);
+            foreach (var (tag, sigils, forbiddenMode) in new[] { ("0 土印", 0, 2), ("3 土印", 3, -1) })
+            {
+                var tState = runtime.CreateBattleState(3450 + sigils, view, loadInstalledContent: false, captureBattleLogs: false);
+                var tRunner = new MatchRunner(tState);
+                tRunner.StartWithProfiles(0, runeDeck.Deck, runeDeck.Profile, forestDeck.Deck, forestDeck.Profile);
+                tRunner.ConfirmMulligan();
+                tState.Players[0].Hand.Clear();
+                tState.Players[0].Board.Clear();
+                tState.Players[1].Board.Clear();
+                tState.WriteCounter(0, tState.Schema.Counter("pp"), 10);
+                tState.WriteCounter(0, tState.Schema.Counter("max_pp"), 10);
+                tState.WriteCounter(0, tState.Schema.Counter("earth_sigil"), sigils);
+                tState.Players[0].Leader.Life = 5;
+                for (int k = 0; k < 3; k++)
+                {
+                    var fe3 = tState.CreateEntity(90011110, ZoneRef.Board, 1, atk: 3, life: 3);
+                    fe3.EnteredTurn = 0;
+                }
+                var tEnt = tState.CreateEntity(10132310, ZoneRef.Hand, 0);
+                var tPlay = Arena.SmartLegalActions(tRunner)
+                    .FirstOrDefault(a => a.Kind == PlayerActionKind.PlayCard && a.Subject?.EntityId == tEnt.EntityId);
+                if (tPlay == null || !tRunner.Execute(tPlay) || tRunner.PendingChoice is not { } tPrompt)
+                    throw new InvalidOperationException($"{tag}《理光的证明》夹具未挂起。");
+                var tDistinct = tPrompt.Candidates.Distinct().ToArray();
+                var tAns = ricTeacher.SearchImmediateChoice(tRunner, tPrompt, 999);
+                int picked = Array.IndexOf(tDistinct, tAns[0]);
+                if (forbiddenMode >= 0 && picked == forbiddenMode)
+                    throw new InvalidOperationException(
+                        $"{tag}时教师选了模式 {picked}（加土印）—— 5 血面对 3 个 3/3 场攻，"
+                        + "既不清场也不回血，说明支付能力与预选期分支未被正确评估。");
+                if (sigils == 3 && picked != 2)
+                    throw new InvalidOperationException(
+                        $"3 土印时可支付全场打 4 清场，教师却选了模式 {picked}（应为模式 2）。");
+            }
         }
 
         // (L) 跨卡池适配在「无 encoder + 词表卡数不匹配」时必须给出可诊断的异常，
