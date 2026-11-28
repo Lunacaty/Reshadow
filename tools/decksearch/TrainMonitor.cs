@@ -105,14 +105,27 @@ internal static class TrainMonitor
         IReadOnlyList<Metric> metrics = Array.Empty<Metric>();
         var gates = new List<string>();
 
-        foreach (string raw in lines)
+        // 记录「当前阶段」是从第几行开始的：只有该行之后的进度才算数。
+        // 否则刚进入 Gen-3 时，页面会显示 Gen-2 遗留的 280/280（100%），
+        // 让「已进入新一代」看起来像「已经跑完」，属于会误导人的陈旧数据。
+        int phaseStartIndex = 0;
+        for (int i = 0; i < lines.Length; i++)
         {
+            var mStartProbe = StageStartRx.Match(lines[i].TrimEnd());
+            if (mStartProbe.Success) phaseStartIndex = i;
+        }
+
+        for (int lineIdx = 0; lineIdx < lines.Length; lineIdx++)
+        {
+            string raw = lines[lineIdx];
             string line = raw.TrimEnd();
             if (line.Length == 0) continue;
 
             var mProg = ProgressRx.Match(line);
             if (mProg.Success)
             {
+                // 只接受当前阶段开始之后的进度行。
+                if (lineIdx < phaseStartIndex) continue;
                 stageProgress = new StageProgress(
                     mProg.Groups["stage"].Value.Trim(),
                     int.Parse(mProg.Groups["done"].Value, CultureInfo.InvariantCulture),

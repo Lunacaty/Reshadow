@@ -20,122 +20,118 @@
   "stage4BootstrapMetrics": {
     "device": "cuda",
     "gpuName": "NVIDIA L4",
-    "modelParams": 2309773,
-    "totalSamples": 41487,
-    "trainSamples": 37338,
-    "valSamples": 4149,
+    "modelParams": 2310541,
+    "totalSamples": 41555,
+    "trainSamples": 37419,
+    "valSamples": 4136,
     "epochs": 12,
-    "elapsedSec": 67.88,
+    "elapsedSec": 73.05,
     "finalMetrics": {
-      "epoch": 12,
-      "policyLoss": 0.697,
-      "wdlLoss": 0.1598,
-      "auxLoss": 0.0318,
-      "beliefLoss": 0.8535,
-      "rnadKl": 0
+      "epoch": 3,
+      "policyLoss": 1.1291,
+      "wdlLoss": 0.4248,
+      "auxLoss": 0.0476,
+      "beliefLoss": 1.1766,
+      "rnadKl": 0.0,
+      "valPolicyLoss": 1.2022,
+      "valWdlLoss": 0.6867,
+      "valAuxLoss": 0.0546,
+      "valBeliefLoss": 1.4112,
+      "valComposite": 2.9312
     },
     "beliefRecall": {
       "samples": 1024,
-      "modelTop10Recall": 0.6796,
+      "modelTop10Recall": 0.6331,
       "uniformTop10Recall": 0.0505,
-      "liftOverUniform": 13.46
+      "liftOverUniform": 12.54
     }
   },
   "stage5RnadMetrics": [
     {
       "device": "cuda",
       "gpuName": "NVIDIA L4",
-      "modelParams": 2309773,
-      "totalSamples": 51084,
-      "trainSamples": 45975,
-      "valSamples": 5109,
+      "modelParams": 2310541,
+      "totalSamples": 53428,
+      "trainSamples": 48132,
+      "valSamples": 5296,
       "epochs": 10,
-      "elapsedSec": 82.7,
+      "elapsedSec": 95.22,
       "finalMetrics": {
-        "epoch": 10,
-        "policyLoss": 0.6007,
-        "wdlLoss": 0.1474,
-        "auxLoss": 0.0281,
-        "beliefLoss": 0.854,
-        "rnadKl": 0.1443
+        "epoch": 1,
+        "policyLoss": 1.1292,
+        "wdlLoss": 0.4412,
+        "auxLoss": 0.0473,
+        "beliefLoss": 1.2285,
+        "rnadKl": 0.0356,
+        "valPolicyLoss": 1.2021,
+        "valWdlLoss": 0.7123,
+        "valAuxLoss": 0.0521,
+        "valBeliefLoss": 1.3866,
+        "valComposite": 2.9324
       },
       "beliefRecall": {
         "samples": 1024,
-        "modelTop10Recall": 0.6525,
+        "modelTop10Recall": 0.6349,
         "uniformTop10Recall": 0.0505,
-        "liftOverUniform": 12.92
+        "liftOverUniform": 12.57
       }
     },
     {
       "device": "cuda",
       "gpuName": "NVIDIA L4",
-      "modelParams": 2309773,
-      "totalSamples": 60717,
-      "trainSamples": 54645,
-      "valSamples": 6072,
+      "modelParams": 2310541,
+      "totalSamples": 36378,
+      "trainSamples": 32795,
+      "valSamples": 3583,
       "epochs": 10,
-      "elapsedSec": 98.54,
+      "elapsedSec": 65.75,
       "finalMetrics": {
-        "epoch": 10,
-        "policyLoss": 0.5921,
-        "wdlLoss": 0.1366,
-        "auxLoss": 0.0251,
-        "beliefLoss": 0.8584,
-        "rnadKl": 0.2164
+        "epoch": 1,
+        "policyLoss": 1.1356,
+        "wdlLoss": 0.4963,
+        "auxLoss": 0.0489,
+        "beliefLoss": 1.2545,
+        "rnadKl": 0.0388,
+        "valPolicyLoss": 1.1894,
+        "valWdlLoss": 0.7544,
+        "valAuxLoss": 0.0533,
+        "valBeliefLoss": 1.407,
+        "valComposite": 2.9722
       },
       "beliefRecall": {
         "samples": 1024,
-        "modelTop10Recall": 0.6738,
+        "modelTop10Recall": 0.6207,
         "uniformTop10Recall": 0.0505,
-        "liftOverUniform": 13.34
+        "liftOverUniform": 12.29
       }
     },
     {
       "device": "cuda",
       "gpuName": "NVIDIA L4",
-      "modelParams": 2309773,
-      "totalSamples": 70433,
-      "trainSamples": 63389,
-      "valSamples": 7044,
+      "modelParams": 2310541,
+      "totalSamples": 47797,
+      "trainSamples": 43085,
+      "valSamples": 4712,
       "epochs": 10,
-      "elapsedSec": 117.77,
+      "elapsedSec": 84.92,
       "finalMetrics": {
-        "epoch": 10,
-        "policyLoss": 0.6001,
-        "wdlLoss": 0.1326,
-        "auxLoss": 0.0236,
-        "beliefLoss": 0.8585,
-        "rnadKl": 0.1258
+        "epoch": 1,
+        "policyLoss": 1.1243,
+        "wdlLoss": 0.4671,
+        "auxLoss": 0.0476,
+        "beliefLoss": 1.2336,
+        "rnadKl": 0.037,
+        "valPolicyLoss": 1.1968,
+        "valWdlLoss": 0.7254,
+        "valAuxLoss": 0.0507,
+        "valBeliefLoss": 1.3928,
+        "valComposite": 2.9428
       },
       "beliefRecall": {
         "samples": 1024,
-        "modelTop10Recall": 0.6746,
+        "modelTop10Recall": 0.6289,
         "uniformTop10Recall": 0.0505,
-        "liftOverUniform": 13.36
-      }
-    },
-    {
-      "device": "cuda",
-      "gpuName": "NVIDIA L4",
-      "modelParams": 2309773,
-      "totalSamples": 86373,
-      "trainSamples": 77735,
-      "valSamples": 8638,
-      "epochs": 6,
-      "elapsedSec": 53.91,
-      "finalMetrics": {
-        "epoch": 6,
-        "policyLoss": 1.0776,
-        "wdlLoss": 0.4092,
-        "auxLoss": 0.0411,
-        "beliefLoss": 0.9111,
-        "rnadKl": 0
-      },
-      "beliefRecall": {
-        "samples": 1024,
-        "modelTop10Recall": 0.6752,
-        "uniformTop10Recall": 0.0505,
-        "liftOverUniform": 13.37
+        "liftOverUniform": 12.45
       }
     }
   ],
@@ -143,111 +139,117 @@
     "challenger": "Pure ReshadowNet (0-Search)",
     "defender": "Legacy Greedy Pilot",
     "games": 112,
-    "wins": 71,
+    "wins": 85,
     "draws": 0,
-    "losses": 41,
+    "losses": 27,
     "interval": {
       "pairs": 56,
-      "mean": 0.6339,
-      "variance": 0.1681,
-      "low95": 0.4524,
-      "high95": 0.8154
+      "mean": 0.7589,
+      "variance": 0.1181,
+      "low95": 0.5774,
+      "high95": 0.9404
     }
   },
   "reshadowZeroVsLegacyGreedy": {
-    "challenger": "ReshadowZero (Belief \u002B Gumbel N=16)",
+    "challenger": "ReshadowZero (Belief \u002B Gumbel N=16 \u002B R-NaD)",
     "defender": "Legacy Greedy Pilot",
-    "games": 96,
-    "wins": 77,
+    "games": 112,
+    "wins": 84,
     "draws": 0,
-    "losses": 19,
+    "losses": 28,
     "interval": {
-      "pairs": 48,
-      "mean": 0.8021,
-      "variance": 0.1036,
-      "low95": 0.6061,
-      "high95": 0.9981
+      "pairs": 56,
+      "mean": 0.75,
+      "variance": 0.1182,
+      "low95": 0.5685,
+      "high95": 0.9315
     }
   },
   "reshadowZeroVsPureNet": {
-    "challenger": "ReshadowZero (Belief \u002B Gumbel N=16)",
+    "challenger": "ReshadowZero (Belief \u002B Gumbel N=16 \u002B R-NaD)",
     "defender": "Pure ReshadowNet (0-Search)",
-    "games": 96,
-    "wins": 70,
+    "games": 112,
+    "wins": 75,
     "draws": 0,
-    "losses": 26,
+    "losses": 37,
     "interval": {
-      "pairs": 48,
-      "mean": 0.7292,
-      "variance": 0.1272,
-      "low95": 0.5331,
-      "high95": 0.9252
+      "pairs": 56,
+      "mean": 0.6696,
+      "variance": 0.148,
+      "low95": 0.4882,
+      "high95": 0.8511
     }
   },
   "reshadowZeroVsShallowTeacher": {
-    "challenger": "ReshadowZero (Belief \u002B Gumbel N=16)",
+    "challenger": "ReshadowZero (Belief \u002B Gumbel N=16 \u002B R-NaD)",
     "defender": "Gen-0 Symbolic Beam Teacher (w=5,d=4)",
     "games": 112,
-    "wins": 56,
+    "wins": 52,
     "draws": 0,
-    "losses": 56,
+    "losses": 60,
     "interval": {
       "pairs": 56,
-      "mean": 0.5,
-      "variance": 0.1636,
-      "low95": 0.3185,
-      "high95": 0.6815
+      "mean": 0.4643,
+      "variance": 0.1169,
+      "low95": 0.2828,
+      "high95": 0.6458
     }
   },
   "zeroShotAstMaskedVsFullNet": {
     "challenger": "ReshadowZero (Unseen \u002B Seen High-Rarity AST-Only)",
     "defender": "ReshadowZero (Full ID \u002B AST)",
     "games": 96,
-    "wins": 54,
+    "wins": 44,
     "draws": 0,
-    "losses": 42,
+    "losses": 52,
     "interval": {
       "pairs": 48,
-      "mean": 0.5625,
-      "variance": 0.1769,
-      "low95": 0.3665,
-      "high95": 0.7585
+      "mean": 0.4583,
+      "variance": 0.1684,
+      "low95": 0.2623,
+      "high95": 0.6544
     }
   },
-  "tacticalPuzzlesPassed": 12,
+  "tacticalPuzzlesPassed": 11,
   "tacticalPuzzlesTotal": 12,
-  "exportedRnetPath": "E:\\text\\reshadow\\game\\tools\\decksearch\\models\\sv2_01_omega.rnet",
-  "totalElapsedSeconds": 1659.48,
+  "exportedRnetPath": "/content/reshadow/game/tools/decksearch/models/sv2_01_omega.rnet",
+  "totalElapsedSeconds": 12049.32,
   "gates": [
     {
       "gate": "4A \u4FE1\u5FF5\u7F51\u7EDC Top-10 \u53EC\u56DE\u63D0\u5347",
       "requirement": "\u003E= 2.50x",
-      "measured": 13.37,
+      "measured": 12.54,
       "passed": true
+    },
+    {
+      "gate": "4B Stage4 \u88F8\u7F51\u7EDC vs \u65E7\u8D2A\u5FC3",
+      "requirement": "\u003E= 0.75",
+      "measured": 0.6518,
+      "passed": false
     },
     {
       "gate": "4B-\u7EC8\u5BA1 \u6700\u7EC8\u88F8\u7F51\u7EDC vs \u65E7\u8D2A\u5FC3",
       "requirement": "\u003E= 0.75",
-      "measured": 0.6339,
-      "passed": false
+      "measured": 0.7589,
+      "passed": true
     },
     {
       "gate": "5A ReshadowZero vs \u96C6\u675F\u6559\u5E08(w5,d4)",
-      "requirement": "\u003E 0.58 \u4E14 Bernstein \u4E0B\u754C \u003E 0.53",
-      "measured": 0.5,
+      "requirement": "\u003E 0.58",
+      "measured": 0.4643,
       "passed": false
     },
     {
       "gate": "5B 12\u9053\u6807\u51C6\u6218\u672F\u6B8B\u5C40\u901A\u8FC7\u6570",
       "requirement": "== 12",
-      "measured": 12,
-      "passed": true
+      "measured": 11,
+      "passed": false
     },
     {
       "gate": "5C 10\u5F20\u672A\u89C1ID\u8679\u91D1\u5361\u7EAFAST\u96F6\u6837\u672C\u8870\u51CF",
       "requirement": "\u003C 0.03",
-      "measured": 0,
-      "passed": true
+      "measured": 0.0417,
+      "passed": false
     }
   ]
 }
