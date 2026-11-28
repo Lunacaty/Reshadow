@@ -749,15 +749,25 @@ public sealed class PrefixParser
         }
         if (cur.MatchPhrase("is", "given"))
         {
-            // "whenever a follower is given +attack or defense" —— 这是身材被修改的事件。
-            // 之前返回 PassiveAura：光环只在静态常驻时每帧求值一次，
-            // 「每当…被增益」这种**一次性触发**的语义完全丢失。
-            // CoreEvent.OnStatsModified 就是为此存在（Amount=攻击变化，SecondaryAmount=生命变化）。
-            while (!cur.IsAtEnd && cur.Current.Kind != TokKind.Comma) cur.Advance();
-            return CoreEvent.OnStatsModified;
+            // "whenever a follower is given +attack or defense" —— 这是身材被增益的事件（OnBuff）；
+            // "when an enemy follower is given - defense on the field" —— 带减号或未限定正号时保持 OnStatsModified。
+            bool isPlus = false, isMinus = false;
+            while (!cur.IsAtEnd && cur.Current.Kind != TokKind.Comma)
+            {
+                if (cur.Current.Text.StartsWith("+", StringComparison.Ordinal))
+                    isPlus = true;
+                else if (cur.Current.Kind == TokKind.Dash || cur.Current.Text.StartsWith("-", StringComparison.Ordinal))
+                    isMinus = true;
+                cur.Advance();
+            }
+            return isPlus && !isMinus ? CoreEvent.OnBuff : CoreEvent.OnStatsModified;
         }
+        if (cur.MatchPhrase("gains", "attack", "or", "defense", "from", "a", "buff"))
+            return CoreEvent.OnBuff;
+        if (cur.MatchPhrase("has", "its", "attack", "or", "defense", "modified", "by", "an", "effect"))
+            return CoreEvent.OnStatsModified;
         if (cur.MatchPhrase("is", "discarded")) return CoreEvent.OnDiscard;
-        if (cur.MatchPhrase("is", "invoked"))   return CoreEvent.OnEnterField;
+        if (cur.MatchPhrase("is", "invoked"))   return CoreEvent.OnInvoke;
         if (cur.MatchPhrase("is", "summoned")) return CoreEvent.OnSummon;
         if (cur.MatchPhrase("is", "played")) return CoreEvent.OnPlay;
         return null;

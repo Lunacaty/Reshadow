@@ -77,6 +77,7 @@ public partial class BattleScreenRoot : Control
     private readonly HashSet<long> _pendingEvolveVisual = new();
 
     private bool _handExpanded;
+    private bool _externalAttackDrag;
 
     /// <summary>当前手牌区矩形（全局坐标），由 RebuildHand 更新。</summary>
     private Rect2 _handRect;
@@ -366,7 +367,7 @@ public partial class BattleScreenRoot : Control
                 bool isNet = IsRemote || _authHost != null;
                 _result = new MatchResultOverlay();
                 AddChild(_result);
-                _result.Setup(victory, _ctrl.State.TurnNumber, isNet);
+                _result.Setup(victory, _ctrl.State.PlayerTurnNumber(_ctrl.State.ActivePlayer), isNet);
                 if (isNet)
                 {
                     _result.OnRematch += () => OnExitToDecks?.Invoke();
@@ -431,16 +432,7 @@ public partial class BattleScreenRoot : Control
             _actionPanel.ShowForEntity(ldr);
         };
 
-        _allyLeader.OnEvolveOrbClicked += isSuper =>
-        {
-            if (IsInputBlocked) return;
-            var target = _actionPanel.BoundEntity;
-            if (target == null) return;
-            // 进入预选后收起左上角详情面板：否则它会挡在画面左侧（174 号文档 BUG4）。
-            _actionPanel.HidePanel();
-            if (IsRemote) { RemoteEvolve(target.EntityId, isSuper); return; }
-            if (_ctrl.TryEvolve(target, isSuper)) Rebuild();
-        };
+        // 已移除「选中随从时点进化点直接进化」：防止误触，进化统一通过操作面板按钮触发。
         // 敌方主战者的进化球**不接线**（179 号文档 D3）：
         // 它属于对手，点它不该让我方随从进化。
         // 早先这里也绑了 TryEvolve，点敌方 EP/SEP 球会触发我方进化。
@@ -489,6 +481,7 @@ public partial class BattleScreenRoot : Control
         _actionPanel.IsInputBlocked = () => IsInputBlocked;
         _actionPanel.Setup(_ctrl);
         _actionPanel.OnEntityChanged += _ => Rebuild();
+        _actionPanel.OnSelectionChanged += SyncBoardSelection;
         AddChild(_actionPanel);
 
         _pageBtn = new Button { Text = "", Position = new Vector2(52, 312) };
@@ -816,16 +809,19 @@ public partial class BattleScreenRoot : Control
 
             var w = new BoardUnitWidget();
             w.BindDirector(_anims);
-            bool canAtk = playerId == 0 && _ctrl.CanAttackWith(e);
-            bool selected = _actionPanel.BoundEntity != null
+            int oppId = 1 - playerId;
+            bool isActiveSide = _ctrl?.State != null && playerId == _ctrl.State.ActivePlayer;
+            bool canAtkFace = isActiveSide && _ctrl?.Runner?.Combat != null
+                              && _ctrl.State.Players[oppId].Leader != null
+                              && _ctrl.Runner.Combat.CanAttackIgnoringWard(e, _ctrl.State.Players[oppId].Leader);
+            bool canAtkFollower = isActiveSide && !canAtkFace && _ctrl?.Runner?.Combat != null
+                                  && _ctrl.State.Players[oppId].Board.Any(t => _ctrl.Runner.Combat.CanAttack(e, t, out _));
+            bool canAtk = playerId == 0 ? _ctrl.CanAttackWith(e) : (canAtkFace || canAtkFollower);
+            bool selected = _actionPanel != null && _actionPanel.Visible
+                            && _actionPanel.BoundEntity != null
+                            && _actionPanel.BoundEntity.Zone == ZoneRef.Board
                             && _actionPanel.BoundEntity.EntityId == e.EntityId;
-            // 能否打脸直接问游戏规则本身 —— CanAttack 已经把守护挡路、
-            // cannot_attack_leaders、突进/进化当回合限制都算进去了，
-            // 界面另写一套判断只会跟规则漂移。
-            bool canAtkLeader = canAtk
-                                && _ctrl?.Runner?.Combat != null
-                                && _ctrl.State?.Players[1].Leader != null
-                                && _ctrl.Runner.Combat.CanAttack(e, _ctrl.State.Players[1].Leader, out _);
+            bool canAtkLeader = canAtk && canAtkFace;
             w.Setup(e, selected, canAtk, canAtkLeader);
 
             if (movedSlot)
@@ -854,9 +850,10 @@ public partial class BattleScreenRoot : Control
                     return true;
 
                 _actionPanel.ShowForEntity(ent);
+                SyncBoardSelection();
                 return false;
             };
-            w.OnRightClicked += ent => _actionPanel.ShowForEntity(ent);
+            w.OnRightClicked += ent => { _actionPanel.ShowForEntity(ent); SyncBoardSelection(); };
 
             // 第一层（无条件动画）：只要未处于阻塞态，随时可拿起就绪随从进入浮动瞄准状态！
             w.OnDragAttackStarted += (ent, pos) =>
@@ -865,6 +862,7 @@ public partial class BattleScreenRoot : Control
                 // 发起攻击时绝不保留详情弹窗：它会挡住瞄准线，
                 // 而且玩家此刻的注意力在攻击目标上。
                 _actionPanel?.HidePanel();
+                SyncBoardSelection();
                 _anims.SetAiming(ent.EntityId);
                 _attacker = ent;
                 _field.IsDraggingAttack = true;
@@ -1010,16 +1008,42 @@ public partial class BattleScreenRoot : Control
                 _lastBoardEntities[e.EntityId] = e;
 
         var log = _ctrl.State.EventLog;
-        for (int i = _lastEventIdx; i < log.Count; i++)
+        var batch = new List<VmEvent>(Math.Max(0, log.Count - _lastEventIdx));
+        for (int i = _lastEventIdx; i < log.Count; i++) batch.Add(log[i]);
+
+        // 敌方从手牌打出随从/护符时，内核先发 OnEnterField 再发 OnPlay；
+        // 视觉上必须先悬浮展示敌方打出的牌（OnPlay），再让棋子入场现身（OnEnterField），
+        // 同时立刻把该棋子置为隐身预备态（PrepareEnter），避免卡面还没展示完棋子就先蹦出来。
+        for (int i = 0; i < batch.Count; i++)
         {
-            var ev = log[i];
+            if (batch[i].Kind != CoreEvent.OnPlay) continue;
+            bool isMinePlay = batch[i].PlayerId < 0 || batch[i].PlayerId == _ctrl.MyPlayerId;
+            long playEid = batch[i].Subject?.EntityId ?? -1;
+            if (isMinePlay || playEid < 0) continue;
+
+            for (int j = 0; j < i; j++)
+            {
+                if (batch[j].Kind == CoreEvent.OnEnterField && (batch[j].Subject?.EntityId ?? -1) == playEid)
+                {
+                    _anims.PrepareEnter(playEid, BoardUnitWidget.UnitH);
+                    var playEv = batch[i];
+                    batch.RemoveAt(i);
+                    batch.Insert(j, playEv);
+                    break;
+                }
+            }
+        }
+
+        for (int i = 0; i < batch.Count; i++)
+        {
+            var ev = batch[i];
 
             // 手动超进化会先后发出 OnEvolve 与 OnSuperEvolve 两条事件；
             // 合并为一次【超进化阻塞动画】，避免同一个随从连翻两次面。
             if (ev.Kind == CoreEvent.OnEvolve
-                && i + 1 < log.Count
-                && log[i + 1].Kind == CoreEvent.OnSuperEvolve
-                && log[i + 1].Subject?.EntityId == ev.Subject?.EntityId)
+                && i + 1 < batch.Count
+                && batch[i + 1].Kind == CoreEvent.OnSuperEvolve
+                && batch[i + 1].Subject?.EntityId == ev.Subject?.EntityId)
             {
                 continue;
             }
@@ -1237,10 +1261,17 @@ public partial class BattleScreenRoot : Control
 
                         var c = CenterOf(ev.Subject, ownerPid);
                         _anims.PlayStatPulse(sid, buff);
-                        // 攻击/生命两个分量都显示：「+2/+2」「-2/-0」。
-                        string S(int v) => (v >= 0 ? "+" : "") + v;
-                        string txt = S(da) + "/" + S(dl);
-                        if (buff) _vfx.PlayBuff(c, txt); else _vfx.PlayDebuff(c, txt);
+                        if (sid < 0 && da == 0 && dl != 0)
+                        {
+                            _vfx.PlayMaxLifeChange(c, dl);
+                        }
+                        else
+                        {
+                            // 攻击/生命两个分量都显示：「+2/+2」「-2/-0」。
+                            string S(int v) => (v >= 0 ? "+" : "") + v;
+                            string txt = S(da) + "/" + S(dl);
+                            if (buff) _vfx.PlayBuff(c, txt); else _vfx.PlayDebuff(c, txt);
+                        }
                     }));
                 }
                 break;
@@ -1279,6 +1310,98 @@ public partial class BattleScreenRoot : Control
                 if (sid >= 0) RebuildHand();
                 break;
             }
+            case CoreEvent.OnBurialRite:
+            {
+                _seq.Enqueue(new Seq().Do(() =>
+                {
+                    Vector2 c = CenterOf(ev.Subject, ownerPid);
+                    _vfx.PlayBurialRite(c);
+                    SpawnBurst(c, 16, 110f, new Color("A855F7"), 0.55f, -35f, 3.0f);
+                }));
+                break;
+            }
+            case CoreEvent.OnBoardMerge:
+            {
+                _seq.Enqueue(new Seq().Do(() =>
+                {
+                    Vector2 c = CenterOf(ev.Subject, ownerPid);
+                    _vfx.PlayBoardMerge(c);
+                    SpawnBurst(c, 20, 140f, new Color("22D3EE"), 0.55f, -30f, 3.2f);
+                }));
+                break;
+            }
+            case CoreEvent.OnManeuver:
+            {
+                _seq.Enqueue(new Seq().Do(() =>
+                {
+                    Vector2 c = CenterOf(ev.Subject, ownerPid);
+                    _vfx.PlayManeuver(c);
+                }));
+                break;
+            }
+            case CoreEvent.OnCounterChange:
+            {
+                string cname = ev.CounterName ?? "";
+                if (string.Equals(cname, "extra_turn", StringComparison.OrdinalIgnoreCase) && ev.Amount > 0)
+                {
+                    int extraCnt = ev.Amount;
+                    _seq.Enqueue(new Seq()
+                        .Do(() =>
+                        {
+                            Vector2 c = Size * 0.5f;
+                            _vfx.PlayDimensionShiftGate(c, extraCnt);
+                            SpawnBurst(c, 32, 220f, new Color("38BDF8"), 0.85f, -30f, 3.8f);
+                            SpawnBurst(c, 24, 180f, new Color("FDE047"), 0.75f, -40f, 3.2f);
+                        })
+                        .Wait(1.25f));
+                }
+                else if (string.Equals(cname, "special_win", StringComparison.OrdinalIgnoreCase))
+                {
+                    _seq.Enqueue(new Seq()
+                        .Do(() =>
+                        {
+                            Vector2 c = Size * 0.5f;
+                            _vfx.PlaySpecialWin(c);
+                            SpawnBurst(c, 36, 240f, new Color("FACC15"), 0.90f, -40f, 3.6f);
+                        })
+                        .Wait(1.10f));
+                }
+                else if (string.Equals(cname, "replace_deck", StringComparison.OrdinalIgnoreCase))
+                {
+                    _seq.Enqueue(new Seq()
+                        .Do(() =>
+                        {
+                            Vector2 c = Size * 0.5f;
+                            _vfx.PlayReplaceDeck(c);
+                            SpawnBurst(c, 22, 160f, new Color("F43F5E"), 0.65f, -30f, 3.0f);
+                        })
+                        .Wait(0.45f));
+                }
+                else if (string.Equals(cname, "reset_attack", StringComparison.OrdinalIgnoreCase))
+                {
+                    _seq.Enqueue(new Seq().Do(() => _vfx.PlayResetAttack(CenterOf(ev.Subject, ownerPid))));
+                }
+                else if (string.Equals(cname, "cost_mod", StringComparison.OrdinalIgnoreCase) && ev.Amount != 0)
+                {
+                    int delta = ev.Amount;
+                    _seq.Enqueue(new Seq().Do(() => _vfx.PlayCostModify(CenterOf(ev.Subject, ownerPid), delta)));
+                }
+                break;
+            }
+
+            case CoreEvent.OnInvoke:
+            {
+                _seq.Enqueue(new Seq()
+                    .Do(() =>
+                    {
+                        Vector2 c = CenterOf(ev.Subject, ownerPid);
+                        _vfx.PlayInvoke(c);
+                        SpawnBurst(c, 18, 130f, new Color("38BDF8"), 0.55f, -50f, 3.0f);
+                    })
+                    .Wait(0.28f));
+                break;
+            }
+
             case CoreEvent.OnEnterField:
             {
                 // 入队瞬间先将随从设为隐身预备态（Alpha = 0），
@@ -1617,6 +1740,32 @@ public partial class BattleScreenRoot : Control
         }
     }
 
+    /// <summary>返回棋子包含 LayoutOffset 后的真实可见全局矩形（不改写 HBoxContainer 的 Position）。</summary>
+    private static Rect2 VisualGlobalRect(BoardUnitWidget w)
+    {
+        var r = w.GetGlobalRect();
+        r.Position += w.Motion.LayoutOffset;
+        return r;
+    }
+
+    /// <summary>同步战场棋子的选中态，使点击棋子时立刻出现/消失底部金菱箭头。</summary>
+    private void SyncBoardSelection()
+    {
+        long boundId = (_actionPanel != null && _actionPanel.Visible
+                        && _actionPanel.BoundEntity != null
+                        && _actionPanel.BoundEntity.Zone == ZoneRef.Board)
+            ? _actionPanel.BoundEntity.EntityId : -1;
+        void SyncIn(Node container)
+        {
+            if (container == null || !IsInstanceValid(container)) return;
+            foreach (var w in BoardUnitsOf(container))
+                if (IsInstanceValid(w))
+                    w.SetSelected(boundId >= 0 && w.Entity != null && w.Entity.EntityId == boundId);
+        }
+        SyncIn(_boardAlly);
+        SyncIn(_boardFoe);
+    }
+
     private void ApplyMotionsToWidgets()
     {
         ApplyMotionsIn(_boardAlly);
@@ -1701,7 +1850,7 @@ public partial class BattleScreenRoot : Control
         foreach (var wd in BoardUnitsOf(_boardFoe))
         {
             if (wd.Entity == null || !IsInstanceValid(wd)) continue;
-            if (wd.GetGlobalRect().HasPoint(pointer)) { hoveredW = wd; break; }
+            if (VisualGlobalRect(wd).HasPoint(pointer)) { hoveredW = wd; break; }
         }
         long hoveredId = hoveredW?.Entity?.EntityId ?? -1;
         bool hoverLeader = _foeLeader != null && IsInstanceValid(_foeLeader)
@@ -1792,7 +1941,7 @@ public partial class BattleScreenRoot : Control
         foreach (var w in BoardUnitsOf(_boardFoe))
         {
             if (w.Entity == null) continue;
-            if (!w.GetGlobalRect().HasPoint(screenPos)) continue;
+            if (!VisualGlobalRect(w).HasPoint(screenPos)) continue;
             if (!legal.Contains(w.Entity.EntityId)) continue;
 
             _lastHitBySuperEvolved = atk.IsSuperEvolved;
@@ -2081,6 +2230,60 @@ public partial class BattleScreenRoot : Control
 
     public override void _Input(InputEvent @event)
     {
+        // 死亡/重排动画期间，存活随从由 LayoutOffset 视觉滞留在旧位置：
+        // 在 _Input 阶段按 VisualGlobalRect 优先命中屏幕上看到的随从并完整驱动拖拽攻击，
+        // 避免 Godot 按未偏移的 HBoxContainer 槽位点空或误点到隔壁随从。
+        if (_externalAttackDrag && _attacker != null)
+        {
+            if (@event is InputEventMouseMotion emm)
+            {
+                _field.AttackDragCurrent = emm.Position;
+                _field.QueueRedraw();
+                RefreshAttackTargetStates(emm.Position);
+                return;
+            }
+            if (@event is InputEventMouseButton emb && !emb.Pressed && emb.ButtonIndex == MouseButton.Left)
+            {
+                _externalAttackDrag = false;
+                ReleaseAttack(emb.Position);
+                GetViewport().SetInputAsHandled();
+                return;
+            }
+        }
+        else if (!IsInputBlocked && _attacker == null && !_draggingPlay
+                 && _boardAlly != null && IsInstanceValid(_boardAlly)
+                 && @event is InputEventMouseButton amb && amb.Pressed && amb.ButtonIndex == MouseButton.Left)
+        {
+            foreach (var w in BoardUnitsOf(_boardAlly))
+            {
+                if (!IsInstanceValid(w) || w.Entity == null) continue;
+                if (w.Motion.LayoutOffset.LengthSquared() <= 1f) continue;
+                var vr = VisualGlobalRect(w);
+                if (!vr.HasPoint(amb.Position)) continue;
+
+                if (_ctrl != null && _ctrl.CanAttackWith(w.Entity))
+                {
+                    _externalAttackDrag = true;
+                    _actionPanel?.HidePanel();
+                    SyncBoardSelection();
+                    _anims.SetAiming(w.Entity.EntityId);
+                    _attacker = w.Entity;
+                    _field.IsDraggingAttack = true;
+                    _field.AttackDragStart = vr.GetCenter();
+                    _field.AttackDragCurrent = amb.Position;
+                    _field.QueueRedraw();
+                    RefreshAttackTargetStates(amb.Position);
+                }
+                else
+                {
+                    _actionPanel?.ShowForEntity(w.Entity);
+                    SyncBoardSelection();
+                }
+                GetViewport().SetInputAsHandled();
+                return;
+            }
+        }
+
         if (@event is InputEventMouseMotion mm && _draggingPlay && _draggingCard != null)
         {
             _dragTarget = mm.Position;
@@ -2237,6 +2440,7 @@ public partial class BattleScreenRoot : Control
 
             if (shouldPlay)
             {
+                _actionPanel?.HidePanel();
                 SpawnBurst(_dragPos, 26, 190f, new Color("FDE68A"), 0.62f, -20f, 3.0f);
                 if (IsRemote) { RemotePlayCard(card.EntityId); return; }
                 _ctrl.TryPlayCard(card, out _);
@@ -2332,13 +2536,19 @@ public partial class BattleScreenRoot : Control
 
     private void RestartMatch()
     {
-        foreach (var ov in new Control[] { _mulligan, _pending, _result })
+        Resized -= LayoutBattlefield;
+        foreach (Node ch in GetChildren())
         {
-            if (ov != null && IsInstanceValid(ov)) ov.QueueFree();
+            RemoveChild(ch);
+            ch.QueueFree();
         }
         _mulligan = null;
         _pending = null;
         _result = null;
+        _infoModal = null;
+        _attacker = null;
+        _pressedCard = null;
+        _handExpanded = false;
         _aiTimer = 0;
         _lastEventIdx = 0;
         _unitCenters.Clear();
@@ -2347,13 +2557,11 @@ public partial class BattleScreenRoot : Control
         _pendingLifeDelta.Clear();
         _pendingAtkDelta.Clear();
         _pendingEvolveVisual.Clear();
-        foreach (var p in _dyingProxies.Values)
-            if (IsInstanceValid(p)) p.QueueFree();
         _dyingProxies.Clear();
         _anims.ClearAll();
         _seq.Clear();
 
-        Boot(_store, _myDeck, _foeDeck);
+        Boot(_store, _myDeck, _foeDeck, firstPlayer: System.Random.Shared.Next(2));
     }
 
     /// <summary>
@@ -2388,7 +2596,7 @@ public partial class BattleScreenRoot : Control
         {
             if (def == null) continue;
             var e = _ctrl.State.SpawnCard(def.CardId, ZoneRef.Board, 0);
-            if (e != null) e.EnteredTurn = _ctrl.State.TurnNumber - 1;
+            if (e != null) e.EnteredTurn = _ctrl.State.PlayerTurnNumber(e.PlayerId) - 1;
         }
 
         // 与 SpawnBoardDemo 同理：推游标必须在 Rebuild 之前。
@@ -2541,11 +2749,11 @@ public partial class BattleScreenRoot : Control
             // 否则演示场面里的随从全都不能攻击，
             // 实机摸不到「按住随从选目标」那套交互。
             var ally = _ctrl.State.SpawnCard(ids[i], ZoneRef.Board, _ctrl.MyPlayerId);
-            if (ally != null) ally.EnteredTurn = _ctrl.State.TurnNumber - 1;
+            if (ally != null) ally.EnteredTurn = _ctrl.State.PlayerTurnNumber(ally.PlayerId) - 1;
 
             var foe = _ctrl.State.SpawnCard(ids[i], ZoneRef.Board,
                                             _ctrl.MyPlayerId == 0 ? 1 : 0);
-            if (foe != null) foe.EnteredTurn = _ctrl.State.TurnNumber - 1;
+            if (foe != null) foe.EnteredTurn = _ctrl.State.PlayerTurnNumber(foe.PlayerId) - 1;
         }
 
         // 演示随从应当**直接就位**，不要排队播入场动画。

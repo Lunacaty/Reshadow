@@ -147,7 +147,7 @@ public partial class LeaderMedallionWidget : Control
         if (leader?.Def == null) return;
         var font = ThemeDB.FallbackFont;
 
-        var clanCol = SvWbTheme.ClanColor(leader.Def.Clan.IsValid ? leader.Def.Clan.Name : null);
+        var clanCol = SvWbTheme.ClanColor(leader.Clan.IsValid ? leader.Clan.Name : null);
 
         float l = FrameL, w = FrameW, t = FrameT, h = FrameH;
 
@@ -177,7 +177,7 @@ public partial class LeaderMedallionWidget : Control
         Vector2 c = new(l + w * 0.5f, FlipY(t + h * 0.55f));
         DrawCircle(c, 30f, clanCol.Lightened(0.10f) with { A = 0.35f });
         DrawArc(c, 30f, 0, Mathf.Tau, 32, new Color(0.9f, 0.94f, 1f, 0.25f), 1.5f);
-        string initial = SvWbTheme.ClanDisplayZh(leader.Def.Clan.IsValid ? leader.Def.Clan.Name : null);
+        string initial = SvWbTheme.ClanDisplayZh(leader.Clan.IsValid ? leader.Clan.Name : null);
         if (initial.Length > 1) initial = initial.Substring(0, 1);
         var isz = font.GetStringSize(initial, HorizontalAlignment.Left, -1, 30);
         // 职业汉字纹章整句渐变（190 号文档 问题 3 ③）。
@@ -214,7 +214,6 @@ public partial class LeaderMedallionWidget : Control
         // 之前 EP 在 x=2、SEP 在 x=168，距中线 118 / 48 ——
         // 肉眼看起来就是「EP 悬空吊在左边、SEP 贴着框」。
         int ep = _ctrl.ReadCounter(_playerId, "ep");
-        int sep = _ctrl.ReadCounter(_playerId, "sep");
 
         // 球心落在拱框两肩上，且左右等距；
         // 纵向贴着横梁内侧（我方在上沿、敌方在下沿）。
@@ -222,8 +221,9 @@ public partial class LeaderMedallionWidget : Control
         float orbDx = FrameW * 0.5f - 14f;   // 距中线的水平偏移，左右同值
         DrawEvolutionOrb(new Vector2(FrameCx - orbDx, orbY), ep,
                          new Color("F59E0B"), "EP", font);
-        DrawEvolutionOrb(new Vector2(FrameCx + orbDx, orbY), sep,
-                         new Color("A855F7"), "SEP", font);
+        if (_ctrl.State.Rules.SuperEvolutionEnabled)
+            DrawEvolutionOrb(new Vector2(FrameCx + orbDx, orbY), _ctrl.ReadCounter(_playerId, "sep"),
+                             new Color("A855F7"), "SEP", font);
 
         // 候选态：主战者也能被点选时，套一圈金色呼吸光环。
         // 没有它，玩家会以为「只有随从能选」，对着主战者犹豫。
@@ -320,7 +320,8 @@ public partial class LeaderMedallionWidget : Control
         var epC = new Vector2(FrameCx - orbDx, orbY);
         var sepC = new Vector2(FrameCx + orbDx, orbY);
 
-        if (mb.Position.DistanceTo(sepC) <= OrbRadius + 3f) { OnEvolveOrbClicked?.Invoke(true); AcceptEvent(); }
+        if (_ctrl?.State.Rules.SuperEvolutionEnabled == true && mb.Position.DistanceTo(sepC) <= OrbRadius + 3f)
+        { OnEvolveOrbClicked?.Invoke(true); AcceptEvent(); }
         else if (mb.Position.DistanceTo(epC) <= OrbRadius + 3f) { OnEvolveOrbClicked?.Invoke(false); AcceptEvent(); }
         else { OnLeaderClicked?.Invoke(); AcceptEvent(); }
     }

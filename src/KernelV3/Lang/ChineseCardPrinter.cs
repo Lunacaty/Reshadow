@@ -49,9 +49,12 @@ public sealed class ChineseCardPrinter
             BaseCost = card.BaseCost,
             BaseAttack = card.BaseAttack,
             BaseLife = card.BaseLife,
+            EvolvedStats = card.EvolvedStats,
+            SuperEvolvedStats = card.SuperEvolvedStats,
             DeckModifiers = card.DeckModifiers,
             HasFuse = card.HasFuse,
             FuseMaterialFilter = card.FuseMaterialFilter,
+            PlayVariants = card.PlayVariants,
             Abilities = card.Abilities,
             InnateKeywords = card.InnateKeywords,
         };
@@ -64,6 +67,9 @@ public sealed class ChineseCardPrinter
         if (card == null) return "";
         var sb = new StringBuilder();
 
+        if (card.EvolvedStats is { } evolved) sb.Append("进化后身材 ").Append(evolved).Append('\n');
+        if (card.SuperEvolvedStats is { } super) sb.Append("超进化后身材 ").Append(super).Append('\n');
+
         // ⓪ 构筑期修正：放在最前面，用【构筑规则】前缀与战斗效果区分开。
         // 这类词条在对局中完全不生效，混在能力里会让人以为它能打出来。
         var deckLines = DeckModifierLines(card.DeckModifiers).ToList();
@@ -74,6 +80,14 @@ public sealed class ChineseCardPrinter
         }
 
         // ① 融合声明
+        if (card.TreatedAsCardIds is { Count: > 0 })
+        {
+            foreach (int tid in card.TreatedAsCardIds)
+            {
+                string tn = Packs.AuthoritativeNames.ChineseOf(tid);
+                sb.Append("※此卡片视为").Append(!string.IsNullOrEmpty(tn) ? "《" + tn + "》" : "#" + tid).Append("。\n");
+            }
+        }
         if (card.HasFuse)
         {
             sb.Append("【融合】");
@@ -82,17 +96,23 @@ public sealed class ChineseCardPrinter
         }
 
         // ② 激奏 / 结晶分栏
-        if (card.AccelerateDef != null)
+        foreach (var tier in card.AccelerateDefs.OrderBy(a => a.BaseCost))
         {
-            sb.Append("【激奏】").Append(card.AccelerateDef.BaseCost).Append('；');
+            sb.Append("【激奏】").Append(tier.BaseCost).Append('；');
             // 激奏本质是「作为法术打出」，不能印成【入场曲】。
-            sb.Append(PrintAbilities(card.AccelerateDef.Abilities, CardKind.Spell));
+            sb.Append(PrintAbilities(tier.Abilities, CardKind.Spell));
             sb.Append("\n----------\n");
         }
         if (card.CrystallizeDef != null)
         {
-            sb.Append("【结晶】").Append(card.CrystallizeDef.BaseCost).Append('；');
-            sb.Append(PrintAbilities(card.CrystallizeDef.Abilities, CardKind.Amulet));
+            var form = card.CrystallizeDef;
+            sb.Append("【结晶】").Append(form.BaseCost).Append('；');
+            foreach (var trait in form.Traits) sb.Append("【").Append(trait.Name).Append("】");
+            foreach (var keyword in form.InnateKeywords) sb.Append("【").Append(KeywordZh(keyword.Name)).Append("】");
+            if (form.InnateCounters != null)
+                foreach (var (counter, amount) in form.InnateCounters)
+                    sb.Append("初始【").Append(CounterZh(counter.Name)).Append("】值为").Append(amount).Append("。");
+            sb.Append(PrintAbilities(form.Abilities, CardKind.Amulet));
             sb.Append("\n----------\n");
         }
 
@@ -116,6 +136,14 @@ public sealed class ChineseCardPrinter
             .Select(k => "【" + KeywordZh(k.Name) + "】");
         var allKw = innate.Concat(keywords).Where(x => !string.IsNullOrEmpty(x)).Distinct().ToList();
         if (allKw.Count > 0) sb.Append(string.Join("", allKw)).Append('\n');
+
+        foreach (var variant in card.PlayVariants)
+        {
+            var variantName = string.IsNullOrEmpty(variant.CardName) ? "#" + variant.CardId : CardZh(variant.CardName);
+            sb.Append("【出牌抉择】");
+            if (!IsTrue(variant.Condition)) sb.Append("若").Append(PrintBool(variant.Condition)).Append('，');
+            sb.Append("可作为《").Append(variantName).Append("》打出。\n");
+        }
 
         foreach (var ab in actives)
         {
@@ -182,11 +210,49 @@ public sealed class ChineseCardPrinter
         foreach (var n in ab.Body ?? Array.Empty<EffectNode>())
         {
             if (n is ModifyKeywordNode mk && mk.Op == KeywordOp.Grant)
-                parts.Add(PrintKeyword(mk));
+            {
+                if (mk.Keyword.Name is "combat_damage_by_life" or "redirect_damage_to_enemy_leader" || !IsTrue(ab.Condition))
+                {
+                    string timing = ab.Trigger?.DuringTurn switch
+                    {
+                        TurnOwnerScope.Self => "我方回合中，",
+                        TurnOwnerScope.Opponent => "敌方回合中，",
+                        _ => "",
+                    };
+                    string condition = IsTrue(ab.Condition) ? "" : "若" + PrintBool(ab.Condition) + "，";
+                    parts.Add(timing + condition + PrintNode(mk));
+                }
+                else parts.Add(PrintKeyword(mk));
+            }
+            else if (n is GrantAbilityNode)
+            {
+                string condition = IsTrue(ab.Condition) ? "" : "若" + PrintBool(ab.Condition) + "，";
+                parts.Add("此卡在场期间，" + condition + PrintNode(n));
+            }
+            else if (n is DuplicateHandAdditionsNode duplicate)
+            {
+                string timing = ab.Trigger?.DuringTurn switch
+                {
+                    TurnOwnerScope.Self => "我方回合中，", TurnOwnerScope.Opponent => "敌方回合中，", _ => "",
+                };
+                string condition = IsTrue(ab.Condition) ? "" : "若" + PrintBool(ab.Condition) + "，";
+                parts.Add(timing + condition + PrintNode(duplicate));
+            }
             else if (n is DamageModifierNode dm)
                 // 写在 PassiveAura 里的常驻减伤 / 伤害上限，
                 // 必须出现在卡面顶行的常驻段，否则读者看到的是一张白卡。
                 parts.Add(PrintNode(dm));
+            else if (ab.Trigger?.ActiveZone == ActiveZoneScope.Hand && ModifyCostNode.IsHandCostRule(n))
+            {
+                string timing = ab.Trigger.DuringTurn switch
+                {
+                    TurnOwnerScope.Self => "我方回合中，",
+                    TurnOwnerScope.Opponent => "敌方回合中，",
+                    _ => "",
+                };
+                string condition = IsTrue(ab.Condition) ? "" : "若" + PrintBool(ab.Condition) + "，";
+                parts.Add("此卡在手牌期间，" + timing + condition + PrintNode(n));
+            }
             else if (n is ModifyCounterNode mc && mc.Op == CounterOp.Set)
                 parts.Add("初始【" + CounterZh(mc.Counter.Name) + "】值为" + PrintNum(mc.Delta) + "。");
         }
@@ -248,7 +314,18 @@ public sealed class ChineseCardPrinter
         return sb.ToString().TrimEnd();
     }
 
+    private CoreEvent? _printedEvent;
+
     public string PrintAbility(AbilityDef ab, CardKind kind = CardKind.Follower)
+    {
+        if (ab == null) return "";
+        var previous = _printedEvent;
+        _printedEvent = ab.Trigger?.Event;
+        try { return PrintTriggeredAbility(ab, kind); }
+        finally { _printedEvent = previous; }
+    }
+
+    private string PrintTriggeredAbility(AbilityDef ab, CardKind kind)
     {
         if (ab == null) return "";
         var sb = new StringBuilder();
@@ -374,7 +451,8 @@ public sealed class ChineseCardPrinter
         // 读者完全不知道是哪张卡进入了战场。
         if (trig.SubjectFilter != null && trig.SubjectFilter.SourceKind != TargetSourceKind.Slot)
         {
-            string who = PrintTarget(trig.SubjectFilter, forTriggerSubject: true);
+            string who = PrintTarget(trig.SubjectFilter, forTriggerSubject: true,
+                omitBoardZone: trig.Event == CoreEvent.OnEnterField);
             string verb = EventVerbZh(trig.Event, trig.SecondaryEvent);
 
             // 及物动词（打出 / 融合 / 舍弃 / 抽牌…）必须放在宾语**前面**：
@@ -393,11 +471,14 @@ public sealed class ChineseCardPrinter
 
         // 「你做了某件事」类（融合 / 魔力增幅 / 选模式）：主体是玩家，不是某张卡。
         if (trig.SubjectFilter == null && trig.Event is CoreEvent.OnFuse or CoreEvent.OnSpellboost
-            or CoreEvent.OnSelectMode or CoreEvent.OnEarthRite)
+            or CoreEvent.OnSelectMode or CoreEvent.OnEarthRite or CoreEvent.OnBurialRite or CoreEvent.OnBoardMerge)
         {
             string verb = EventVerbZh(trig.Event, trig.SecondaryEvent);
             return "每当我方进行" + verb + "时，";
         }
+        if (trig.SubjectFilter == null && trig.Event == CoreEvent.OnNecromancy) return "每当我方发动唤灵时，";
+        if (trig.SubjectFilter == null && trig.Event == CoreEvent.OnSpendPp) return "每当我方消费能量点时，";
+        if (trig.SubjectFilter == null && trig.Event == CoreEvent.OnSpendEp) return "每当我方消费进化点时，";
         // 法术的打出效果没有触发头，直接印正文。
         if (isSpellCast) return "";
 
@@ -419,6 +500,8 @@ public sealed class ChineseCardPrinter
             CoreEvent.OnClash => "【交战时】",
             CoreEvent.OnDamaged => "【受到伤害时】",
             CoreEvent.OnHealed => "【回复时】",
+            CoreEvent.OnBuff => "【因能力获得攻防增益时】",
+            CoreEvent.OnStatsModified => "【攻防被能力改变时】",
             CoreEvent.OnEngage => "【启动】",
             CoreEvent.OnFuse => "【融合时】",
             CoreEvent.OnSpellboost => "【魔力增幅时】",
@@ -427,10 +510,31 @@ public sealed class ChineseCardPrinter
             CoreEvent.OnAddToHand => "【加入手牌时】",
             CoreEvent.OnTransform => "【变身时】",
             CoreEvent.OnEarthRite => "【土之秘术时】",
+            CoreEvent.OnBurialRite => "【葬送时】",
+            CoreEvent.OnAccelerate => "【激奏结算后】",
+            CoreEvent.OnCrystallize => "【结晶结算后】",
+            CoreEvent.OnEnhance => "【爆能强化结算后】",
+            CoreEvent.OnDeckToHand => "【牌组卡片加入手牌时】",
+            CoreEvent.OnAddToDeck => "【卡片加入牌组时】",
+            CoreEvent.OnCountdownChange => "【吟唱变化时】",
+            CoreEvent.OnReanimate => "【亡者召还入场时】",
+            CoreEvent.OnAttacked => "【被攻击时】",
+            CoreEvent.OnAttackDestroy => "【攻击并破坏从者后】",
+            CoreEvent.OnAttackDamage => "【攻击造成伤害后】",
+            CoreEvent.OnAfterAttack => "【攻击结束后】",
+            CoreEvent.OnKeywordModified => "【关键词改变时】",
+            CoreEvent.OnDiscardAbility => "【发动舍弃手牌能力时】",
+            CoreEvent.OnFusedMaterial => "【作为融合素材被融合时】",
+            CoreEvent.OnHealGroup => "【回复生命值时】",
+            CoreEvent.OnResonance => "【进入共鸣状态时】",
+            CoreEvent.OnManeuver => "【开始操控时】",
+            CoreEvent.OnDismount => "【脱离操控回场时】",
+            CoreEvent.OnBoardMerge => "【合成战场卡牌时】",
             CoreEvent.OnSelectMode => "【选择模式时】",
             CoreEvent.OnCountdownExpire => "【吟唱归零时】",
             CoreEvent.OnDeckOut => "【牌组抽空时】",
             CoreEvent.OnCounterChange => "【计数器变化时】",
+            CoreEvent.OnInvoke => "【被瞬念召唤时】",
             CoreEvent.BattleStart => "【对战开始时】",
             CoreEvent.TurnStart => "【回合开始时】",
             CoreEvent.TurnEnd => "【回合结束时】",
@@ -575,11 +679,37 @@ public sealed class ChineseCardPrinter
             CoreEvent.OnClash => "交战",
             CoreEvent.OnDamaged => "受到伤害",
             CoreEvent.OnHealed => "回复",
+            CoreEvent.OnBuff => "因能力获得攻防增益",
+            CoreEvent.OnStatsModified => "攻防被能力改变",
             CoreEvent.OnFuse => "融合",
             CoreEvent.OnSpellboost => "魔力增幅",
             CoreEvent.OnDraw => "抽牌",
             CoreEvent.OnSelectMode => "选择模式",
             CoreEvent.OnEarthRite => "发动土之秘术",
+            CoreEvent.OnBurialRite => "进行葬送",
+            CoreEvent.OnAccelerate => "完成激奏",
+            CoreEvent.OnCrystallize => "完成结晶",
+            CoreEvent.OnEnhance => "完成爆能强化",
+            CoreEvent.OnDeckToHand => "有卡片从牌组加入手牌",
+            CoreEvent.OnAddToDeck => "有卡片加入牌组",
+            CoreEvent.OnCountdownChange => "吟唱发生变化",
+            CoreEvent.OnReanimate => "因亡者召还进入战场",
+            CoreEvent.OnAttacked => "被攻击",
+            CoreEvent.OnAttackDestroy => "攻击并破坏从者后仍在场",
+            CoreEvent.OnAttackDamage => "攻击造成伤害",
+            CoreEvent.OnAfterAttack => "攻击结束",
+            CoreEvent.OnKeywordModified => "关键词改变",
+            CoreEvent.OnDiscardAbility => "发动舍弃手牌能力",
+            CoreEvent.OnFusedMaterial => "被融合",
+            CoreEvent.OnHealGroup => "回复生命值",
+            CoreEvent.OnResonance => "进入共鸣状态",
+            CoreEvent.OnNecromancy => "发动唤灵",
+            CoreEvent.OnSpendPp => "消费能量点",
+            CoreEvent.OnSpendEp => "消费进化点",
+            CoreEvent.OnManeuver => "开始被操控",
+            CoreEvent.OnInvoke => "被瞬念召唤",
+            CoreEvent.OnDismount => "脱离操控回场",
+            CoreEvent.OnBoardMerge => "合成战场卡牌",
             CoreEvent.OnAddToHand => "加入手牌",
             CoreEvent.OnReturnToHand => "返回手牌",
             _ => "触发",
@@ -693,6 +823,8 @@ public sealed class ChineseCardPrinter
 
             case DealDamageNode d:
             {
+                if (d.OrderedAmounts != null)
+                    return "对" + PrintTarget(d.Target) + "依次造成" + string.Join("、", d.OrderedAmounts) + "点伤害。";
                 string amt = PrintNum(d.Amount);
                 if (d.IsSplit)
                     return "将" + amt + "点伤害依次分配给" + PrintTarget(d.Target) + "。";
@@ -703,6 +835,12 @@ public sealed class ChineseCardPrinter
                 return r.FullRestore
                     ? "完全回复" + PrintTarget(r.Target) + "的生命值。"
                     : "为" + PrintTarget(r.Target) + "回复" + PrintNum(r.Amount) + "点生命值。";
+
+            case AdjustLifeNode a:
+                return "通过伤害或回复，使" + PrintTarget(a.Target) + "的当前生命值变为" + PrintNum(a.Value) + "。";
+
+            case ResetAttackNode reset:
+                return "使" + PrintTarget(reset.Target) + "转变为未攻击状态。";
 
             case ModifyStatsNode m:
                 return PrintModifyStats(m);
@@ -725,14 +863,19 @@ public sealed class ChineseCardPrinter
             {
                 string who = PrintTarget(dm.Target);
                 string amt = PrintNum(dm.Amount);
+                string nextOnce = dm.Charges == 1 ? "下一次" : dm.Charges > 1 ? "下" + dm.Charges + "次" : "";
+                string incomingCap = dm.MaxIncoming != null ? PrintNum(dm.MaxIncoming) + "点以下的" : "";
+                string dur = Duration(dm.Duration);
                 return dm.Kind switch
                 {
-                    DamageAuraKind.TakenDelta => "使" + who
-                        + (dm.IsReduction ? "受到的伤害-" : "受到的伤害+") + amt + "。",
-                    DamageAuraKind.TakenCap => "使" + who + "受到的伤害不能超过" + amt + "。",
-                    DamageAuraKind.DealtDelta => "使" + who
-                        + (dm.IsReduction ? "造成的伤害-" : "造成的伤害+") + amt + "。",
-                    DamageAuraKind.DealtCap => "使" + who + "造成的伤害不能超过" + amt + "。",
+                    DamageAuraKind.TakenDelta => "使" + who + nextOnce
+                        + "受到的" + incomingCap + (dm.IsReduction ? "伤害-" : "伤害+") + amt + dur + "。",
+                    DamageAuraKind.TakenCap => dm.Amount is { Op: NumOp.Const, Value: 0 } && (dm.Charges > 0 || dm.MaxIncoming != null)
+                        ? "使" + who + nextOnce + "受到的" + incomingCap + "伤害转变为0" + dur + "。"
+                        : "使" + who + nextOnce + "受到的" + incomingCap + "伤害不能超过" + amt + dur + "。",
+                    DamageAuraKind.DealtDelta => "使" + who + nextOnce
+                        + "造成的" + incomingCap + (dm.IsReduction ? "伤害-" : "伤害+") + amt + dur + "。",
+                    DamageAuraKind.DealtCap => "使" + who + nextOnce + "造成的" + incomingCap + "伤害不能超过" + amt + dur + "。",
                     _ => "",
                 };
             }
@@ -747,7 +890,8 @@ public sealed class ChineseCardPrinter
 
             case GrantAbilityNode ga:
                 return "给予" + PrintTarget(ga.Target) + "「" + PrintGrantedAbility(ga.Granted) + "」效果"
-                       + Duration(ga.Duration) + "。";
+                       + Duration(ga.Duration)
+                       + (!string.IsNullOrWhiteSpace(ga.UniqueKey) ? "（不可重复叠加）" : "") + "。";
 
             case GrantCounterAbilityNode gc:
             {
@@ -808,6 +952,48 @@ public sealed class ChineseCardPrinter
             case MarkVictoryCardNode mvc:
                 return "将" + OwnerZh(mvc.Owner) + "牌组底部的死神卡变为【胜利卡】。";
 
+            case GrantExtraTurnNode extra:
+                return (extra.Owner == ZoneScope.Opponent ? "敌方" : "我方")
+                    + "获得" + PrintNum(extra.Count) + "个额外回合。";
+
+            case WinMatchNode win:
+                return win.Owner == ZoneScope.Opponent ? "敌方获得本局胜利。" : "我方获得本局胜利。";
+
+            case LoseThisAbilityNode:
+                return "失去此能力。";
+
+            case BurialRiteNode burial:
+                return "葬送" + PrintNum(burial.Count) + "张己方手牌中的随从。";
+
+            case MountPilotNode mount:
+                return "使" + PrintTarget(mount.Pilot) + "暂离战场并操控此随从。";
+
+            case ChangeAffiliationNode affiliation:
+            {
+                var changed = new List<string>();
+                if (affiliation.Clan.IsValid) changed.Add("职业变为「" + ClanZh(affiliation.Clan.Name) + "」");
+                if (affiliation.FromTrait.IsValid)
+                    changed.Add("原有的「" + TraitZh(affiliation.FromTrait.Name) + "」兵种变为「" + TraitZh(affiliation.Trait.Name) + "」");
+                else if (affiliation.Trait.IsValid) changed.Add((affiliation.ReplaceTraits ? "兵种变为「" : "获得兵种「")
+                    + TraitZh(affiliation.Trait.Name) + "」");
+                else if (affiliation.ReplaceTraits) changed.Add("失去所有兵种");
+                return "使" + PrintTarget(affiliation.Target) + string.Join("，并使其", changed) + "。";
+            }
+
+            case CopyTriggeredAbilitiesNode copyAbilities:
+                return copyAbilities.Steal
+                    ? "夺取" + PrintTarget(copyAbilities.Donor) + "的全部谢幕曲，赋予此随从。"
+                    : "将" + PrintTarget(copyAbilities.Donor) + "的自身「" + EventVerbZh(copyAbilities.Event, null) + "时」能力复制给此随从。";
+
+            case DuplicateHandAdditionsNode duplicate:
+                return "当效果从牌组以外将《" + CardZh(string.IsNullOrEmpty(duplicate.CardName) ? "#" + duplicate.CardId : duplicate.CardName)
+                    + "》加入" + OwnerZh(duplicate.Owner) + "手牌时，加入的数量翻倍。此能力不会叠加。";
+
+            case MergeBoardNode merge:
+                return (merge.UseSelectedMaterials ? "将" : "将此卡与") + PrintTarget(merge.Partner)
+                    + (merge.Removal == MergeRemoval.Banish ? "一同消失" : "移出战场")
+                    + "，召唤《" + CardZh(string.IsNullOrEmpty(merge.ResultCardName) ? "#" + merge.ResultCardId : merge.ResultCardName) + "》。";
+
             case ReplaceDeckNode rd:
                 return "将我方的牌组替换为《" + DeckNameZh(rd.DeckName) + "》。";
 
@@ -823,13 +1009,20 @@ public sealed class ChineseCardPrinter
 
         if (m.Op == StatModOp.Swap)
             return "交换" + tgt + "的攻击力与生命值" + dur + "。";
+        if (m.Op == StatModOp.Add && m.MaxLifeOnly)
+            return "使" + tgt + "的生命值上限" + Signed(m.Life) + "。";
+
+        if (m.Op == StatModOp.Multiply)
+        {
+            var stats = new List<string>();
+            if (m.Attack != null) stats.Add("攻击力乘以" + PrintNum(m.Attack));
+            if (m.Life != null) stats.Add("当前生命值和生命上限乘以" + PrintNum(m.Life));
+            return stats.Count == 0 ? "" : "使" + tgt + "的" + string.Join("、", stats) + dur + "。";
+        }
 
         if (m.Op == StatModOp.Set)
         {
-            // 辨识复合形态：翻倍 / 减半。渲染成「= 攻击力 乘 2/生命值 乘 2」没人读得懂。
-            if (IsDouble(m.Attack) && IsDouble(m.Life))
-                return "使" + tgt + "的攻击力与生命值翻倍" + dur + "。";
-            if (IsHalve(m.Life))
+            if (m.Attack == null && IsHalve(m.Life))
                 return "使" + tgt + "的生命值上限减半" + dur + "。";
             if (m.Attack != null && m.Life == null)
                 return "使" + tgt + "的攻击力变为" + PrintNum(m.Attack) + dur + "。";
@@ -850,17 +1043,11 @@ public sealed class ChineseCardPrinter
     }
 
     /// <summary>prop:X * 2 —— 用于把「翻倍」渲染成一个词，而不是「X 乘 2」。</summary>
-    private static bool IsDouble(NumExpr e)
-    {
-        if (e == null || e.Op != NumOp.Arith || e.Args.Count < 2) return false;
-        if (e.Args[1].Op != NumOp.Const || e.Args[1].Value != 2) return false;
-        return e.Args[0].Op == NumOp.Property;
-    }
-
     private static bool IsHalve(NumExpr e)
     {
-        if (e == null || e.Op != NumOp.Arith || e.Args.Count < 2) return false;
-        return e.Args[1].Op == NumOp.Const && e.Args[1].Value == 2;
+        return e is { Op: NumOp.Arith, Arith: ArithOp.Div, Args.Count: 2 }
+            && e.Args[0] is { Op: NumOp.Property, Stat: StatKey.MaxLife }
+            && e.Args[1] is { Op: NumOp.Const, Value: 2 };
     }
 
     private string PrintSpawn(SpawnCardNode sp)
@@ -868,8 +1055,13 @@ public sealed class ChineseCardPrinter
         if (sp.IsCrest)
             return "使" + OwnerZh(sp.ToOwner) + "获得【纹章：「" + CardZh(sp.CardName) + "」】。";
 
-        if (sp.AddDepartedTrait)
-            return "【亡者召还】" + DepartedCostCap(sp) + "。";
+        if (Diy.ReanimateHelper.IsReanimate(sp) || sp.AddDepartedTrait)
+        {
+            string who = sp.ToOwner == ZoneScope.Opponent ? "使敌方发动" : "";
+            var extra = Diy.ReanimateHelper.AdditionalFilter(sp);
+            string filter = extra == null ? "" : "（满足：" + PrintBool(extra) + "）";
+            return who + "【亡者召还】" + DepartedCostCap(sp) + filter + "。";
+        }
 
         string count = PrintNum(sp.Count);
 
@@ -892,12 +1084,16 @@ public sealed class ChineseCardPrinter
 
             // X 选 Y：默认三选一时不啰嗦，自定义时才写出来。
             int offerX = sp.OfferCount > 0 ? sp.OfferCount : 3;
-            int pickY = sp.Count is NumExpr cnt && cnt.Op == NumOp.Const ? cnt.Value : 1;
-            string label = (choose && (offerX != 3 || pickY != 1))
-                ? verb + "（" + offerX + "选" + pickY + "）"
+            bool isDefaultOffer = sp.OfferCountExpr == null && offerX == 3;
+            string offerStr = sp.OfferCountExpr != null ? PrintNum(sp.OfferCountExpr) : offerX.ToString();
+            bool isConstPick = sp.Count is NumExpr cnt && cnt.Op == NumOp.Const;
+            int pickY = isConstPick ? sp.Count.Value : 1;
+            string pickStr = isConstPick ? pickY.ToString() : count;
+            string label = (choose && (!isDefaultOffer || !isConstPick || pickY != 1))
+                ? verb + "（" + offerStr + "选" + pickStr + "）"
                 : verb;
 
-            string countText = pickY > 1 ? pickY.ToString() : count;
+            string countText = isConstPick && pickY > 1 ? pickY.ToString() : count;
             return sp.ToZone == ZoneRef.Hand
                 ? from + label + countText + "张" + what + "加入我方手牌。"
                 : from + label + countText + "个" + what + "召唤到战场上。";
@@ -952,12 +1148,22 @@ public sealed class ChineseCardPrinter
         string trait = "";
         string pack = "";
         string clan = "";
+        var abilityFilters = new List<string>();
 
         void Walk(BoolExpr e)
         {
             switch (e)
             {
                 case AndExpr a: foreach (var x in a.Items) Walk(x); break;
+                case HasAccelerateExpr:
+                    abilityFilters.Add("有【激奏】效果的");
+                    break;
+                case HasFanfareExpr:
+                    abilityFilters.Add("有【入场曲】效果的");
+                    break;
+                case NotExpr { Inner: HasFanfareExpr }:
+                    abilityFilters.Add("没有【入场曲】效果的");
+                    break;
                 case HasKindExpr hk:
                     kind = hk.Kind switch
                     {
@@ -1015,7 +1221,7 @@ public sealed class ChineseCardPrinter
         else if (costMin.HasValue) cost = "费用不低于" + costMin.Value + "的";
         else cost = "";
 
-        return pack + clan + cost + trait + kind;
+        return pack + clan + cost + string.Concat(abilityFilters.Distinct()) + trait + kind;
     }
 
     /// <summary>
@@ -1037,7 +1243,11 @@ public sealed class ChineseCardPrinter
         if (mv.ToZone == ZoneRef.Hand
             && mv.Target?.Zone == ZoneRef.Deck
             && mv.Target.Mode == SelectMode.First)
+        {
+            if (AstCanonicalPrinter.TryExtractDrawToTarget(mv, out var targetHand))
+                return "抽取卡牌直至手牌数为" + PrintNum(targetHand) + "张。";
             return "抽取" + PrintNum(mv.Target.Count) + "张卡牌。";
+        }
 
         // 定向检索：Deck -> Hand 带筛选条件
         if (mv.ToZone == ZoneRef.Hand && mv.Target?.Zone == ZoneRef.Deck)
@@ -1062,6 +1272,9 @@ public sealed class ChineseCardPrinter
 
     private string PrintCounter(ModifyCounterNode c)
     {
+        if (c.Op == CounterOp.SpendNecromancy) return "发动【唤灵 " + PrintNum(c.Delta) + "】。";
+        if (c.Op == CounterOp.SpendPlayPoints) return "支付" + PrintNum(c.Delta) + "点能量点。";
+        if (c.Op == CounterOp.SpendEvolutionPoints) return "支付" + PrintNum(c.Delta) + "点进化点。";
         string name = c.Counter.Name;
         string tgt = c.Target != null ? PrintTarget(c.Target) : "";
 
@@ -1101,6 +1314,8 @@ public sealed class ChineseCardPrinter
 
             default:
                 string n2 = CounterZh(name);
+                if (c.Op == CounterOp.Set)
+                    return "使" + (tgt.Length > 0 ? tgt + "的" : "") + "【" + n2 + "】设为" + PrintNum(c.Delta) + "。";
                 return "使" + (tgt.Length > 0 ? tgt + "的" : "") + "【" + n2 + "】" + Signed(c.Delta) + "。";
         }
     }
@@ -1317,7 +1532,7 @@ public sealed class ChineseCardPrinter
     /// 触发器主语（on(...)）里 SelectMode.All 的语义是「任一该类单位」，
     /// 不是「所有单位同时怎样」—— 此时不能印「所有」（174 号文档 五.2）。
     /// </param>
-    public string PrintTarget(TargetSpec t, bool forTriggerSubject = false)
+    public string PrintTarget(TargetSpec t, bool forTriggerSubject = false, bool omitBoardZone = false)
     {
         if (t == null) return "目标";
 
@@ -1350,6 +1565,10 @@ public sealed class ChineseCardPrinter
             if (t.History == HistoryScope.EnteredThisMatch) pre.Add("（本局对战中已进入战场的）");
             else if (t.History == HistoryScope.DestroyedThisMatch) pre.Add("（本局对战中已被破坏的）");
             else if (t.History == HistoryScope.DestroyedThisTurn) pre.Add("（本回合已被破坏的）");
+            else if (t.History == HistoryScope.PlayedThisMatch) pre.Add("（本局对战中已使用的）");
+            else if (t.History == HistoryScope.PlayedThisTurn) pre.Add("（本回合已使用的）");
+            else if (t.History == HistoryScope.PlayedLastOwnTurn) pre.Add("（上个己方回合已使用的）");
+            else if (t.History == HistoryScope.FusedThisMatch) pre.Add("（本局对战中已融合的）");
 
             string ownerZh = t.Owner switch
             {
@@ -1386,7 +1605,7 @@ public sealed class ChineseCardPrinter
             ZoneScope.Opponent => "敌方",
             _ => "",
         };
-        string zone = ZoneZh(t.Zone);
+        string zone = omitBoardZone && t.Zone == ZoneRef.Board ? "" : ZoneZh(t.Zone);
         // +leader 表示「连同主战者一起」。原实现写死成「敌方的主战者与全体敌方随从」，
         // 且前置条件是 Owner == Any —— 这让 self:board +leader 也被印成敌方。
         // 口径：只看 IncludeLeader，主语跟随 t.Owner。
@@ -1439,6 +1658,7 @@ public sealed class ChineseCardPrinter
                 if (!forTriggerSubject) sb.Append("所有");
                 break;
             case SelectMode.Random: sb.Append("随机" + cnt + "个"); break;
+            case SelectMode.RandomDistinctCost: sb.Append("最多随机选取" + cnt + "张费用各异的"); break;
             case SelectMode.First: sb.Append("前" + cnt + "个"); break;
             case SelectMode.Choose: sb.Append(cnt + "个"); break;
         }
@@ -1448,7 +1668,11 @@ public sealed class ChineseCardPrinter
         if (t.TopN > 0) sb.Append("前").Append(t.TopN).Append("个");
         if (t.DistinctByName || t.History == HistoryScope.FusedToSelf) sb.Append("不同名的");
         if (t.DuplicatesOnly) sb.Append("重复的");
-        if (t.Sort != SortKey.None)
+        if (t.Sort == SortKey.EnterOrder)
+            sb.Append(t.Mode == SelectMode.All
+                ? (t.SortDescending ? "按入场倒序排列的" : "按入场顺序排列的")
+                : (t.SortDescending ? "最后入场的" : "最先入场的"));
+        else if (t.Sort != SortKey.None)
         {
             string key = t.Sort switch
             {
@@ -1477,6 +1701,14 @@ public sealed class ChineseCardPrinter
             HistoryScope.DestroyedThisMatch => "（本局对战中已被破坏的）",
             HistoryScope.DestroyedThisTurn => "（本回合已被破坏的）",
             HistoryScope.EnteredThisMatch => "（本局对战中已进入战场的）",
+            HistoryScope.PlayedThisMatch => "（本局对战中已使用的）",
+            HistoryScope.PlayedThisTurn => "（本回合已使用的）",
+            HistoryScope.PlayedLastOwnTurn => "（上个己方回合已使用的）",
+            HistoryScope.LeftThisMatch => "（本局已离场的）",
+            HistoryScope.DestroyedLastOpponentTurn => "（上个敌方回合已被破坏的）",
+            HistoryScope.DiscardedThisTurn => "（本回合已舍弃的）",
+            HistoryScope.AddedToDeckThisMatch => "（本局已加入牌堆的）",
+            HistoryScope.FusedThisMatch => "（本局对战中已融合的）",
             _ => "",
         };
         if (hist.Length > 0) sb.Insert(0, hist);
@@ -1533,6 +1765,12 @@ public sealed class ChineseCardPrinter
             case HasTraitExpr ht:
                 parts.Add(TraitZh(ht.Trait.Name) + "兵种的");
                 break;
+            case HasAccelerateExpr:
+                parts.Add("有【激奏】效果的");
+                break;
+            case HasFanfareExpr:
+                parts.Add("有【入场曲】效果的");
+                break;
             case HasPackExpr hp:
                 parts.Add("来自【" + hp.PackId + "】卡包的");
                 break;
@@ -1562,8 +1800,11 @@ public sealed class ChineseCardPrinter
                     // 缺这一条时，《古旧天剑》的「爆能强化的卡牌」会印成光秃秃的「卡牌」。
                     UnitState.Enhanced => "【爆能强化】的",
                     UnitState.HasFuse => "拥有【融合】的",
+                    UnitState.HasCountdown => "带有吟唱的",
                     UnitState.HasLastWords => "拥有【谢幕曲】的",
                     UnitState.HasOnSpellboost => "拥有【魔力增幅】的",
+                    UnitState.HasNecromancy => "拥有【唤灵】能力的",
+                    UnitState.HasEarthRite => "拥有【土之秘术】能力的",
                     UnitState.CostModified => "费用已变更的",
                     _ => "",
                 });
@@ -1572,11 +1813,22 @@ public sealed class ChineseCardPrinter
             {
                 if (cmp.Left?.Op == NumOp.Property)
                 {
+                    if (cmp.Left.Stat == StatKey.BaseCardId
+                        && cmp.Right is NumExpr { Op: NumOp.Const } cidConst
+                        && (cmp.Op == CompareOp.Eq || cmp.Op == CompareOp.Ne))
+                    {
+                        string cn = Packs.AuthoritativeNames.ChineseOf(cidConst.Value);
+                        if (!string.IsNullOrEmpty(cn))
+                        {
+                            parts.Add((cmp.Op == CompareOp.Eq ? "名为《" : "不为《") + cn + "》的");
+                            break;
+                        }
+                    }
                     string prop = StatZh(cmp.Left.Stat);
                     string op = cmp.Op switch
                     {
                         CompareOp.Ge => "至少", CompareOp.Le => "至多",
-                        CompareOp.Eq => "等于", CompareOp.Gt => "大于", CompareOp.Lt => "小于",
+                        CompareOp.Eq => "等于", CompareOp.Ne => "不等于", CompareOp.Gt => "大于", CompareOp.Lt => "小于",
                         _ => "",
                     };
                     parts.Add(prop + op + PrintNum(cmp.Right) + "的");
@@ -1605,6 +1857,7 @@ public sealed class ChineseCardPrinter
             }
 
             case NotSameEntityExpr: if (!skipExclusion) parts.Add("其他的"); break;
+            case SameEntityExpr same: parts.Add(PrintSameEntity(same) + "的"); break;
             // 否定修饰词绝不能直接 break —— "an unevolved follower"、
             // "a non-Encroacher follower"、"a card not named X" 全挂在 NotExpr 上，
             // 吞掉它们等于把这些关键限定词从卡面抹掉。
@@ -1615,8 +1868,12 @@ public sealed class ChineseCardPrinter
                     case HasStateExpr { State: UnitState.SuperEvolved }: parts.Add("未超进化的"); break;
                     case HasStateExpr { State: UnitState.AttackedThisTurn }: parts.Add("本回合尚未攻击的"); break;
                     case IsPreviousExpr: parts.Add("未被选择的"); break;
+                    case NotSameEntityExpr { ExcludeSlot: TargetSpec.SlotSelected }:
+                        parts.Add("与选中的目标为同一张的");
+                        break;
                     case HasTraitExpr htNot: parts.Add("非" + TraitZh(htNot.Trait.Name) + "兵种的"); break;
                     case HasKeywordExpr hkNot: parts.Add("未拥有【" + KeywordZh(hkNot.Keyword.Name) + "】的"); break;
+                    case HasFanfareExpr: parts.Add("没有【入场曲】效果的"); break;
                     case HasCardNameExpr hcnNot:
                         parts.Add(string.IsNullOrEmpty(hcnNot.CardName)
                             ? "卡名不同的"
@@ -1661,8 +1918,8 @@ public sealed class ChineseCardPrinter
         string side = l.Of?.Owner == ZoneScope.Opponent ? "敌方" : "";
         return (n, r.Value) switch
         {
+            ("union_burst_gauge", > 0) when l.Of == null => "满足【连结爆发】" + r.Value + "条件",
             ("max_pp", 7) => side + "【觉醒】状态已发动",
-            ("wrath", 7) => side + "【狂乱】状态已发动",
             ("skybound_gauge", 10) => side + "满足【奥义】10条件",
             ("skybound_gauge", 15) => side + "满足【解放奥义】15条件",
             ("turn_ally_attacks", 0) => "本回合中我方随从尚未进行攻击",
@@ -1716,6 +1973,15 @@ public sealed class ChineseCardPrinter
                 string term = TermOfCompare(c);
                 if (term != null) return term;
 
+                if (c.Left?.Op == NumOp.Property && c.Left.Stat == StatKey.BaseCardId
+                    && c.Right is NumExpr { Op: NumOp.Const } cidConst
+                    && (c.Op == CompareOp.Eq || c.Op == CompareOp.Ne))
+                {
+                    string cn = Packs.AuthoritativeNames.ChineseOf(cidConst.Value);
+                    if (!string.IsNullOrEmpty(cn))
+                        return (c.Op == CompareOp.Eq ? "名为《" : "不为《") + cn + "》";
+                }
+
                 // 状态比较（is Evolved 之类）已在 StripEvolveDomain 处理，
                 // 这里处理数值比较。
                 string l = PrintNum(c.Left);
@@ -1736,9 +2002,15 @@ public sealed class ChineseCardPrinter
             case HasKindExpr hk:
                 return "是" + (hk.Kind == CardKind.Follower ? "随从" : hk.Kind == CardKind.Spell ? "法术" : "护符");
             case HasTraitExpr ht: return "具有" + TraitZh(ht.Trait.Name) + "兵种";
+            case HasAccelerateExpr: return "有【激奏】效果";
+            case GainedKeywordExpr g: return "本次获得【" + KeywordZh(g.Keyword.Name) + "】";
+            case HasFanfareExpr: return "有【入场曲】效果";
             case HasKeywordExpr hkw: return "拥有【" + KeywordZh(hkw.Keyword.Name) + "】";
-            case HasStateExpr hs: return StateZh(hs.State);
+            case HasStateExpr hs:
+                return hs.State is UnitState.Wrath or UnitState.Avarice && hs.Of?.Owner == ZoneScope.Opponent
+                    ? "敌方" + StateZh(hs.State) : StateZh(hs.State);
             case NotSameEntityExpr: return "不是同一个目标";
+            case SameEntityExpr same: return PrintSameEntity(same);
 
             case DeckRuleExpr dr:
             {
@@ -1766,10 +2038,19 @@ public sealed class ChineseCardPrinter
 
             case HasPackExpr hpB: return "来自【" + hpB.PackId + "】卡包";
 
+            case SharesTraitExpr stB: return "与" + PrintTarget(stB.Reference ?? TargetSpec.Previous) + "同兵种";
+
             case IsPreviousExpr: return "已选择目标";
 
             default: return "";
         }
+    }
+
+    private string PrintSameEntity(SameEntityExpr same)
+    {
+        var target = new TargetSpec { SourceKind = TargetSourceKind.Slot, Slot = same.Slot };
+        string reference = same.Slot == TargetSpec.SlotSelected ? "选中的目标" : PrintTarget(target);
+        return "与" + reference + "为同一张";
     }
 
     public string PrintNum(NumExpr e)
@@ -1778,6 +2059,21 @@ public sealed class ChineseCardPrinter
         switch (e.Op)
         {
             case NumOp.Const: return e.Value.ToString();
+            case NumOp.EventSecondaryAmount: return _printedEvent switch
+            {
+                CoreEvent.OnDestroy => "本次是否因入场曲被破坏",
+                CoreEvent.OnSummon => "本次是否因能力进入战场",
+                _ => "该事件的第二数值",
+            };
+            case NumOp.EventAmount: return _printedEvent switch
+            {
+                CoreEvent.OnAddToHand => "入手后的手牌张数",
+                CoreEvent.OnDamaged => "本次实际受到的伤害",
+                CoreEvent.OnNecromancy => "本次唤灵消耗的点数",
+                CoreEvent.OnSpendPp => "本次支付的能量点数",
+                CoreEvent.OnSpendEp => "本次支付的进化点数",
+                _ => "该事件的数值",
+            };
             case NumOp.RandomRange:
                 return "（" + e.Value + "至"
                     + (e.Args != null && e.Args.Count > 0 ? PrintNum(e.Args[0]) : e.Value.ToString())
@@ -1788,6 +2084,8 @@ public sealed class ChineseCardPrinter
                 return (e.Of?.Owner == ZoneScope.Opponent ? "敌方" : "") + CounterZh(e.Counter.Name) + "值";
             case NumOp.Property:
             {
+                if (e.Stat == StatKey.BoardSpace && e.Of?.Zone == ZoneRef.Leader)
+                    return (e.Of.Owner == ZoneScope.Opponent ? "敌方" : "己方") + StatZh(e.Stat);
                 // 属性读取必须带主语：「若生命值>0」是没头没脑的病句，
                 // 官方简中是「若该卡牌的生命值>0」（174 号文档 五.2）。
                 string prefix = "";
@@ -1797,6 +2095,7 @@ public sealed class ChineseCardPrinter
                     {
                         TargetSpec.SlotTrigger => "该卡牌的",
                         TargetSpec.SlotSelected => "所选目标的",
+                        TargetSpec.SlotItem => "该目标的",
                         TargetSpec.SlotOpposing => "交战目标的",
                         _ => "",
                     };
@@ -1810,9 +2109,13 @@ public sealed class ChineseCardPrinter
             case NumOp.Count:
                 return "「" + PrintTarget(e.Of ?? TargetSpec.Self) + "」的数量";
             case NumOp.DistinctCount:
-                return "「" + PrintTarget(e.Of ?? TargetSpec.Self) + "」的不同名数量";
+                return e.Stat != StatKey.None
+                    ? "「" + PrintTarget(e.Of ?? TargetSpec.Self) + "」的不同" + StatZh(e.Stat) + "种类数"
+                    : "「" + PrintTarget(e.Of ?? TargetSpec.Self) + "」的不同名数量";
             case NumOp.Sum:
                 return "「" + PrintTarget(e.Of ?? TargetSpec.Self) + "」的" + StatZh(e.Stat) + "总和";
+            case NumOp.ExtremeOf:
+                return "「" + PrintTarget(e.Of ?? TargetSpec.Self) + "」中的" + (e.TakeMax ? "最高" : "最低") + StatZh(e.Stat);
             case NumOp.MaxGroupSize:
                 return "手牌中同费卡的数量";
             case NumOp.Arith:
@@ -1837,7 +2140,7 @@ public sealed class ChineseCardPrinter
 
             case NumOp.SplitOf:
                 // 把一个计数器随机拆成 N 份后取第 idx 份。
-                return "（将【" + CounterZh(e.Counter.Name ?? "") + "】随机拆分后的第" + (e.Value + 1) + "份数值）";
+                return "（将【" + CounterZh(e.Counter.Name ?? "") + "】随机拆为" + e.SplitCount + "份后的第" + (e.Value + 1) + "份）";
 
             case NumOp.Extreme:
             {
@@ -1942,7 +2245,10 @@ public sealed class ChineseCardPrinter
     {
         DurationKind.ThisTurn => "直到本回合结束",
         DurationKind.UntilEndOfOpponentTurn => "直到敌方回合结束",
-        DurationKind.ThisMatch => "",
+        DurationKind.UntilEndOfNextOwnTurn => "直到下个己方回合结束",
+        DurationKind.NextOwnTurnOnly => "仅在下个己方回合中",
+        DurationKind.UntilStartOfOwnTurn => "直到己方下个回合开始",
+        DurationKind.ThisMatch => "直到本局结束",
         _ => "",
     };
 
@@ -1961,6 +2267,7 @@ public sealed class ChineseCardPrinter
                 "damage_taken_bonus" => "【受到伤害+" + v + "】",
                 "damage_cap" => "【受到伤害上限" + v + "】",
                 "attack_limit" => "【攻击力上限" + v + "】",
+                "cannot_be_attacked_by_attack" => "【无法被攻击力为" + v + "的随从攻击】",
                 _ => "【" + name + v + "】",
             };
         }
@@ -1971,8 +2278,7 @@ public sealed class ChineseCardPrinter
     {
         if (ab == null) return "";
         if (ab.Trigger?.Event == CoreEvent.PassiveAura)
-            return string.Join("", (ab.Body ?? Array.Empty<EffectNode>())
-                .OfType<ModifyKeywordNode>().Select(PrintKeyword));
+            return PrintPassiveLine(ab);
         return PrintAbility(ab);
     }
 
@@ -2003,6 +2309,22 @@ public sealed class ChineseCardPrinter
         "cannot_be_played" => "无法打出",
         "cannot_attack" => "无法攻击",
         "cannot_destroy" => "无法被能力破坏",
+        "destroy_instead_of_banish" => "被消失时改为被破坏",
+        "suppress_turn_start_pp_growth" => "回合开始时能量点上限不自动增长",
+        "cannot_be_attacked_by_attack" => "无法被攻击力为1的随从攻击",
+        "cannot_attack_followers_without_ward" => "只能攻击有守护的随从或敌方主战者",
+        "taunt_only_me" => "敌方能力若可指定此随从，则只能指定此随从",
+        "enable_vengeance" => "强制进入复仇状态",
+        "enable_avarice" => "强制进入渴望状态",
+        "enable_wrath" => "强制进入狂乱状态",
+        "cannot_evolve_with_ep" => "不能使用EP进化",
+        "cannot_reduce_pp" => "PP上限不会减少",
+        "suppress_spell" => "不能使用法术",
+        "suppress_amulet" => "不能使用护符",
+        "suppress_invoke" => "瞬念召唤无法发动",
+        "heal_cap_one" => "每次最多回复1点生命值",
+        "double_fanfare_once" => "下次打出符合条件的随从时，其非爆能入场曲再发动一次，每次独立选择目标和模式（不叠加）",
+        "double_last_words_once" => "下次己方随从的谢幕曲发动时，使该能力再发动一次（不叠加）",
         "cannot_attack_leaders" => "无法攻击主战者",
         "cannot_attack_followers" => "无法攻击随从",
         "ignores ward" => "无视守护",
@@ -2014,6 +2336,9 @@ public sealed class ChineseCardPrinter
         "free_super_evolve" => "无需超进化点即可超进化",
         "immune_damage" => "不受任何伤害",
         "immune_combat_damage" => "不受战斗伤害",
+        "combat_damage_by_life" => "战斗伤害等于当前生命值",
+        "redirect_damage_to_enemy_leader" => "将受到的伤害转移给对方主战者",
+        "maneuver" => "操控",
         "immune_ability_damage" => "不受能力伤害",
         "immune_effects" => "不受能力影响",
         "immune_effects_except_stats" => "不受能力影响（攻防变化除外）",
@@ -2051,9 +2376,12 @@ public sealed class ChineseCardPrinter
         "fuse_count" => "融合次数",
         "fuse_cost" => "融合材料总费用",
         "fuse_kinds" => "融合材料种类数",
+        "burial_rite" => "本局已葬送的随从数",
+        "burial_rite_this_turn" => "本回合已葬送的随从数",
         "cards_returned_to_hand" => "本回合返回手牌数",
         "evolve_count" => "进化次数",
-        "wrath" => "狂乱",
+        "wrath" => "本局己方回合内主战者受伤次数",
+        "deck_cards_added_to_hand_this_turn" => "本回合从牌库加入手牌的张数",
         "damage_dealt_this_turn" => "本回合造成的伤害",
         "turn_ally_attacks" => "本回合我方随从攻击次数",
         "ally_attacked_leader_last_turn" => "上回合我方随从攻击主战者次数",
@@ -2067,10 +2395,37 @@ public sealed class ChineseCardPrinter
         "match_play" => "本局打出次数",
         "turn_play" => "本回合打出次数",
         "skybound_gauge" => "奥义值",
+        "followers_locked" => "随从出牌限制",
+        "union_burst_gauge" => "连结爆发提前回合数",
         "ced_engage" => "本回合已启动的护符数",
         "s_max_defense" => "主战者生命上限",
         "enemy_leader" => "敌方主战者",
         "distinct_base_costs_played" => "本局打出过的不同费用数",
+        "last_healed_amount" => "本次能力回复的生命值合计",
+        "leader_damaged_this_turn" => "本回合己方主战者受伤次数",
+        "leader_damaged_last_turn" => "上个己方回合主战者受伤次数",
+        "leader_damage_this_turn" => "本回合己方主战者受到的伤害合计",
+        "leader_damage_last_opponent_turn" => "上个敌方回合主战者受到的伤害合计",
+        "evolutions_this_turn" => "本回合随从进化次数",
+        "evolutions_last_own_turn" => "上个己方回合随从进化次数",
+        "discard_this_turn" => "本回合舍弃手牌次数",
+        "discard_ability_count" => "本局发动舍弃手牌能力次数",
+        "earth_rite_count" => "本局发动土之秘术次数",
+        "earth_sigil_consumed" => "本局已消耗的蓄积数",
+        "spent_ep_this_match" => "本局已消费的进化点数",
+        "artifacts_added_to_deck" => "本局增加到牌堆中的创造物随从卡张数",
+        "cards_burned_by_draw" => "本次因抽牌爆牌而弃置于墓场的卡片张数",
+        "leader_healed_this_turn" => "本回合己方主战者回复次数",
+        "deck_cards_added_to_hand_this_match" => "本局从牌库加入手牌的张数",
+        "accelerate_count" => "本局发动激奏次数",
+        "accelerate_this_turn" => "本回合发动激奏次数",
+        "crystallize_count" => "本局发动结晶次数",
+        "crystallize_this_turn" => "本回合发动结晶次数",
+        "resonance_count" => "本局进入共鸣次数",
+        "bounce_count" => "本局回手能力发动次数",
+        "bounce_this_turn" => "本回合因回手离场的卡牌数",
+        "reanimate_this_turn" => "本回合亡者召还次数",
+        "transform_count" => "本局变身次数",
         "X" => "X", "Y" => "Y", "Z" => "Z",
         // 卡池自定义计数器（如 sword_intent / 剑意）住在 Glossary 里。
         // 早先直接原样返回英文内码，卡面会印成「使【sword_intent】+1」
@@ -2083,10 +2438,14 @@ public sealed class ChineseCardPrinter
         StatKey.Attack => "攻击力",
         StatKey.Life => "生命值",
         StatKey.MaxLife => "生命值上限",
+        StatKey.LastLife => "被破坏前的生命值",
         StatKey.Cost => "费用",
         StatKey.BaseAttack => "基础攻击力",
         StatKey.BaseLife => "基础生命值",
         StatKey.BaseCost => "基础费用",
+        StatKey.EntryOrder => "进入战场的顺序",
+        StatKey.BaseCardId => "原始卡牌编号",
+        StatKey.BoardSpace => "战场剩余空位数",
         StatKey.Countdown => "吟唱",
         StatKey.ChantCount => "吟唱",
         _ => k.ToString(),
@@ -2172,6 +2531,10 @@ public sealed class ChineseCardPrinter
         UnitState.SuperEvolved => "已超进化",
         UnitState.Silenced => "已被沉默",
         UnitState.AttackedThisTurn => "本回合已攻击",
+        UnitState.Vengeance => "处于复仇状态",
+        UnitState.Wrath => "【狂乱】状态已发动",
+        UnitState.Avarice => "【渴望】状态已发动",
+        UnitState.HasCountdown => "带有吟唱",
         UnitState.EnteredThisTurn => "本回合登场",
         UnitState.CostModified => "费用已变更",
         UnitState.HasFuse => "带有融合",
@@ -2180,6 +2543,17 @@ public sealed class ChineseCardPrinter
         UnitState.Destroyed => "已破坏",
         UnitState.CurrentAttackHitLeader => "攻击目标为主战者",
         UnitState.Enhanced => "已【爆能强化】",
+        UnitState.Buffed => "攻防因能力获得增益",
+        UnitState.EvolveUnlocked => "本回合已进化解禁",
+        UnitState.SuperEvolveUnlocked => "本回合已超进化解禁",
+        UnitState.HasNecromancy => "拥有唤灵能力",
+        UnitState.HasEarthRite => "拥有土之秘术能力",
+        UnitState.HasEnhance => "拥有爆能强化能力",
+        UnitState.HasSkyboundArt => "拥有奥义能力",
+        UnitState.HasSuperSkyboundArt => "拥有解放奥义能力",
+        UnitState.HasPrintedAbility => "卡面记有能力",
+        UnitState.HasAnyTrait => "拥有兵种",
+        UnitState.HasCrystallize => "有【结晶】效果",
         _ => "未知状态",
     };
 

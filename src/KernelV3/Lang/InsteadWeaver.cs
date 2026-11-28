@@ -207,17 +207,19 @@ public static class InsteadWeaver
                     break;
 
                 case DealDamageNode d when prevDmg != null:
+                    bool inheritsDamage = d.OrderedAmounts == null
+                        && (d.Amount == null || (d.Amount.Op == NumOp.Const && d.Amount.Value < 0));
+                    var ordered = inheritsDamage ? prevDmg.OrderedAmounts : d.OrderedAmounts;
                     result.Add(new DealDamageNode
                     {
                         Target = InheritTarget(d.Target, prevDmg.Target),
                         // 「Deal damage to 3 random enemy followers instead」漏写数值时，
                         // 必须继承前一句的伤害量。ParseDeal 在省略数值时返回哨兵 -1。
-                        Amount = (d.Amount == null
-                                  || (d.Amount.Op == NumOp.Const && d.Amount.Value < 0))
-                                 ? prevDmg.Amount : d.Amount,
+                        Amount = inheritsDamage ? prevDmg.Amount : d.Amount,
+                        OrderedAmounts = ordered,
                         IsAbility = d.IsAbility,
                         // split 是「分配伤害」属性，替代句通常不重写，要跟着前句继承。
-                        IsSplit = d.IsSplit || prevDmg.IsSplit,
+                        IsSplit = ordered == null && (d.IsSplit || prevDmg.IsSplit),
                     });
                     break;
 
@@ -297,6 +299,8 @@ public static class InsteadWeaver
         {
             case DealDamageNode d: yield return d.Target; break;
             case RestoreLifeNode r: yield return r.Target; break;
+            case AdjustLifeNode a: yield return a.Target; break;
+            case ResetAttackNode reset: yield return reset.Target; break;
             case ModifyStatsNode ms: yield return ms.Target; break;
             case ModifyKeywordNode mk: yield return mk.Target; break;
             case ModifyCostNode mc: yield return mc.Target; break;
@@ -569,8 +573,8 @@ public static class InsteadWeaver
             costPayments.Add(new ModifyCounterNode
             {
                 Counter = lex.Counter(ctrName),
-                Op = CounterOp.Add,
-                Delta = NumExpr.Sub(NumExpr.Const(0), cs.Amount),
+                Op = cs.Kind == CostKind.Necromance ? CounterOp.SpendNecromancy : CounterOp.Add,
+                Delta = cs.Kind == CostKind.Necromance ? cs.Amount : NumExpr.Sub(NumExpr.Const(0), cs.Amount),
                 Owner = Core.ZoneScope.Self,
             });
         }

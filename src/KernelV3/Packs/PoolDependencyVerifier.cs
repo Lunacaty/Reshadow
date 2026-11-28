@@ -47,7 +47,7 @@ public static class PoolDependencyVerifier
                 WalkAbility(ab, def, poolCardIds, allCardsLookup, deckDefs, rep);
 
                 // 分栏（激奏 / 结晶 / 纹章 / 信仰）里的 AST 同样要扫。
-                WalkSubDef(def.AccelerateDef, def, poolCardIds, allCardsLookup, deckDefs, rep);
+                foreach (var tier in def.AccelerateDefs) WalkSubDef(tier, def, poolCardIds, allCardsLookup, deckDefs, rep);
                 WalkSubDef(def.CrystallizeDef, def, poolCardIds, allCardsLookup, deckDefs, rep);
                 WalkSubDef(def.CrestDef, def, poolCardIds, allCardsLookup, deckDefs, rep);
                 WalkSubDef(def.FaithDef, def, poolCardIds, allCardsLookup, deckDefs, rep);

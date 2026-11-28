@@ -49,6 +49,8 @@ public sealed class CardFormModel
     public int Cost { get; set; }
     public int Attack { get; set; }
     public int Life { get; set; }
+    public EvolutionStats? EvolvedStats { get; set; }
+    public EvolutionStats? SuperEvolvedStats { get; set; }
     /// <summary>
     /// 关键词列表。UI 用一个输入框收集，玩家按英文逗号分隔（Ward, Storm, Rush）。
     /// </summary>
@@ -221,6 +223,8 @@ public sealed class DiyFormCompiler
             BaseCost = form.Cost,
             BaseAttack = kind == CardKind.Spell ? 0 : form.Attack,
             BaseLife = kind == CardKind.Spell ? 0 : (kind == CardKind.Amulet ? 0 : form.Life),
+            EvolvedStats = kind == CardKind.Follower ? form.EvolvedStats : null,
+            SuperEvolvedStats = kind == CardKind.Follower ? form.SuperEvolvedStats : null,
             Abilities = abilities,
             InnateKeywords = innateKeywords,
             Rarity = form.Rarity,
@@ -301,8 +305,8 @@ public sealed class DiyFormCompiler
         // 含激奏/结晶/纹章/信仰/融合的卡超出表单表达能力。
         // 静默丢弃这些子结构还返回 true，会让玩家在表单里存一次就
         // 把整条融合链/结晶效果删掉，而界面上看不出任何异常。
-        if (def.AccelerateDef != null || def.CrystallizeDef != null
-            || def.CrestDef != null || def.FaithDef != null || def.HasFuse)
+        if (def.AccelerateDefs.Count > 0 || def.CrystallizeDef != null
+            || def.CrestDef != null || def.FaithDef != null || def.HasFuse || def.PlayVariants.Count > 0)
         {
             reason = "该卡含激奏/结晶/纹章/信仰/融合，超出表单表达能力（请改用积木或脚本模式）";
             return false;
@@ -319,6 +323,8 @@ public sealed class DiyFormCompiler
             Cost = def.BaseCost,
             Attack = def.BaseAttack,
             Life = def.BaseLife,
+            EvolvedStats = def.EvolvedStats,
+            SuperEvolvedStats = def.SuperEvolvedStats,
             IsToken = def.IsToken,
             // 构筑期修正反译成表单行。不处理的话，一张带扩容的卡
             // 用表单读回再存，扩容效果就悄悄没了 —— 而卡面中文看不出区别。

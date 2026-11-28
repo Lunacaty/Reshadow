@@ -60,5 +60,42 @@ src/_v2_archive/
 
 # 校验器临时报告（不应提交）
 .matrix_report.txt
+/tools/decksearch/*.result.json
+/.decksearch-runs/
 .tmp_*
 build/
+
+# ── 模型权重与训练中间产物：体积大、可重新生成，不入库 ───────────────────
+# 权重由 --train-omega / --refine-v6 / omega_core.py --mode adapt 产出，
+# 超参与门禁结果记录在 models/sv2_01_training_ablation.json 与 docs/ 中。
+/tools/decksearch/models/*.pt
+/tools/decksearch/models/*.rnet
+!models/*.json
+/tools/decksearch/models/adapted_*
+
+# 训练/推理中间目录
+/.omega-work/
+/.omega-bin*/
+.otraj
+
+# 打包归档与临时压缩包（根目录下分别有 14.6G / 2.6G 的产物，绝不能进版本库）
+/*.zip
+/*.7z
+/*.7z.tmp*
+
+
+# ── 临时验证工程与编译产物 ─────────────────────────────────────────────
+# .audit* / .packchk / .et / .pv / .gen / .omega-bin* 都是一次性验证用的
+# 临时 csproj 及其 bin/obj。它们会随每次 dotnet build 变化，入库只会制造噪声。
+/.audit/
+/.auditA/
+/.auditB/
+/.auditC/
+/.packchk/
+/.omega-bin*/
+/.et/
+/.pv/
+/.gen/
+/.tmp_z/
+/.tmp_dmg/
+

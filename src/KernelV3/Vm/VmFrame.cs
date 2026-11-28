@@ -56,11 +56,19 @@ public sealed class VmFrame
     /// </summary>
     public bool PendingActivation { get; set; }
 
+    internal bool IsRepeatedActivation { get; init; }
+
+    /// <summary>发动前仍须持有这条已授予的能力。</summary>
+    public bool RequiresGrantedAbility { get; init; }
+
+    /// <summary>持续授予能力的光环来源，用于在发动时检查其有效性。</summary>
+    public AuraGrantSource? AuraSource { get; init; }
+
     public bool IsDone => Ip >= (Code?.Count ?? 0);
 }
 
 /// <summary>等待玩家做出的选择。</summary>
-public sealed class PendingChoice
+public sealed record PendingChoice
 {
     public int ChoiceId { get; init; }
     public ZoneScope Player { get; init; }
@@ -108,6 +116,7 @@ public enum ChoiceKind
     /// 与 SelectTarget 的区别：这里的 Candidates 是 **CardDef.CardId**，不是场上实体。
     /// </summary>
     DiscoverCard,
+    PlayVariant,
 }
 
 /// <summary>VM 状态。</summary>

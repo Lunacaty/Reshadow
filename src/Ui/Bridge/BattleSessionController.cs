@@ -178,6 +178,7 @@ public sealed class BattleSessionController
             if (dto == null) continue;
             int localPid = MapPid(serverPid);
             var p = State.Players[localPid];
+            p.ExtraTurnsStarted = dto.ExtraTurnsStarted;
 
             p.Deck.Clear();
             p.Hand.Clear();
@@ -205,6 +206,8 @@ public sealed class BattleSessionController
                     p.Leader.Life = dto.Leader.Life;
                     p.Leader.MaxLife = dto.Leader.MaxLife;
                     p.Leader.Attack = dto.Leader.Attack;
+                    p.Leader.ClanOverride = string.IsNullOrEmpty(dto.Leader.ClanOverride)
+                        ? SymbolId<ClanTag>.Invalid : State.Schema.Clan(dto.Leader.ClanOverride);
                     // 关键词与计数器也同步：护盾、狂乱这类状态全挂在上面，
                     // 只同步血量会让客机看不到这些状态变化。
                     if (dto.Leader.Keywords != null)
@@ -474,6 +477,9 @@ public sealed class BattleSessionController
         if (d.IsHidden || d.CardId <= 0) return PlaceholderEntity(playerId, zone);
 
         var def = State.CardDefOf(d.CardId);
+        if (d.AccelerateCost is int accelerateCost)
+            def = def?.AccelerateDefs.FirstOrDefault(tier => tier.BaseCost == accelerateCost) ?? def;
+
         // 结晶随从作为护符入场：卡种与原卡不同，必须切为 CrystallizeDef 并补齐母卡立绘与命名（177 号深度走查 2）
         if (def != null && d.Kind == nameof(CardKind.Amulet)
             && def.Kind != CardKind.Amulet && def.CrystallizeDef != null)
@@ -548,6 +554,7 @@ public sealed class BattleSessionController
             e.IsSilenced = d.IsSilenced;
             e.IsRevealed = d.IsRevealed;
             e.EnteredTurn = d.EnteredTurn;
+            e.BoardEntryOrder = d.BoardEntryOrder;
             e.AttacksThisTurn = d.AttacksThisTurn;
             e.AttackedThisTurn = d.AttackedThisTurn;
             e.EngagedThisTurn = d.EngagedThisTurn;
@@ -574,9 +581,13 @@ public sealed class BattleSessionController
                 MaxLife = d.MaxLife,
                 IsEvolved = d.IsEvolved,
                 IsSuperEvolved = d.IsSuperEvolved,
-                IsSilenced = d.IsSilenced,
+            IsSilenced = d.IsSilenced,
+            IsManeuvering = d.IsManeuvering,
+            ClanOverride = string.IsNullOrEmpty(d.ClanOverride) ? SymbolId<ClanTag>.Invalid : State.Schema.Clan(d.ClanOverride),
+            LastWordsRemoved = d.LastWordsRemoved,
                 IsRevealed = d.IsRevealed,
                 EnteredTurn = d.EnteredTurn,
+                BoardEntryOrder = d.BoardEntryOrder,
                 AttacksThisTurn = d.AttacksThisTurn,
                 AttackedThisTurn = d.AttackedThisTurn,
                 EngagedThisTurn = d.EngagedThisTurn,
@@ -584,6 +595,8 @@ public sealed class BattleSessionController
                 IsFaith = d.IsFaith,
             };
         }
+
+        e.NetHandCost = d.EffectiveHandCost;
 
         // 关键词 / 兵种 / 计数器：快照里已经发过来了，不还原的话
         // 客机画面上看不到守护外框、必杀图标，也看不到护符的吟唱倒计时。
@@ -906,19 +919,21 @@ public sealed class BattleSessionController
 
     public bool CanEvolveUnit(RuntimeEntity e)
         => e != null && e.Zone == ZoneRef.Board
+           && e.PlayerId == MyPlayerId && State.ActivePlayer == MyPlayerId
            && !e.IsEvolved && !e.IsSuperEvolved
            && GetLegalActionsCached().Any(a =>
                 a.Kind == PlayerActionKind.Evolve && a.Subject?.EntityId == e.EntityId);
 
     public bool CanSuperEvolveUnit(RuntimeEntity e)
         => e != null && e.Zone == ZoneRef.Board
+           && e.PlayerId == MyPlayerId && State.ActivePlayer == MyPlayerId
            && !e.IsEvolved && !e.IsSuperEvolved
            && GetLegalActionsCached().Any(a =>
                 a.Kind == PlayerActionKind.SuperEvolve && a.Subject?.EntityId == e.EntityId);
 
     public bool TryEvolve(RuntimeEntity e, bool super)
     {
-        if (e == null) return false;
+        if (e == null || e.PlayerId != MyPlayerId || State.ActivePlayer != MyPlayerId) return false;
         if (IsRemote) { _ = RemoteClient.Evolve(e.EntityId, super); return true; }
         bool ok = Runner.Evolve(e, super);
         if (ok) { InvalidateLegalActions(); ResolveAiPendingIfAny(); }
@@ -930,7 +945,7 @@ public sealed class BattleSessionController
     public bool CanEngageUnit(RuntimeEntity e, out int cost)
     {
         cost = 0;
-        if (e == null || e.Zone != ZoneRef.Board) return false;
+        if (e == null || e.Zone != ZoneRef.Board || e.PlayerId != MyPlayerId || State.ActivePlayer != MyPlayerId) return false;
         Runner.Turns.CanEngageAmulet(MyPlayerId, e, out cost);
         return GetLegalActionsCached().Any(a =>
             a.Kind == PlayerActionKind.EngageAmulet && a.Subject?.EntityId == e.EntityId);
@@ -938,7 +953,7 @@ public sealed class BattleSessionController
 
     public bool TryEngage(RuntimeEntity e)
     {
-        if (e == null) return false;
+        if (e == null || e.PlayerId != MyPlayerId || State.ActivePlayer != MyPlayerId) return false;
         if (IsRemote) { _ = RemoteClient.EngageAmulet(e.EntityId); return true; }
         bool ok = Runner.EngageAmulet(e);
         if (ok) { InvalidateLegalActions(); ResolveAiPendingIfAny(); }
@@ -1041,8 +1056,8 @@ public sealed class BattleSessionController
     private List<PlayerAction> GetLegalActionsCached()
     {
         int evCnt = State.EventLog.Count;
-        int turn = State.TurnNumber;
         int ap = State.ActivePlayer;
+        int turn = State.PlayerTurnNumber(ap);
         int pp = ReadCounter(ap, "pp");
 
         if (_cachedLegalActions == null
@@ -1096,7 +1111,7 @@ public sealed class BattleSessionController
 
         var p = State.Players[playerId];
         if (p.UsedExtraPpThisTurn) return false;
-        bool early = State.TurnNumber <= State.Rules.ExtraPpEarlyPhaseLastTurn;
+        bool early = State.PlayerTurnNumber(playerId) <= State.Rules.ExtraPpEarlyPhaseLastTurn;
         return early ? !p.UsedEarlyExtraPp : !p.UsedLateExtraPp;
     }
 

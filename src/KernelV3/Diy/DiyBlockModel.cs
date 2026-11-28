@@ -78,6 +78,7 @@ public sealed class Block
     public string EnumA { get; set; }         // 枚举字面量（Zone / Owner / Mode / Op …）
     public string EnumB { get; set; }
     public string CardNameA { get; set; }     // 具名卡池（card("X", …)）
+    internal EffectNode PreservedEffect { get; init; }
 
     // ---- 槽位 ----
     public List<Block> Stacks { get; set; } = new();          // StackSeq
@@ -119,27 +120,51 @@ public sealed class CardBlockWorkspace
     public int Cost { get; set; }
     public int Attack { get; set; }
     public int Life { get; set; }
+    public EvolutionStats? EvolvedStats { get; set; }
+    public EvolutionStats? SuperEvolvedStats { get; set; }
     public string Clan { get; set; }
     public List<string> Traits { get; set; } = new();
 
     /// <summary>裸关键词（Ward / Rush …），编译成 PassiveAura 上的 Grant。</summary>
     public List<string> Keywords { get; set; } = new();
 
+    /// <summary>主卡固有计数器（innate_counter）。</summary>
+    public Dictionary<string, int> InnateCounters { get; set; } = new();
+
     /// <summary>是否声明了融合（Fuse: …）。丢了它 Sinciro / Striker / Gear 全都不能融合。</summary>
     public bool HasFuse { get; set; }
 
     /// <summary>融合材料筛选（可空 = 任意卡）。</summary>
     public Block FuseFilter { get; set; }
+    public List<Block> PlayVariantBlocks { get; set; } = new();
 
     public List<Block> Hats { get; set; } = new();
 
-    public int AccelerateCost { get; set; } = -1;
-    public List<Block> AccelerateHats { get; set; } = new();
+    public List<AccelerateBlockTier> AccelerateTiers { get; } = new() { new() };
+    public int SelectedAccelerateTier { get; set; }
+    private AccelerateBlockTier ActiveAccelerateTier => AccelerateTiers[SelectedAccelerateTier];
+    public int AccelerateCost { get => ActiveAccelerateTier.Cost; set => ActiveAccelerateTier.Cost = value; }
+    public List<Block> AccelerateHats { get => ActiveAccelerateTier.Hats; set => ActiveAccelerateTier.Hats = value; }
     public int CrystallizeCost { get; set; } = -1;
+    public int CrystallizeCardId { get; set; }
+    public string CrystallizeName { get; set; }
+    public List<string> CrystallizeTraits { get; set; } = new();
+    public List<string> CrystallizeKeywords { get; set; } = new();
+    public Dictionary<string, int> CrystallizeCounters { get; set; } = new();
     public List<Block> CrystallizeHats { get; set; } = new();
     public List<Block> CrestHats { get; set; } = new();
     public List<Block> FaithHats { get; set; } = new();
+    internal List<string> ProjectionErrors { get; } = new();
 }
+
+public sealed class AccelerateBlockTier
+{
+    public int Cost { get; set; } = -1;
+    public int CardId { get; init; }
+    public string Name { get; init; }
+    public List<Block> Hats { get; set; } = new();
+}
+
 /// <summary>积木形状表 + 面板目录 + 槽位校验。</summary>
 public static class DiyBlockModel
 {
@@ -150,6 +175,7 @@ public static class DiyBlockModel
         ["hat_self_event"] = BlockShape.Hat,
         ["hat_watch_event"] = BlockShape.Hat,
         ["hat_passive"] = BlockShape.Hat,
+        ["card_play_variant"] = BlockShape.Stack,
 
         // ---- 控制流 ----
         ["c_if_else"] = BlockShape.C,
@@ -161,8 +187,15 @@ public static class DiyBlockModel
         // ---- 动作 ----
         ["act_select"] = BlockShape.Stack,
         ["act_damage"] = BlockShape.Stack,
+        ["act_ordered_damage"] = BlockShape.Stack,
         ["act_split_damage"] = BlockShape.Stack,
         ["act_restore"] = BlockShape.Stack,
+        ["act_adjust_life"] = BlockShape.Stack,
+        ["act_reset_attack"] = BlockShape.Stack,
+        ["act_spend_necromancy"] = BlockShape.Stack,
+        ["act_spend_pp"] = BlockShape.Stack,
+        ["act_spend_ep"] = BlockShape.Stack,
+        ["act_spend_earth_rite"] = BlockShape.Stack,
         ["act_full_restore"] = BlockShape.Stack,
         ["act_draw"] = BlockShape.Stack,
         ["act_summon"] = BlockShape.Stack,
@@ -174,8 +207,10 @@ public static class DiyBlockModel
         ["act_bounce"] = BlockShape.Stack,
         ["act_return_deck"] = BlockShape.Stack,
         ["act_move_to_board"] = BlockShape.Stack,
+        ["act_preserved_ast"] = BlockShape.Stack,
         ["act_buff"] = BlockShape.Stack,
         ["act_set_stats"] = BlockShape.Stack,
+        ["act_multiply_stats"] = BlockShape.Stack,
         ["act_swap_stats"] = BlockShape.Stack,
         ["act_mod_cost"] = BlockShape.Stack,
         ["act_grant_kw"] = BlockShape.Stack,
@@ -183,6 +218,7 @@ public static class DiyBlockModel
         ["act_reveal"] = BlockShape.Stack,
         ["act_damage_aura"] = BlockShape.Stack,
         ["num_rand"] = BlockShape.Pill,
+        ["num_split"] = BlockShape.Pill,
         ["act_remove_kw"] = BlockShape.Stack,
         ["act_silence"] = BlockShape.Stack,
         ["act_evolve"] = BlockShape.Stack,
@@ -210,27 +246,49 @@ public static class DiyBlockModel
         ["bool_or"] = BlockShape.Hex,
         ["bool_not"] = BlockShape.Hex,
         ["bool_has_kw"] = BlockShape.Hex,
+        ["bool_keyword_gained"] = BlockShape.Hex,
         ["bool_has_trait"] = BlockShape.Hex,
+        ["bool_has_accelerate"] = BlockShape.Hex,
+        ["bool_has_fanfare"] = BlockShape.Hex,
         // 不登记的话 IsKnown 返回 false，形状退化成 Stack、UI 认不出，
         // 而编译/反编译逻辑其实都在 —— 表现为「积木面板里放不出来」。
         ["bool_has_pack"] = BlockShape.Hex,
         ["bool_has_clan"] = BlockShape.Hex,
         ["bool_has_state"] = BlockShape.Hex,
         ["bool_has_card_name"] = BlockShape.Hex,
+        ["bool_shares_trait"] = BlockShape.Hex,
+        ["bool_deck_rule"] = BlockShape.Hex,
+        ["bool_is_previous"] = BlockShape.Hex,
         ["bool_exists"] = BlockShape.Hex,
+        ["bool_other_than"] = BlockShape.Hex,
         ["bool_true"] = BlockShape.Hex,
+        ["bool_false"] = BlockShape.Hex,
 
         ["num_const"] = BlockShape.Pill,
         ["num_counter"] = BlockShape.Pill,
+        ["num_event_secondary_amount"] = BlockShape.Pill,
+        ["num_event_amount"] = BlockShape.Pill,
         ["num_prop"] = BlockShape.Pill,
         ["num_count"] = BlockShape.Pill,
         ["num_max_group"] = BlockShape.Pill,
         ["num_arith"] = BlockShape.Hex,
         ["num_sum"] = BlockShape.Pill,
+        ["num_max_of"] = BlockShape.Pill,
+        ["num_min_of"] = BlockShape.Pill,
         ["num_distinct"] = BlockShape.Pill,
         ["num_cond"] = BlockShape.Pill,
         ["num_extreme"] = BlockShape.Pill,
+        ["num_clamp"] = BlockShape.Pill,
         ["act_mark_victory"] = BlockShape.Stack,
+        ["act_extra_turn"] = BlockShape.Stack,
+        ["act_win_match"] = BlockShape.Stack,
+        ["act_lose_this_ability"] = BlockShape.Stack,
+        ["act_merge_board"] = BlockShape.Stack,
+        ["act_burial_rite"] = BlockShape.Stack,
+        ["act_mount_pilot"] = BlockShape.Stack,
+        ["act_affiliation"] = BlockShape.Stack,
+        ["act_copy_abilities"] = BlockShape.Stack,
+        ["act_duplicate_hand_additions"] = BlockShape.Stack,
     };
 
     public static BlockShape ShapeOf(string opcode)
@@ -345,12 +403,20 @@ public sealed class DiyBlockCompiler
     public BlockCompileResult Compile(CardBlockWorkspace doc)
     {
         if (doc == null) { _res.Errors.Add("文档为空"); return _res; }
+        if (doc.ProjectionErrors.Count > 0)
+        {
+            _res.Errors.AddRange(doc.ProjectionErrors);
+            return _res;
+        }
 
         // 先编纹章/信仰子卡：本体的「获得纹章」节点需要在构造时就把 CrestDef 填进去。
         // SpawnCardNode.CrestDef 是 init-only，构造后补不了 —— 而缺了它，
         // 运行期 GainCrest 建出的是一个没有任何能力的同名声望壳。
-        _pendingCrest = BuildSub(0, doc.CrestHats, CardKind.Crest, doc, force: true);
-        _pendingFaith = BuildSub(0, doc.FaithHats, CardKind.Faith, doc, force: true);
+        _pendingCrest = BuildSub(0, doc.CrestHats, CardKind.Crest, doc);
+        _pendingFaith = BuildSub(0, doc.FaithHats, CardKind.Faith, doc);
+        var accelerate = doc.AccelerateTiers.Where(t => t.Cost >= 0).ToList();
+        foreach (var group in accelerate.GroupBy(t => t.Cost))
+            if (group.Count() > 1) _res.Errors.Add("激奏费用重复：" + group.Key);
 
         // 构筑期修正块先处理：它们不是能力，只往 DeckModsOut 收集。
         foreach (var blk in doc.DeckModBlocks ?? new List<Block>())
@@ -409,24 +475,41 @@ public sealed class DiyBlockCompiler
             if (ab != null) abilities.Add(ab);
         }
 
+        var variants = new List<PlayVariant>();
+        foreach (var variant in doc.PlayVariantBlocks)
+        {
+            if (variant.IntB <= 0 || variant.IntB == doc.CardId || variants.Any(v => v.CardId == variant.IntB))
+            {
+                _res.Errors.Add("出牌抉择必须引用另一张有效卡片，且形态不能重复。");
+                continue;
+            }
+            variants.Add(new PlayVariant(variant.IntB, ResolveCardName(variant.IntB, variant.Text), CompileCond(variant.Condition)));
+        }
+        var kind = ParseKind(doc.Kind);
         var def = new CardDef
         {
             CardId = doc.CardId,
             Name = doc.Name,
-            Kind = ParseKind(doc.Kind),
+            Kind = kind,
             // Token 标记必须在积木端往返中保留：
             // 丢一次就把衍生卡变成可进构筑的普通卡。
             IsToken = doc.IsToken,
             BaseCost = doc.Cost,
             BaseAttack = doc.Attack,
             BaseLife = doc.Life,
+            EvolvedStats = kind == CardKind.Follower ? doc.EvolvedStats : null,
+            SuperEvolvedStats = kind == CardKind.Follower ? doc.SuperEvolvedStats : null,
             Abilities = abilities,
             InnateKeywords = innateKeywords,
+            InnateCounters = doc.InnateCounters != null && doc.InnateCounters.Count > 0
+                ? doc.InnateCounters.ToDictionary(x => _schema.Counter(x.Key), x => x.Value)
+                : new Dictionary<SymbolId<CounterTag>, int>(),
             Traits = (doc.Traits ?? new List<string>()).Select(t => _schema.Trait(t)).ToList(),
             Clan = string.IsNullOrEmpty(doc.Clan) ? SymbolId<ClanTag>.Invalid : _schema.Clan(doc.Clan),
             HasFuse = doc.HasFuse,
+            PlayVariants = variants,
             FuseMaterialFilter = doc.HasFuse ? CompileTarget(doc.FuseFilter) : null,
-            AccelerateDef = BuildSub(doc.AccelerateCost, doc.AccelerateHats, CardKind.Spell, doc),
+            AccelerateDefs = accelerate.Select(t => BuildSub(t.Cost, t.Hats, CardKind.Spell, doc, tier: t)).ToArray(),
             CrystallizeDef = BuildSub(doc.CrystallizeCost, doc.CrystallizeHats, CardKind.Amulet, doc),
             CrestDef = _pendingCrest,
             FaithDef = _pendingFaith,
@@ -438,22 +521,31 @@ public sealed class DiyBlockCompiler
         return _res;
     }
 
-    private CardDef BuildSub(int cost, List<Block> hats, CardKind kind, CardBlockWorkspace doc, bool force = false)
+    private CardDef BuildSub(int cost, List<Block> hats, CardKind kind, CardBlockWorkspace doc,
+                             AccelerateBlockTier tier = null)
     {
-        if (!force && (hats == null || hats.Count == 0)) return null;
-        if (force && (hats == null || hats.Count == 0)) return null;
+        bool crystallize = kind == CardKind.Amulet;
+        if (tier == null && (!crystallize || cost < 0) && (hats == null || hats.Count == 0)) return null;
 
         var abil = new List<AbilityDef>();
-        foreach (var h in hats)
+        foreach (var h in hats ?? Enumerable.Empty<Block>())
         {
             var ab = CompileHat(h);
             if (ab != null) abil.Add(ab);
         }
         return new CardDef
         {
-            CardId = 0, ArtCardId = doc.SubArtCardId, Name = doc.Name, Kind = kind, BaseCost = Math.Max(0, cost),
+            CardId = crystallize ? doc.CrystallizeCardId : tier?.CardId ?? 0,
+            ArtCardId = doc.SubArtCardId,
+            Name = (crystallize ? doc.CrystallizeName : tier?.Name) ?? doc.Name,
+            Kind = kind, BaseCost = Math.Max(0, cost),
             Abilities = abil,
-            Traits = (doc.Traits ?? new List<string>()).Select(t => _schema.Trait(t)).ToList(),
+            Traits = (crystallize ? doc.CrystallizeTraits : doc.Traits)?.Select(t => _schema.Trait(t)).ToArray()
+                ?? Array.Empty<SymbolId<TraitTag>>(),
+            InnateKeywords = crystallize ? doc.CrystallizeKeywords.Select(k => _schema.Keyword(k)).ToArray()
+                : Array.Empty<SymbolId<KeywordTag>>(),
+            InnateCounters = crystallize ? doc.CrystallizeCounters.ToDictionary(x => _schema.Counter(x.Key), x => x.Value)
+                : null,
         };
     }
 
@@ -553,6 +645,7 @@ public sealed class DiyBlockCompiler
         {
             Event = ev,
             SubjectFilter = subject,
+            SecondaryFilter = CompileTarget(hat.Target2),
             ManualEvolveOnly = hat.FlagA,
             // 与反编译侧的 FlagB 成对：漏了这条，往返就把 IsFanfare 抹平成 false。
             // hat_self_event 上的 OnPlay 就是入场曲（与 CNL 的「Fanfare:」对齐）。
@@ -580,6 +673,11 @@ public sealed class DiyBlockCompiler
         };
 
         var body = CompileStackList(hat.Stacks);
+        if (trig.Event == CoreEvent.PassiveAura && body.Any(n => (n is ConditionalNode or ModifyCostNode)
+            && (trig.ActiveZone != ActiveZoneScope.Hand || !ModifyCostNode.IsHandCostRule(n))))
+            _res.Fail(hat, "条件改费需要手牌常驻，分支中只能增减本卡费用");
+        if (trig.Event != CoreEvent.PassiveAura && body.Any(n => n is DuplicateHandAdditionsNode))
+            _res.Fail(hat, "指定卡牌加手翻倍必须放在常驻光环中");
         var cond = CompileCond(hat.Condition);
 
         return new AbilityDef
@@ -608,6 +706,8 @@ public sealed class DiyBlockCompiler
 
         switch (b.Opcode)
         {
+            case "act_preserved_ast":
+                return b.PreservedEffect;
             case "c_if_else":
             {
                 var cond = CompileCond(b.Condition);
@@ -676,7 +776,7 @@ public sealed class DiyBlockCompiler
             {
                 var t = CompileTarget(b.Target);
                 if (t == null) { _res.Fail(b, "select 缺少目标胶囊"); return null; }
-                return new SelectTargetNode { Target = t, OutSlot = b.Text ?? TargetSpec.SlotSelected };
+                return new SelectTargetNode { Target = t, OutSlot = b.Text ?? TargetSpec.SlotSelected, AppendToSlot = b.FlagA };
             }
 
             case "act_damage":
@@ -684,8 +784,27 @@ public sealed class DiyBlockCompiler
                 {
                     Target = CompileTarget(b.Target) ?? TargetSpec.Self,
                     Amount = CompileNumber(b.Number) ?? NumExpr.Const(0),
-                    IsAbility = true,
+                    IsAbility = !b.FlagA,
                 };
+
+            case "act_ordered_damage":
+            {
+                var amounts = new List<int>();
+                foreach (string part in (b.Text ?? "").Split(','))
+                {
+                    if (!int.TryParse(part, out int amount) || amount < 0)
+                    {
+                        _res.Fail(b, "顺序伤害需要用逗号分隔的非负整数");
+                        return null;
+                    }
+                    amounts.Add(amount);
+                }
+                return new DealDamageNode
+                {
+                    Target = CompileTarget(b.Target) ?? TargetSpec.Self,
+                    OrderedAmounts = amounts, IsAbility = !b.FlagA,
+                };
+            }
 
             case "act_split_damage":
                 return new DealDamageNode
@@ -693,7 +812,7 @@ public sealed class DiyBlockCompiler
                     Target = CompileTarget(b.Target) ?? TargetSpec.Self,
                     Amount = CompileNumber(b.Number) ?? NumExpr.Const(0),
                     IsSplit = true,
-                    IsAbility = true,
+                    IsAbility = !b.FlagA,
                 };
 
             case "act_restore":
@@ -709,6 +828,29 @@ public sealed class DiyBlockCompiler
                     Target = CompileTarget(b.Target) ?? TargetSpec.Self,
                     FullRestore = true,
                 };
+
+            case "act_adjust_life":
+                return new AdjustLifeNode
+                {
+                    Target = CompileTarget(b.Target) ?? TargetSpec.Self,
+                    Value = CompileNumber(b.Number) ?? NumExpr.Const(10),
+                };
+
+            case "act_reset_attack":
+                return new ResetAttackNode { Target = CompileTarget(b.Target) ?? TargetSpec.Self };
+
+            case "act_spend_pp":
+                return new ModifyCounterNode { Counter = _schema.Counter("pp"), Op = CounterOp.SpendPlayPoints,
+                    Delta = CompileNumber(b.Number) ?? NumExpr.Const(0) };
+            case "act_spend_ep":
+                return new ModifyCounterNode { Counter = _schema.Counter("ep"), Op = CounterOp.SpendEvolutionPoints,
+                    Delta = CompileNumber(b.Number) ?? NumExpr.Const(0) };
+            case "act_spend_necromancy":
+                return new ModifyCounterNode { Counter = _schema.Counter("shadow"), Op = CounterOp.SpendNecromancy,
+                    Delta = CompileNumber(b.Number) ?? NumExpr.Const(1) };
+            case "act_spend_earth_rite":
+                return new ModifyCounterNode { Counter = _schema.Counter("earth_sigil"), Op = CounterOp.SpendEarthRite,
+                    Delta = CompileNumber(b.Number) ?? NumExpr.Const(1) };
 
             case "act_draw":
                 return new MoveZoneNode
@@ -780,10 +922,11 @@ public sealed class DiyBlockCompiler
                 };
 
             case "act_set_stats":
+            case "act_multiply_stats":
                 return new ModifyStatsNode
                 {
                     Target = CompileTarget(b.Target) ?? TargetSpec.Self,
-                    Op = StatModOp.Set,
+                    Op = b.Opcode == "act_multiply_stats" ? StatModOp.Multiply : StatModOp.Set,
                     Attack = CompileNumber(b.Number),
                     Life = CompileNumber(b.Number2),
                     Duration = ParseDuration(b.EnumB),
@@ -794,6 +937,15 @@ public sealed class DiyBlockCompiler
                 {
                     Target = CompileTarget(b.Target) ?? TargetSpec.Self,
                     Op = StatModOp.Swap,
+                };
+
+            case "act_adjust_max_life":
+                return new ModifyStatsNode
+                {
+                    Target = CompileTarget(b.Target) ?? TargetSpec.SelfLeader,
+                    Op = StatModOp.Add,
+                    Life = CompileNumber(b.Number) ?? NumExpr.Const(1),
+                    MaxLifeOnly = true,
                 };
 
             case "act_mod_cost":
@@ -824,7 +976,10 @@ public sealed class DiyBlockCompiler
                     Kind = dk,
                     SourceMask = dsm,
                     Amount = CompileNumber(b.Number),
+                    MaxIncoming = b.Number2 == null ? null : CompileNumber(b.Number2),
+                    Charges = int.TryParse(b.Text, out var charges) ? Math.Max(0, charges) : 0,
                     IsReduction = b.EnumC != "0",
+                    Duration = ParseDuration(b.Text2),
                 };
             }
 
@@ -868,7 +1023,7 @@ public sealed class DiyBlockCompiler
                 return new ModifyCounterNode
                 {
                     Target = b.Target != null ? CompileTarget(b.Target) : null,
-                    Owner = ZoneScope.Self,
+                    Owner = b.EnumB == "Opponent" ? ZoneScope.Opponent : ZoneScope.Self,
                     Counter = _schema.Counter(b.Text ?? ""),
                     // Op 必须保留：「信仰初始值为 0」是 Set，「+1」是 Add。
                     // 把 Set 统一写成 Add，初值语义就变了（Set 0 表示清空，Add 0 什么都不做）。
@@ -898,7 +1053,11 @@ public sealed class DiyBlockCompiler
             case "act_reanimate":
                 // 用唯一标准构造：手写这条节点会漏掉 9 个字段里的某几个，
                 // 而漏掉的后果是召唤出一个 CardId=0 的白壳。
-                return ReanimateHelper.Build(CompileNumber(b.Number) ?? NumExpr.Const(0));
+                return ReanimateHelper.Build(
+                    CompileNumber(b.Number) ?? NumExpr.Const(0),
+                    b.EnumA == "Opponent" ? ZoneScope.Opponent : ZoneScope.Self,
+                    CompileCond(b.Condition, TargetSpec.Item),
+                    string.IsNullOrWhiteSpace(b.Text2) ? TargetSpec.SlotCreated : b.Text2);
 
             case "act_replace_deck":
                 return new ReplaceDeckNode { DeckName = b.Text ?? "", Owner = ZoneScope.Self };
@@ -906,6 +1065,59 @@ public sealed class DiyBlockCompiler
             case "act_mark_victory":
                 // Mjerrabaine 纹章的胜负改判：把牌库标记为「含胜利的卡牌」。
                 return new MarkVictoryCardNode { Owner = ZoneScope.Self };
+
+            case "act_extra_turn":
+                return new GrantExtraTurnNode
+                {
+                    Owner = b.EnumA == "Opponent" ? ZoneScope.Opponent : ZoneScope.Self,
+                    Count = CompileNumber(b.Number) ?? NumExpr.Const(1),
+                };
+
+            case "act_win_match":
+                return new WinMatchNode { Owner = b.EnumA == "Opponent" ? ZoneScope.Opponent : ZoneScope.Self };
+
+            case "act_lose_this_ability":
+                return new LoseThisAbilityNode();
+
+            case "act_merge_board":
+                return new MergeBoardNode
+                {
+                    Partner = CompileTarget(b.Target), UseSelectedMaterials = b.FlagA,
+                    ResultCardId = b.IntB, ResultCardName = ResolveCardName(b.IntB, b.Text),
+                    Removal = b.EnumA == "Remove" ? MergeRemoval.Remove : MergeRemoval.Banish,
+                    OutSlot = string.IsNullOrWhiteSpace(b.Text2) ? TargetSpec.SlotCreated : b.Text2,
+                };
+
+            case "act_burial_rite":
+                return new BurialRiteNode
+                {
+                    Count = CompileNumber(b.Number) ?? NumExpr.Const(1),
+                    OutSlot = string.IsNullOrWhiteSpace(b.Text2) ? TargetSpec.SlotSelected : b.Text2,
+                };
+
+            case "act_mount_pilot":
+                return new MountPilotNode { Pilot = CompileTarget(b.Target) ?? TargetSpec.Trigger, PreserveState = b.FlagA };
+
+            case "act_affiliation":
+                if (!string.IsNullOrWhiteSpace(b.EnumA) && (b.FlagA || string.IsNullOrWhiteSpace(b.Text2)))
+                    _res.Fail(b, "替换指定兵种时须提供新兵种，且不能同时清空全部兵种");
+                return new ChangeAffiliationNode
+                {
+                    Target = CompileTarget(b.Target) ?? TargetSpec.Self,
+                    Clan = string.IsNullOrWhiteSpace(b.Text) ? SymbolId<ClanTag>.Invalid : _schema.Clan(b.Text.Trim()),
+                    Trait = string.IsNullOrWhiteSpace(b.Text2) ? SymbolId<TraitTag>.Invalid : _schema.Trait(b.Text2.Trim()),
+                    FromTrait = string.IsNullOrWhiteSpace(b.EnumA) ? SymbolId<TraitTag>.Invalid : _schema.Trait(b.EnumA.Trim()),
+                    ReplaceTraits = b.FlagA,
+                };
+
+            case "act_copy_abilities":
+                return new CopyTriggeredAbilitiesNode { Donor = CompileTarget(b.Target), Steal = b.FlagA,
+                    Event = b.FlagA || string.IsNullOrWhiteSpace(b.Text) ? CoreEvent.OnDestroy : EventOf(b.Text) };
+
+            case "act_duplicate_hand_additions":
+                if (b.IntB <= 0) _res.Fail(b, "请选择要翻倍的卡牌");
+                return new DuplicateHandAdditionsNode { CardId = b.IntB, CardName = ResolveCardName(b.IntB, b.Text),
+                    Owner = b.EnumA == "Opponent" ? ZoneScope.Opponent : ZoneScope.Self };
 
             case "act_invoke":
                 // Target 缺了就是空操作：DoInvoke 第一行 Resolve(n.Target)。
@@ -944,8 +1156,9 @@ public sealed class DiyBlockCompiler
                         _ => ZoneRef.Hand,
                     },
                     ToOwner = ZoneScope.Self,
-                    Count = NumExpr.Const(b.IntA > 0 ? b.IntA : 1),
+                    Count = b.Number != null ? CompileNumber(b.Number) : NumExpr.Const(b.IntA > 0 ? b.IntA : 1),
                     OfferCount = b.IntB > 0 ? b.IntB : 3,
+                    OfferCountExpr = b.Number2 != null ? CompileNumber(b.Number2) : null,
                 };
             }
 
@@ -957,12 +1170,8 @@ public sealed class DiyBlockCompiler
                 {
                     Target = CompileTarget(b.Target) ?? TargetSpec.Self,
                     Granted = CompileGrantedAbility(b),
-                    Duration = b.EnumA switch
-                    {
-                        "ThisTurn" => DurationKind.ThisTurn,
-                        "UntilEndOfOpponentTurn" => DurationKind.UntilEndOfOpponentTurn,
-                        _ => DurationKind.Permanent,
-                    },
+                    Duration = ParseDuration(b.EnumA ?? b.EnumB, grantWindow: true),
+                    UniqueKey = b.Text,
                 };
             }
 
@@ -987,10 +1196,13 @@ public sealed class DiyBlockCompiler
     /// 限时效果（直到回合结束 / 直到敌方回合结束）与永久效果在 AST 上
     /// 只差这一个字段；丢了它就全变成永久，而卡面中文看不出区别。
     /// </summary>
-    private static DurationKind ParseDuration(string s) => s switch
+    private static DurationKind ParseDuration(string s, bool grantWindow = false) => s switch
     {
         "ThisTurn" => DurationKind.ThisTurn,
         "UntilEndOfOpponentTurn" => DurationKind.UntilEndOfOpponentTurn,
+        "UntilEndOfNextOwnTurn" => DurationKind.UntilEndOfNextOwnTurn,
+        "NextOwnTurnOnly" when grantWindow => DurationKind.NextOwnTurnOnly,
+        "UntilStartOfOwnTurn" => DurationKind.UntilStartOfOwnTurn,
         "ThisMatch" => DurationKind.ThisMatch,
         _ => DurationKind.Permanent,
     };
@@ -1018,6 +1230,7 @@ public sealed class DiyBlockCompiler
             Target = CompileTarget(b.Target) ?? TargetSpec.Self,
             ToZone = zone,
             IsDestroy = destroy,
+            OutSlot = string.IsNullOrWhiteSpace(b.Text2) ? TargetSpec.SlotCreated : b.Text2,
         };
 
     // ---------------------------------------------------------------- 胶囊
@@ -1048,7 +1261,7 @@ public sealed class DiyBlockCompiler
             case "tgt_query":
             {
                 var parts = new List<BoolExpr>();
-                var cond = CompileCond(b.Condition);
+                var cond = CompileCond(b.Condition, TargetSpec.Item);
                 if (cond != null && !(cond is ConstBoolExpr cb0 && cb0.Value)) parts.Add(cond);
 
                 // 卡种、排除自己、附加条件三者是并列的，必须都能回到 Where。
@@ -1061,6 +1274,8 @@ public sealed class DiyBlockCompiler
                             "Follower" => CardKind.Follower,
                             "Spell" => CardKind.Spell,
                             "Amulet" => CardKind.Amulet,
+                            "Crest" => CardKind.Crest,
+                            "Faith" => CardKind.Faith,
                             _ => CardKind.Follower,
                         },
                         Of = TargetSpec.Item,
@@ -1078,13 +1293,8 @@ public sealed class DiyBlockCompiler
                 BoolExpr where = parts.Count == 0 ? BoolExpr.True
                     : parts.Count == 1 ? parts[0] : new AndExpr(parts);
 
-                var mode = b.EnumA switch
-                {
-                    "Random" => SelectMode.Random,
-                    "Choose" => SelectMode.Choose,
-                    "First" => SelectMode.First,
-                    _ => SelectMode.All,
-                };
+                var mode = Enum.TryParse<SelectMode>(b.EnumA, true, out var parsedMode)
+                    ? parsedMode : SelectMode.All;
 
                 return new TargetSpec
                 {
@@ -1099,13 +1309,8 @@ public sealed class DiyBlockCompiler
                     SortDescending = b.FlagD,
                     DistinctByName = b.FlagE,
                     TopN = b.IntC,
-                    History = b.EnumB switch
-                    {
-                        "DestroyedThisMatch" => HistoryScope.DestroyedThisMatch,
-                        "DestroyedThisTurn" => HistoryScope.DestroyedThisTurn,
-                        "EnteredThisMatch" => HistoryScope.EnteredThisMatch,
-                        _ => HistoryScope.None,
-                    },
+                    History = !string.IsNullOrEmpty(b.EnumB) && Enum.TryParse<HistoryScope>(b.EnumB, true, out var parsedHist)
+                        ? parsedHist : HistoryScope.None,
                     Owner = (b.IntB & 1) == 1 ? ZoneScope.Opponent
                           : (b.IntB & 2) == 2 ? ZoneScope.Any : ZoneScope.Self,
                     Zone = b.IntA switch
@@ -1134,13 +1339,14 @@ public sealed class DiyBlockCompiler
         }
     }
 
-    private BoolExpr CompileCond(Block b)
+    private BoolExpr CompileCond(Block b, TargetSpec defaultSubject = null)
     {
         if (b == null || b.IsEmpty) return null;
 
         switch (b.Opcode)
         {
             case "bool_true": return BoolExpr.True;
+            case "bool_false": return BoolExpr.False;
             case "bool_compare":
                 return new CompareExpr
                 {
@@ -1149,6 +1355,7 @@ public sealed class DiyBlockCompiler
                     {
                         "Le" => CompareOp.Le,
                         "Eq" => CompareOp.Eq,
+                        "Ne" => CompareOp.Ne,
                         "Gt" => CompareOp.Gt,
                         "Lt" => CompareOp.Lt,
                         _ => CompareOp.Ge,
@@ -1156,19 +1363,21 @@ public sealed class DiyBlockCompiler
                     Right = CompileNumber(b.Number2),
                 };
             case "bool_and":
-            case "bool_not":
             case "bool_or":
             {
                 var items = new List<BoolExpr>();
                 foreach (var x in b.Stacks ?? new List<Block>())
                 {
-                    var c = CompileCond(x);
+                    var c = CompileCond(x, defaultSubject);
                     if (c != null) items.Add(c);
                 }
-                if (b.Opcode == "bool_not")
-                    return items.Count > 0 ? new NotExpr(items[0]) : null;
                 if (items.Count == 0) return null;
                 return b.Opcode == "bool_and" ? new AndExpr(items) : new OrExpr(items);
+            }
+            case "bool_not":
+            {
+                var inner = CompileCond(b.Condition ?? b.Stacks?.FirstOrDefault(), defaultSubject);
+                return inner == null ? null : new NotExpr(inner);
             }
             case "bool_has_kw":
                 return new HasKeywordExpr
@@ -1176,6 +1385,12 @@ public sealed class DiyBlockCompiler
                     Keyword = _schema.Keyword(b.Text ?? ""),
                     Of = CompileTarget(b.Target) ?? TargetSpec.Item,
                 };
+            case "bool_has_accelerate":
+                return new HasAccelerateExpr { Of = CompileTarget(b.Target) ?? defaultSubject ?? TargetSpec.Self };
+            case "bool_keyword_gained":
+                return new GainedKeywordExpr { Keyword = _schema.Keyword(b.Text ?? "") };
+            case "bool_has_fanfare":
+                return new HasFanfareExpr { Of = CompileTarget(b.Target) ?? defaultSubject ?? TargetSpec.Self };
             case "bool_has_trait":
                 return new HasTraitExpr
                 {
@@ -1198,6 +1413,12 @@ public sealed class DiyBlockCompiler
                 return new HasPackExpr
                 {
                     PackId = b.Text ?? "",
+                    Of = CompileTarget(b.Target) ?? TargetSpec.Item,
+                };
+            case "bool_shares_trait":
+                return new SharesTraitExpr
+                {
+                    Reference = CompileTarget(b.Target2) ?? TargetSpec.Previous,
                     Of = CompileTarget(b.Target) ?? TargetSpec.Item,
                 };
             case "bool_has_clan":
@@ -1223,20 +1444,24 @@ public sealed class DiyBlockCompiler
             case "bool_has_state":
                 return new HasStateExpr
                 {
-                    State = b.EnumA switch
-                    {
-                        "Evolved" => Core.UnitState.Evolved,
-                        "SuperEvolved" => Core.UnitState.SuperEvolved,
-                        "Damaged" => Core.UnitState.Damaged,
-                        "HasFuse" => Core.UnitState.HasFuse,
-                        "HasLastWords" => Core.UnitState.HasLastWords,
-                        "HasOnSpellboost" => Core.UnitState.HasOnSpellboost,
-                        _ => Core.UnitState.Damaged,
-                    },
+                    State = Enum.TryParse<Core.UnitState>(b.EnumA, true, out var parsedState) && parsedState != Core.UnitState.None
+                        ? parsedState : Core.UnitState.Damaged,
                     // Of 必须还原：能力级条件判的是 $self，where 里判的是 $item。
                     // 一律写 $item，会让「本卡是否已进化」在触发时恒为 false ——
                     // 因为触发那一刻作用域里只有 $self，$item 是空的。
                     Of = CompileTarget(b.Target) ?? TargetSpec.Item,
+                };
+            case "bool_deck_rule":
+                return new DeckRuleExpr
+                {
+                    Rule = Enum.TryParse<DeckRule>(b.EnumA, true, out var parsedRule) && parsedRule != DeckRule.None
+                        ? parsedRule : DeckRule.NoDuplicates,
+                    Owner = b.EnumB == "Opponent" ? ZoneScope.Opponent : ZoneScope.Self,
+                };
+            case "bool_is_previous":
+                return new IsPreviousExpr
+                {
+                    Slot = string.IsNullOrWhiteSpace(b.Text) ? TargetSpec.SlotSelected : b.Text.Trim(),
                 };
             case "bool_exists":
                 return new ExistsExpr
@@ -1244,6 +1469,18 @@ public sealed class DiyBlockCompiler
                     Target = CompileTarget(b.Target) ?? TargetSpec.Self,
                     Op = CompareOp.Ge,
                     Count = CompileNumber(b.Number) ?? NumExpr.Const(1),
+                };
+            case "bool_other_than":
+                if (b.FlagA)
+                    return new SameEntityExpr
+                    {
+                        Slot = string.IsNullOrWhiteSpace(b.Text) ? TargetSpec.SlotSelected : b.Text.Trim(),
+                        Of = CompileTarget(b.Target) ?? defaultSubject ?? TargetSpec.Item,
+                    };
+                return new NotSameEntityExpr
+                {
+                    ExcludeSlot = string.IsNullOrWhiteSpace(b.Text) ? TargetSpec.SlotSelected : b.Text.Trim(),
+                    Of = CompileTarget(b.Target) ?? defaultSubject ?? TargetSpec.Item,
                 };
             default:
                 _res.Fail(b, "未知条件积木");
@@ -1261,7 +1498,19 @@ public sealed class DiyBlockCompiler
             case "num_rand":
                 // IntA = 下界, IntB = 上界, IntC = 变量槽(0=X 1=Y 2=Z)
                 return NumExpr.RandRange(b.IntA, b.IntB, b.IntC);
-            case "num_counter": return NumExpr.Ctr(_schema.Counter(b.Text ?? ""));
+            case "num_split":
+                if (b.IntA is >= 2 and <= 16 && b.IntB >= 0 && b.IntB < b.IntA && !string.IsNullOrWhiteSpace(b.Text))
+                    return NumExpr.SplitOf(_schema.Counter(b.Text), b.IntB, parts: b.IntA);
+                _res.Fail(b, "随机拆分需要计数器名，份数须为 2～16，索引从 0 开始且小于份数");
+                return null;
+            case "num_counter": return NumExpr.Ctr(_schema.Counter(b.Text ?? ""), b.EnumA switch
+            {
+                "Self" => TargetSpec.SelfLeader,
+                "Opponent" => TargetSpec.OpponentLeader,
+                _ => null,
+            });
+            case "num_event_amount": return new NumExpr { Op = NumOp.EventAmount };
+            case "num_event_secondary_amount": return new NumExpr { Op = NumOp.EventSecondaryAmount };
             case "num_prop":
             {
                 // 用 TryParse 覆盖**全部** StatKey：只列三种会让 BaseCost /
@@ -1287,16 +1536,26 @@ public sealed class DiyBlockCompiler
                     "Sub" => NumExpr.Sub(l, r),
                     "Mul" => NumExpr.Mul(l, r),
                     "Div" => NumExpr.Div(l, r),
+                    "Mod" => new NumExpr { Op = NumOp.Arith, Arith = ArithOp.Mod, Args = new[] { l, r } },
                     _ => NumExpr.Add(l, r),
                 };
             }
             case "num_sum":
+            case "num_max_of":
+            case "num_min_of":
             {
                 var sk = Enum.TryParse<StatKey>(b.EnumA, true, out var parsedSk) ? parsedSk : StatKey.Cost;
-                return NumExpr.SumOf(CompileTarget(b.Target) ?? TargetSpec.Self, sk);
+                var target = CompileTarget(b.Target) ?? TargetSpec.Self;
+                return b.Opcode == "num_sum" ? NumExpr.SumOf(target, sk)
+                    : NumExpr.ExtremeOf(target, sk, b.Opcode == "num_max_of");
             }
             case "num_distinct":
-                return new NumExpr { Op = NumOp.DistinctCount, Of = CompileTarget(b.Target) ?? TargetSpec.Self };
+                return new NumExpr
+                {
+                    Op = NumOp.DistinctCount,
+                    Stat = Enum.TryParse<StatKey>(b.EnumA, true, out var dsk) ? dsk : StatKey.None,
+                    Of = CompileTarget(b.Target) ?? TargetSpec.Self,
+                };
             case "num_cond":
                 return new NumExpr
                 {
@@ -1312,43 +1571,21 @@ public sealed class DiyBlockCompiler
                 var r = CompileNumber(b.Number2) ?? NumExpr.Const(0);
                 return new NumExpr { Op = NumOp.Extreme, TakeMax = takeMax, Args = new[] { l, r } };
             }
+            case "num_clamp":
+            {
+                var val = CompileNumber(b.Number) ?? NumExpr.Const(0);
+                var lo = NumExpr.Const(b.IntA);
+                var hi = NumExpr.Const(b.IntB);
+                return new NumExpr { Op = NumOp.Clamp, Args = new[] { val, lo, hi } };
+            }
             default:
                 _res.Fail(b, "不是数值积木");
                 return null;
         }
     }
 
-    private static CoreEvent EventOf(string s) => s switch
-    {
-        "OnPlay" => CoreEvent.OnPlay,
-        "OnEnterField" => CoreEvent.OnEnterField,
-        "OnLeaveField" => CoreEvent.OnLeaveField,
-        "OnDestroy" => CoreEvent.OnDestroy,
-        "OnBanish" => CoreEvent.OnBanish,
-        "OnDiscard" => CoreEvent.OnDiscard,
-        "OnSummon" => CoreEvent.OnSummon,
-        "OnEvolve" => CoreEvent.OnEvolve,
-        "OnSuperEvolve" => CoreEvent.OnSuperEvolve,
-        "OnAttack" => CoreEvent.OnAttack,
-        "OnClash" => CoreEvent.OnClash,
-        "OnDamaged" => CoreEvent.OnDamaged,
-        "OnHealed" => CoreEvent.OnHealed,
-        "OnEngage" => CoreEvent.OnEngage,
-        "OnFuse" => CoreEvent.OnFuse,
-        "OnSpellboost" => CoreEvent.OnSpellboost,
-        "OnDraw" => CoreEvent.OnDraw,
-        "OnReturnToHand" => CoreEvent.OnReturnToHand,
-        "OnAddToHand" => CoreEvent.OnAddToHand,
-        "OnTransform" => CoreEvent.OnTransform,
-        "OnEarthRite" => CoreEvent.OnEarthRite,
-        "OnSelectMode" => CoreEvent.OnSelectMode,
-        "OnCountdownExpire" => CoreEvent.OnCountdownExpire,
-        "PassiveAura" => CoreEvent.PassiveAura,
-        "BattleStart" => CoreEvent.BattleStart,
-        "TurnStart" => CoreEvent.TurnStart,
-        "TurnEnd" => CoreEvent.TurnEnd,
-        _ => CoreEvent.OnPlay,
-    };
+    private static CoreEvent EventOf(string s)
+        => !string.IsNullOrWhiteSpace(s) && Enum.TryParse<CoreEvent>(s, true, out var ev) ? ev : CoreEvent.OnPlay;
 }
 /// <summary>
 /// CardDef → 积木树。
@@ -1418,10 +1655,14 @@ public sealed class DiyBlockDecompiler
             Cost = def.BaseCost,
             Attack = def.BaseAttack,
             Life = def.BaseLife,
+            EvolvedStats = def.EvolvedStats,
+            SuperEvolvedStats = def.SuperEvolvedStats,
             Clan = def.Clan.IsValid ? def.Clan.Name : null,
             Traits = (def.Traits ?? Array.Empty<SymbolId<TraitTag>>()).Select(t => t.Name).ToList(),
             HasFuse = def.HasFuse,
             FuseFilter = def.HasFuse ? Target(def.FuseMaterialFilter) : null,
+            PlayVariantBlocks = def.PlayVariants.Select(v => new Block
+            { Opcode = "card_play_variant", IntB = v.CardId, Text = v.CardName, Condition = Cond(v.Condition) }).ToList(),
             // 构筑期修正必须单独装：它们不是能力，混进事件帽会让
             // 对局中跑出「牌组张数 +20」这种根本不该发生的动作。
             DeckModBlocks = DeckModBlocks(def),
@@ -1432,6 +1673,9 @@ public sealed class DiyBlockDecompiler
         // 否则只认后者会让新造的卡在积木端「关键词消失」。
         foreach (var k in def.InnateKeywords ?? Array.Empty<SymbolId<KeywordTag>>())
             if (k.IsValid && !string.IsNullOrEmpty(k.Name)) ws.Keywords.Add(k.Name);
+        if (def.InnateCounters != null)
+            foreach (var kv in def.InnateCounters)
+                if (kv.Key.IsValid && !string.IsNullOrEmpty(kv.Key.Name)) ws.InnateCounters[kv.Key.Name] = kv.Value;
 
         // 带参关键词（max_attacks_per_turn(3) / damage_cap(5)）以能力形式存在，
         // 必须带回 (N) 写进 ws.Keywords，否则反解只剩关键词名、次数丢失。
@@ -1441,10 +1685,16 @@ public sealed class DiyBlockDecompiler
         {
             if (ab?.Trigger?.Event == CoreEvent.PassiveAura
                 && (ab.Costs == null || ab.Costs.Count == 0)
+                && (ab.Condition == null || ab.Condition is ConstBoolExpr { Value: true })
+                && ab.Trigger.DuringTurn == TurnOwnerScope.Any
+                && ab.Trigger.ActiveZone == ActiveZoneScope.Board
                 && ab.Body != null && ab.Body.Count == 1
                 && ab.Body[0] is ModifyKeywordNode pmk && pmk.Op == KeywordOp.Grant
+                && (pmk.If == null || pmk.If is ConstBoolExpr { Value: true })
+                && pmk.Duration == DurationKind.Permanent
                 && pmk.Value is NumExpr { Op: NumOp.Const } pv
                 && pmk.Target != null && pmk.Target.SourceKind == TargetSourceKind.Slot
+                && (pmk.Target.Where == null || pmk.Target.Where is ConstBoolExpr { Value: true })
                 && pmk.Target.Slot == TargetSpec.SlotSelf)
             {
                 string pk = pmk.Keyword.Name + "(" + pv.Value + ")";
@@ -1458,14 +1708,23 @@ public sealed class DiyBlockDecompiler
             if (hat != null) ws.Hats.Add(hat);
         }
 
-        if (def.AccelerateDef != null)
+        if (def.AccelerateDefs.Count > 0)
         {
-            ws.AccelerateCost = def.AccelerateDef.BaseCost;
-            ws.AccelerateHats = Hats(def.AccelerateDef.Abilities);
+            ws.AccelerateTiers.Clear();
+            ws.AccelerateTiers.AddRange(def.AccelerateDefs.Select(tier => new AccelerateBlockTier
+            {
+                Cost = tier.BaseCost, CardId = tier.CardId, Name = tier.Name, Hats = Hats(tier.Abilities),
+            }));
         }
         if (def.CrystallizeDef != null)
         {
             ws.CrystallizeCost = def.CrystallizeDef.BaseCost;
+            ws.CrystallizeCardId = def.CrystallizeDef.CardId;
+            ws.CrystallizeName = def.CrystallizeDef.Name;
+            ws.CrystallizeTraits = def.CrystallizeDef.Traits.Select(t => t.Name).ToList();
+            ws.CrystallizeKeywords = def.CrystallizeDef.InnateKeywords.Select(k => k.Name).ToList();
+            if (def.CrystallizeDef.InnateCounters != null)
+                ws.CrystallizeCounters = def.CrystallizeDef.InnateCounters.ToDictionary(x => x.Key.Name, x => x.Value);
             ws.CrystallizeHats = Hats(def.CrystallizeDef.Abilities);
         }
         if (def.CrestDef != null)
@@ -1476,27 +1735,15 @@ public sealed class DiyBlockDecompiler
         }
         if (def.FaithDef != null) ws.FaithHats = Hats(def.FaithDef.Abilities);
 
+        ws.ProjectionErrors.AddRange(Errors);
         return ws;
     }
-
-    private static bool IsBareKeyword(AbilityDef ab)
-        => ab?.Trigger?.Event == CoreEvent.PassiveAura
-           && (ab.Costs == null || ab.Costs.Count == 0)
-           && ab.Condition is null or ConstBoolExpr
-           && ab.Body != null && ab.Body.Count == 1
-           && ab.Body[0] is ModifyKeywordNode mk && mk.Op == KeywordOp.Grant;
 
     private List<Block> Hats(IReadOnlyList<AbilityDef> abilities)
     {
         var list = new List<Block>();
         foreach (var ab in abilities ?? Array.Empty<AbilityDef>())
         {
-            // 只跳「裸关键词」，不能把 PassiveAura 整体跳过。
-            // 子卡（结晶/纹章/信仰）的常驻项正是 PassiveAura：
-            //   · 初始吟唱 Countdown (3)
-            //   · 信仰的「初始值为 0」
-            // 跳过它们，结晶护符进场后永远不会自己消失，信仰也没初值。
-            if (IsBareKeyword(ab)) continue;
             var h = Hat(ab);
             if (h != null) list.Add(h);
         }
@@ -1543,6 +1790,7 @@ public sealed class DiyBlockDecompiler
             ActiveZone = ab.Trigger.ActiveZone == ActiveZoneScope.Board ? null : ab.Trigger.ActiveZone.ToString(),
             DuringTurn = ab.Trigger.DuringTurn == TurnOwnerScope.Any ? null : ab.Trigger.DuringTurn.ToString(),
             Target = opcode == "hat_watch_event" ? Target(ab.Trigger.SubjectFilter) : null,
+            Target2 = Target(ab.Trigger.SecondaryFilter),
             Condition = Cond(ab.Condition),
         };
 
@@ -1563,7 +1811,9 @@ public sealed class DiyBlockDecompiler
                             CostKind.Countdown => "countdown",
                             _ => "enhance",
                         };
-            int amt = c.Amount != null && c.Amount.Op == NumOp.Const ? c.Amount.Value : 1;
+            if (c.Amount?.Op != NumOp.Const)
+                Errors.Add("积木不支持表达式代价：" + kind);
+            int amt = c.Amount?.Value ?? 1;
             hat.Costs.Add((kind, amt));
         }
 
@@ -1585,6 +1835,7 @@ public sealed class DiyBlockDecompiler
     private Block Stack(EffectNode n)
     {
         var blk = StackRaw(n);
+        if (blk?.PreservedEffect != null) return blk;
         // 节点级条件（@if / EffectNode.If）还原为单分支 c_if_else 积木（178 号文档 二.2）。
         //
         // 必须过滤掉恒真条件：EffectNode.If 的默认值是 BoolExpr.True，
@@ -1622,16 +1873,23 @@ public sealed class DiyBlockDecompiler
                     EnumB = dm.SourceMask.ToString(),
                     EnumC = dm.IsReduction ? "1" : "0",
                     Number = Num(dm.Amount),
+                    Number2 = dm.MaxIncoming == null ? null : Num(dm.MaxIncoming),
+                    Text = dm.Charges > 0 ? dm.Charges.ToString() : "",
+                    Text2 = dm.Duration.ToString(),
                 };
 
             case SelectTargetNode st:
-                return new Block { Opcode = "act_select", Text = st.OutSlot, Target = Target(st.Target) };
+                return new Block { Opcode = "act_select", Text = st.OutSlot, Target = Target(st.Target), FlagA = st.AppendToSlot };
+
+            case DealDamageNode { OrderedAmounts: { } amounts } ordered:
+                return new Block { Opcode = "act_ordered_damage", Target = Target(ordered.Target),
+                    Text = string.Join(", ", amounts), FlagA = !ordered.IsAbility };
 
             case DealDamageNode d:
                 return new Block
                 {
                     Opcode = d.IsSplit ? "act_split_damage" : "act_damage",
-                    Target = Target(d.Target), Number = Num(d.Amount),
+                    Target = Target(d.Target), Number = Num(d.Amount), FlagA = !d.IsAbility,
                 };
 
             case RestoreLifeNode r:
@@ -1639,9 +1897,20 @@ public sealed class DiyBlockDecompiler
                     ? new Block { Opcode = "act_full_restore", Target = Target(r.Target) }
                     : new Block { Opcode = "act_restore", Target = Target(r.Target), Number = Num(r.Amount) };
 
+            case AdjustLifeNode a:
+                return new Block { Opcode = "act_adjust_life", Target = Target(a.Target), Number = Num(a.Value) };
+
+            case ResetAttackNode reset:
+                return new Block { Opcode = "act_reset_attack", Target = Target(reset.Target) };
+
             case MoveZoneNode m:
             {
-                if (m.ToZone == ZoneRef.Hand && m.Target?.Zone == ZoneRef.Deck && m.Target.Mode == SelectMode.First)
+                if (m.OutSlot != TargetSpec.SlotCreated) return Preserve(m);
+                if (m.ToZone == ZoneRef.Hand && m.Target?.Zone == ZoneRef.Deck && m.Target.Mode == SelectMode.First
+                    && m.Target.Owner == ZoneScope.Self && m.Target.Where is ConstBoolExpr { Value: true }
+                    && m.Target.SourceKind == TargetSourceKind.Zone && m.Target.Sort == SortKey.None
+                    && m.Target.History == HistoryScope.None && m.Target.TopN == 0
+                    && !m.Target.DistinctByName && !m.Target.DuplicatesOnly && !m.Target.IncludeLeader)
                     return new Block { Opcode = "act_draw", Number = Num(m.Target.Count) };
 
                 string op = m.ToZone switch
@@ -1653,8 +1922,8 @@ public sealed class DiyBlockDecompiler
                     ZoneRef.Board => "act_move_to_board",
                     _ => null,
                 };
-                if (op == null) { Errors.Add("不支持的移区：" + m.ToZone); return null; }
-                return new Block { Opcode = op, Target = Target(m.Target) };
+                if (op == null) return Preserve(m);
+                return new Block { Opcode = op, Target = Target(m.Target), Text2 = m.OutSlot };
             }
 
             case SpawnCardNode sp:
@@ -1664,7 +1933,15 @@ public sealed class DiyBlockDecompiler
                 if (ReanimateHelper.IsReanimate(sp))
                 {
                     ReanimateHelper.TryExtractCostCap(sp, out var cap);
-                    return new Block { Opcode = "act_reanimate", Number = Num(cap) };
+                    var extra = ReanimateHelper.AdditionalFilter(sp);
+                    return new Block
+                    {
+                        Opcode = "act_reanimate",
+                        Number = Num(cap),
+                        EnumA = sp.ToOwner == ZoneScope.Opponent ? "Opponent" : "Self",
+                        Condition = extra == null ? null : Cond(extra),
+                        Text2 = sp.OutSlot == TargetSpec.SlotCreated ? null : sp.OutSlot,
+                    };
                 }
 
                 // 卡池检索：漏这一支会让带 discover 的卡掉进 act_add_hand，
@@ -1676,7 +1953,9 @@ public sealed class DiyBlockDecompiler
                         Opcode = "act_discover",
                         Target = Target(sp.CopyFrom),
                         IntA = sp.Count != null && sp.Count.Op == NumOp.Const ? sp.Count.Value : 1,
-                    IntB = sp.OfferCount,
+                        Number = sp.Count != null && sp.Count.Op != NumOp.Const ? Num(sp.Count) : null,
+                        IntB = sp.OfferCount,
+                        Number2 = sp.OfferCountExpr != null ? Num(sp.OfferCountExpr) : null,
                         EnumA = sp.ToZone switch
                         {
                             ZoneRef.Board => "board",
@@ -1713,9 +1992,12 @@ public sealed class DiyBlockDecompiler
 
             case ModifyStatsNode ms:
             {
+                if (ms.Op == StatModOp.Add && ms.MaxLifeOnly)
+                    return new Block { Opcode = "act_adjust_max_life", Target = Target(ms.Target), Number = Num(ms.Life) };
                 string op = ms.Op switch
                 {
                     StatModOp.Set => "act_set_stats",
+                    StatModOp.Multiply => "act_multiply_stats",
                     StatModOp.Swap => "act_swap_stats",
                     _ => "act_buff",
                 };
@@ -1756,6 +2038,10 @@ public sealed class DiyBlockDecompiler
 
             case ModifyCounterNode c:
             {
+                if (c.Op == CounterOp.SpendNecromancy) return new Block { Opcode = "act_spend_necromancy", Number = Num(c.Delta) };
+                if (c.Op == CounterOp.SpendPlayPoints) return new Block { Opcode = "act_spend_pp", Number = Num(c.Delta) };
+                if (c.Op == CounterOp.SpendEvolutionPoints) return new Block { Opcode = "act_spend_ep", Number = Num(c.Delta) };
+                if (c.Op == CounterOp.SpendEarthRite) return new Block { Opcode = "act_spend_earth_rite", Number = Num(c.Delta) };
                 bool neg = c.Delta != null && c.Delta.Op == NumOp.Arith
                            && c.Delta.Arith == ArithOp.Sub && c.Delta.Args.Count > 1
                            && c.Delta.Args[0].Op == NumOp.Const && c.Delta.Args[0].Value == 0;
@@ -1766,6 +2052,7 @@ public sealed class DiyBlockDecompiler
                     Target = c.Target != null ? Target(c.Target) : null,
                     Number = Num(delta), FlagA = neg,
                     EnumA = c.Op.ToString(),
+                    EnumB = c.Owner == ZoneScope.Opponent ? "Opponent" : "Self",
                 };
             }
 
@@ -1807,6 +2094,38 @@ public sealed class DiyBlockDecompiler
             case MarkVictoryCardNode _:
                 return new Block { Opcode = "act_mark_victory" };
 
+            case GrantExtraTurnNode extra:
+                return new Block { Opcode = "act_extra_turn", EnumA = extra.Owner.ToString(), Number = Num(extra.Count) };
+
+            case WinMatchNode win:
+                return new Block { Opcode = "act_win_match", EnumA = win.Owner.ToString() };
+
+            case LoseThisAbilityNode:
+                return new Block { Opcode = "act_lose_this_ability" };
+
+            case MergeBoardNode merge:
+                return new Block { Opcode = "act_merge_board", Target = Target(merge.Partner), IntB = merge.ResultCardId,
+                    Text = merge.ResultCardName, Text2 = merge.OutSlot, EnumA = merge.Removal.ToString(),
+                    FlagA = merge.UseSelectedMaterials };
+
+            case BurialRiteNode burial:
+                return new Block { Opcode = "act_burial_rite", Number = Num(burial.Count), Text2 = burial.OutSlot };
+
+            case MountPilotNode mount:
+                return new Block { Opcode = "act_mount_pilot", Target = Target(mount.Pilot), FlagA = mount.PreserveState };
+
+            case ChangeAffiliationNode affiliation:
+                return new Block { Opcode = "act_affiliation", Target = Target(affiliation.Target), FlagA = affiliation.ReplaceTraits,
+                    Text = affiliation.Clan.Name, Text2 = affiliation.Trait.Name, EnumA = affiliation.FromTrait.Name };
+
+            case CopyTriggeredAbilitiesNode copyAbilities:
+                return new Block { Opcode = "act_copy_abilities", Target = Target(copyAbilities.Donor), FlagA = copyAbilities.Steal,
+                    Text = copyAbilities.Event.ToString() };
+
+            case DuplicateHandAdditionsNode duplicate:
+                return new Block { Opcode = "act_duplicate_hand_additions", IntB = duplicate.CardId,
+                    Text = duplicate.CardName, EnumA = duplicate.Owner.ToString() };
+
             case ReplaceDeckNode rd:
                 return new Block { Opcode = "act_replace_deck", Text = rd.DeckName };
 
@@ -1820,6 +2139,7 @@ public sealed class DiyBlockDecompiler
                     Opcode = "act_grant_entity_ability",
                     Target = Target(ga.Target),
                     EnumA = ga.Duration == DurationKind.Permanent ? null : ga.Duration.ToString(),
+                    Text = ga.UniqueKey,
                 };
                 // 被授予的能力必须**整条**装进事件帽：
                 // 只存 Event 名会丢掉 SubjectFilter / DuringTurn / Condition / Costs ——
@@ -1836,10 +2156,16 @@ public sealed class DiyBlockDecompiler
             }
 
             default:
-                Errors.Add("积木不支持节点：" + n.GetType().Name);
-                return null;
+                return Preserve(n);
         }
     }
+
+    private static Block Preserve(EffectNode node) => new()
+    {
+        Opcode = "act_preserved_ast",
+        Text = Lang.AstCanonicalPrinter.PrintEffectNode(node),
+        PreservedEffect = node,
+    };
 
     private Block Target(TargetSpec t)
     {
@@ -1927,14 +2253,19 @@ public sealed class DiyBlockDecompiler
     private static bool HasNotSame(BoolExpr w, out BoolExpr rest)
     {
         rest = w;
-        if (w is NotSameEntityExpr) { rest = null; return true; }
+        static bool IsInlineOther(BoolExpr term) => term is NotSameEntityExpr
+        {
+            ExcludeSlot: TargetSpec.SlotExcludeTriggerOrSelf,
+            Of: null or { SourceKind: TargetSourceKind.Slot, Slot: TargetSpec.SlotItem },
+        };
+        if (IsInlineOther(w)) { rest = null; return true; }
         if (w is AndExpr a)
         {
             bool hit = false;
             var kept = new List<BoolExpr>();
             foreach (var x in a.Items)
             {
-                if (x is NotSameEntityExpr) { hit = true; continue; }
+                if (IsInlineOther(x)) { hit = true; continue; }
                 kept.Add(x);
             }
             if (!hit) return false;
@@ -1976,7 +2307,7 @@ public sealed class DiyBlockDecompiler
     private Block Cond(BoolExpr e)
     {
         if (e == null) return null;
-        if (e is ConstBoolExpr cb) return cb.Value ? null : new Block { Opcode = "bool_true", FlagA = false };
+        if (e is ConstBoolExpr cb) return cb.Value ? null : new Block { Opcode = "bool_false" };
 
         switch (e)
         {
@@ -2007,14 +2338,16 @@ public sealed class DiyBlockDecompiler
                 return b.Stacks.Count == 0 ? null : b;
             }
             case NotExpr nt:
-            {
-                var b = new Block { Opcode = "bool_not" };
-                var inner = Cond(nt.Inner);
-                if (inner != null) b.Stacks.Add(inner);
-                return b;
-            }
+                return new Block { Opcode = "bool_not", Condition = nt.Inner is ConstBoolExpr { Value: true }
+                    ? new Block { Opcode = "bool_true" } : Cond(nt.Inner) };
             case HasKeywordExpr hk:
                 return new Block { Opcode = "bool_has_kw", Text = hk.Keyword.Name, Target = Target(hk.Of) };
+            case HasAccelerateExpr ha:
+                return new Block { Opcode = "bool_has_accelerate", Target = Target(ha.Of) };
+            case GainedKeywordExpr g:
+                return new Block { Opcode = "bool_keyword_gained", Text = g.Keyword.Name };
+            case HasFanfareExpr hf:
+                return new Block { Opcode = "bool_has_fanfare", Target = Target(hf.Of) };
             case HasTraitExpr ht:
                 return new Block { Opcode = "bool_has_trait", Text = ht.Trait.Name, Target = Target(ht.Of) };
             case HasCardNameExpr hcn:
@@ -2027,6 +2360,8 @@ public sealed class DiyBlockDecompiler
                 };
             case HasPackExpr hp:
                 return new Block { Opcode = "bool_has_pack", Text = hp.PackId, Target = Target(hp.Of) };
+            case SharesTraitExpr st:
+                return new Block { Opcode = "bool_shares_trait", Target = Target(st.Of), Target2 = Target(st.Reference) };
             case HasClanExpr hcl:
             {
                 string txt = hcl.IsSelfClan ? "self"
@@ -2038,11 +2373,24 @@ public sealed class DiyBlockDecompiler
             case HasStateExpr hs:
                 // Of 必须存下来：它区分「本卡是否已进化」与「被筛的那张是否已进化」。
                 return new Block { Opcode = "bool_has_state", EnumA = hs.State.ToString(), Target = Target(hs.Of) };
+            case DeckRuleExpr dr:
+                return new Block
+                {
+                    Opcode = "bool_deck_rule",
+                    EnumA = dr.Rule.ToString(),
+                    EnumB = dr.Owner == ZoneScope.Opponent ? "Opponent" : "Self",
+                };
+            case IsPreviousExpr ip:
+                return new Block { Opcode = "bool_is_previous", Text = ip.Slot };
             case ExistsExpr ex:
                 return new Block
                 {
                     Opcode = "bool_exists", Target = Target(ex.Target), Number = Num(ex.Count),
                 };
+            case NotSameEntityExpr other:
+                return new Block { Opcode = "bool_other_than", Text = other.ExcludeSlot, Target = Target(other.Of) };
+            case SameEntityExpr same:
+                return new Block { Opcode = "bool_other_than", Text = same.Slot, Target = Target(same.Of), FlagA = true };
             default:
                 Errors.Add("积木不支持条件：" + e.GetType().Name);
                 return null;
@@ -2061,7 +2409,10 @@ public sealed class DiyBlockDecompiler
                 IntB = e.Args != null && e.Args.Count > 0 && e.Args[0].Op == NumOp.Const
                     ? e.Args[0].Value : e.Value,
             };
-            case NumOp.Counter: return new Block { Opcode = "num_counter", Text = e.Counter.Name };
+            case NumOp.Counter: return new Block { Opcode = "num_counter", Text = e.Counter.Name, EnumA = e.Of?.Owner.ToString() };
+            case NumOp.SplitOf: return new Block { Opcode = "num_split", Text = e.Counter.Name, IntA = e.SplitCount, IntB = e.Value };
+            case NumOp.EventAmount: return new Block { Opcode = "num_event_amount" };
+            case NumOp.EventSecondaryAmount: return new Block { Opcode = "num_event_secondary_amount" };
             case NumOp.Property:
                 return new Block { Opcode = "num_prop", EnumA = e.Stat.ToString(), Target = Target(e.Of) };
             case NumOp.Count:
@@ -2079,12 +2430,22 @@ public sealed class DiyBlockDecompiler
             }
             case NumOp.Sum:
                 return new Block { Opcode = "num_sum", Target = Target(e.Of), EnumA = e.Stat.ToString() };
+            case NumOp.ExtremeOf:
+                return new Block { Opcode = e.TakeMax ? "num_max_of" : "num_min_of", Target = Target(e.Of), EnumA = e.Stat.ToString() };
             case NumOp.DistinctCount:
-                return new Block { Opcode = "num_distinct", Target = Target(e.Of) };
+                return new Block { Opcode = "num_distinct", EnumA = e.Stat == StatKey.None ? "" : e.Stat.ToString(), Target = Target(e.Of) };
             case NumOp.Cond:
                 return new Block { Opcode = "num_cond", Condition = Cond(e.Cond), Number = Num(e.Then), Number2 = Num(e.Else) };
             case NumOp.Extreme:
                 return new Block { Opcode = "num_extreme", EnumA = e.TakeMax ? "Max" : "Min", Number = Num(e.Args.ElementAtOrDefault(0)), Number2 = Num(e.Args.ElementAtOrDefault(1)) };
+            case NumOp.Clamp:
+                return new Block
+                {
+                    Opcode = "num_clamp",
+                    Number = Num(e.Args.ElementAtOrDefault(0)),
+                    IntA = e.Args.ElementAtOrDefault(1)?.Value ?? 0,
+                    IntB = e.Args.ElementAtOrDefault(2)?.Value ?? 10,
+                };
             default:
                 Errors.Add("积木不支持数值：" + e.Op);
                 return null;

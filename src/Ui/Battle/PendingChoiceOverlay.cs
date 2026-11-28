@@ -121,7 +121,8 @@ public partial class PendingChoiceOverlay : Control
         {
             case ChoiceKind.SelectTarget: BuildSelectTargetUi(p); break;
             case ChoiceKind.SelectMode:   BuildSelectModeUi(p);   break;
-            case ChoiceKind.DiscoverCard: BuildDiscoverUi(p);     break;
+            case ChoiceKind.DiscoverCard:
+            case ChoiceKind.PlayVariant: BuildDiscoverUi(p); break;
         }
     }
 
@@ -313,7 +314,8 @@ public partial class PendingChoiceOverlay : Control
     private void BuildDiscoverUi(PendingChoice p)
     {
         BuildModalShell(
-            "✦ 发现卡牌 — 请选择 " + p.MaxSelect + " 张 (" + _selected.Count + "/" + p.MaxSelect + ")",
+            p.Kind == ChoiceKind.PlayVariant ? "选择打出形态"
+                : "✦ 发现卡牌 — 请选择 " + p.MaxSelect + " 张 (" + _selected.Count + "/" + p.MaxSelect + ")",
             out var content);
 
         var row = new HBoxContainer

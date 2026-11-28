@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using ShadowverseFan.KernelV3.Core;
 
 namespace ShadowverseFan.KernelV3.Ast;
 
@@ -53,6 +55,8 @@ public sealed class DealDamageNode : EffectNode
 {
     public TargetSpec Target { get; init; }
     public NumExpr Amount { get; init; }
+    /// <summary>按已解析的目标顺序分别造成伤害。多出的目标不会受到伤害。</summary>
+    public IReadOnlyList<int> OrderedAmounts { get; init; }
     /// <summary>true 表示把总伤害分配给目标们（Deal N damage split）。</summary>
     public bool IsSplit { get; init; }
     /// <summary>伤害来源是否为能力（影响「能力伤害免疫」类判定）。</summary>
@@ -69,9 +73,22 @@ public sealed class RestoreLifeNode : EffectNode
     public bool FullRestore { get; init; }
 }
 
+/// <summary>通过伤害或回复向指定的当前生命值调整，保留原有生命上限。</summary>
+public sealed class AdjustLifeNode : EffectNode
+{
+    public TargetSpec Target { get; init; }
+    public NumExpr Value { get; init; }
+}
+
+/// <summary>恢复随从本回合的攻击次数。</summary>
+public sealed class ResetAttackNode : EffectNode
+{
+    public TargetSpec Target { get; init; }
+}
+
 // ---------- 4. 属性修改 ----------
 
-public enum StatModOp { Add = 0, Set, Swap }
+public enum StatModOp { Add = 0, Set, Swap, Multiply }
 
 public enum DurationKind
 {
@@ -79,6 +96,9 @@ public enum DurationKind
     ThisTurn,
     ThisMatch,
     UntilEndOfOpponentTurn,
+    UntilStartOfOwnTurn,
+    UntilEndOfNextOwnTurn,
+    NextOwnTurnOnly,
 }
 
 /// <summary>修改攻防（+2/+2 / set to X/Y / swap）。</summary>
@@ -93,6 +113,8 @@ public sealed class ModifyStatsNode : EffectNode
     public NumExpr Attack { get; init; }
     public NumExpr Life { get; init; }
     public DurationKind Duration { get; init; } = DurationKind.Permanent;
+    /// <summary>仅增减生命值上限、不改变当前生命值（如恩眷精灵）。</summary>
+    public bool MaxLifeOnly { get; init; }
 }
 
 // ---------- 5. 费用修改 ----------
@@ -102,6 +124,15 @@ public enum CostModOp { Add = 0, Set, Halve }
 /// <summary>修改费用（reduce cost by 1 / set cost to 0）。</summary>
 public sealed class ModifyCostNode : EffectNode
 {
+    internal static bool IsHandCostRule(EffectNode node) => node switch
+    {
+        ModifyCostNode { Op: CostModOp.Add, Duration: DurationKind.Permanent,
+            Target: { SourceKind: TargetSourceKind.Slot, Slot: TargetSpec.SlotSelf } } => true,
+        ConditionalNode c => (c.Then is { Count: > 0 } || c.Else is { Count: > 0 })
+            && c.Then?.All(IsHandCostRule) != false && c.Else?.All(IsHandCostRule) != false,
+        _ => false,
+    };
+
     public TargetSpec Target { get; init; }
     public CostModOp Op { get; init; } = CostModOp.Add;
     public NumExpr Value { get; init; }
@@ -136,6 +167,7 @@ public sealed class GrantAbilityNode : EffectNode
     public TargetSpec Target { get; init; }
     public AbilityDef Granted { get; init; }
     public DurationKind Duration { get; init; } = DurationKind.Permanent;
+    public string UniqueKey { get; init; }
 }
 
 /// <summary>
@@ -177,6 +209,8 @@ public sealed class SpawnCardNode : EffectNode
     /// 玩家实际选取的张数 Y 由 Count 表达。
     /// </summary>
     public int OfferCount { get; init; } = 3;
+    /// <summary>动态候选数表达式（非空时优先于 OfferCount，如 offer=ctr:X）。</summary>
+    public NumExpr OfferCountExpr { get; init; }
     public CardSourceKind SourceKind { get; init; } = CardSourceKind.CardId;
     public int CardId { get; init; }
     public string CardName { get; init; } = "";
@@ -206,12 +240,8 @@ public sealed class SpawnCardNode : EffectNode
     public bool IsExactCopy { get; init; }
 
     /// <summary>
-    /// 生成后是否额外附加 Departed（死者）兵种标签。
-    ///
-    /// 只有 Reanimate (N) 用它：76-c 第 6.2-3 条第 5 步要求
-    /// 「按初始白板状态召唤到我方战场上，并为其额外附加 Departed 兵种标签」。
-    /// 不用"按 AST 形状识别"来推断，是因为形状判据（墓场 + 本局被破坏 + 无卡名）
-    /// 同时被 RoundTripVerifier 的反查口径使用，两处一旦漂移就会静默失配。
+    /// 生成后额外附加「亡者」兵种。标准 Reanimate 节点最终按卡池规则处理，
+    /// 其他复制节点显式填写此字段时直接附加兵种。
     /// </summary>
     public bool AddDepartedTrait { get; init; }
 
@@ -258,6 +288,69 @@ public sealed class MarkVictoryCardNode : EffectNode
     public Core.ZoneScope Owner { get; init; } = Core.ZoneScope.Self;
 }
 
+public sealed class GrantExtraTurnNode : EffectNode
+{
+    public Core.ZoneScope Owner { get; init; } = Core.ZoneScope.Self;
+    public NumExpr Count { get; init; } = NumExpr.Const(1);
+}
+
+public sealed class WinMatchNode : EffectNode
+{
+    public Core.ZoneScope Owner { get; init; } = Core.ZoneScope.Self;
+}
+
+/// <summary>使正在执行此动作的能力失效。</summary>
+public sealed class LoseThisAbilityNode : EffectNode { }
+
+public enum MergeRemoval { Banish, Remove }
+
+public sealed class MergeBoardNode : EffectNode
+{
+    public TargetSpec Partner { get; init; }
+    /// <summary>从目标集合取两件素材，能力来源可以留在场上。</summary>
+    public bool UseSelectedMaterials { get; init; }
+    public int ResultCardId { get; init; }
+    public string ResultCardName { get; init; } = "";
+    public MergeRemoval Removal { get; init; }
+    public string OutSlot { get; init; } = TargetSpec.SlotCreated;
+}
+
+public sealed class BurialRiteNode : EffectNode
+{
+    public NumExpr Count { get; init; } = NumExpr.Const(1);
+    public string OutSlot { get; init; } = TargetSpec.SlotSelected;
+}
+
+public sealed class MountPilotNode : EffectNode
+{
+    public TargetSpec Pilot { get; init; } = TargetSpec.Trigger;
+    public bool PreserveState { get; init; }
+}
+
+public sealed class ChangeAffiliationNode : EffectNode
+{
+    public TargetSpec Target { get; init; } = TargetSpec.Self;
+    public SymbolId<ClanTag> Clan { get; init; } = SymbolId<ClanTag>.Invalid;
+    public SymbolId<TraitTag> Trait { get; init; } = SymbolId<TraitTag>.Invalid;
+    /// <summary>只在目标拥有此兵种时，将其替换为 Trait。</summary>
+    public SymbolId<TraitTag> FromTrait { get; init; } = SymbolId<TraitTag>.Invalid;
+    public bool ReplaceTraits { get; init; }
+}
+
+public sealed class CopyTriggeredAbilitiesNode : EffectNode
+{
+    public TargetSpec Donor { get; init; }
+    public CoreEvent Event { get; init; } = CoreEvent.OnDestroy;
+    public bool Steal { get; init; }
+}
+
+public sealed class DuplicateHandAdditionsNode : EffectNode
+{
+    public int CardId { get; init; }
+    public string CardName { get; init; } = "";
+    public ZoneScope Owner { get; init; } = ZoneScope.Self;
+}
+
 public sealed class TransformNode : EffectNode
 {
     public TargetSpec Target { get; init; }
@@ -282,7 +375,7 @@ public sealed class EvolveNode : EffectNode
 
 // ---------- 12. 计数器 ----------
 
-public enum CounterOp { Add = 0, Set, Fill }
+public enum CounterOp { Add = 0, Set, Fill, SpendNecromancy, SpendPlayPoints, SpendEvolutionPoints, SpendEarthRite }
 
 /// <summary>修改计数器（PP / EP / 墓地 / 连击 / 增幅 / 玩家自定义资源）。</summary>
 public sealed class ModifyCounterNode : EffectNode
@@ -362,7 +455,9 @@ public enum DamageSourceMask
     Combat = 1 << 0,
     /// <summary>法术、入场曲、谢幕曲、超进化击飞溢出等能力伤害。</summary>
     Ability = 1 << 1,
-    All = Combat | Ability,
+    OwnAbility = 1 << 2,
+    SpellAndLeader = 1 << 3,
+    All = Combat | Ability | OwnAbility | SpellAndLeader,
 }
 
 /// <summary>伤害修正的种类。</summary>
@@ -393,6 +488,8 @@ public sealed class DamageModifierNode : EffectNode
 
     /// <summary>动态数值表达式（可以是 Const(3)，也可以是「己方战场随从数」）。</summary>
     public NumExpr Amount { get; init; } = NumExpr.Const(0);
+    public NumExpr MaxIncoming { get; init; }
+    public int Charges { get; init; }
 
     /// <summary>TakenDelta / DealtDelta：true 表示减伤，false 表示增伤。</summary>
     public bool IsReduction { get; init; } = true;

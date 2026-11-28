@@ -58,6 +58,10 @@ public sealed class TurnRunner
                 case ShadowverseFan.KernelV3.Packs.CounterLifecycle.ResetToMinOnTurnStart:
                     _state.WriteCounter(playerId, key, def.Min);
                     break;
+                case ShadowverseFan.KernelV3.Packs.CounterLifecycle.ResetBothToMinOnTurnStart:
+                    _state.WriteCounter(0, key, def.Min);
+                    _state.WriteCounter(1, key, def.Min);
+                    break;
                 case ShadowverseFan.KernelV3.Packs.CounterLifecycle.IncrementOnTurnStart:
                     _state.WriteCounter(playerId, key, _state.ReadCounter(playerId, key) + 1);
                     break;
@@ -67,14 +71,50 @@ public sealed class TurnRunner
         }
     }
 
-    public void StartTurn(int playerId, CardVm vm)
+    internal void StartNextTurn(CardVm vm)
+    {
+        var endingPlayer = _state.Players[_state.ActivePlayer];
+        if (endingPlayer.PendingExtraTurns > 0)
+        {
+            endingPlayer.PendingExtraTurns--;
+            StartTurn(_state.ActivePlayer, vm, isExtraTurn: true);
+            return;
+        }
+
+        StartTurn(1 - _state.ActivePlayer, vm);
+    }
+
+    public void StartTurn(int playerId, CardVm vm) => StartTurn(playerId, vm, isExtraTurn: false);
+
+    private void StartTurn(int playerId, CardVm vm, bool isExtraTurn)
     {
         if (playerId is not (0 or 1))
             throw new ArgumentOutOfRangeException(nameof(playerId), "回合玩家必须是 0 或 1");
 
         _state.ActivePlayer = playerId;
+        _state.Players[playerId].OwnTurnsStarted++;
+        var receivedDamage = _schema.Counter("leader_damage_this_turn");
+        var evolvedCount = _schema.Counter("evolutions_this_turn");
+        for (int side = 0; side < 2; side++)
+        {
+            _state.WriteCounter(side, receivedDamage, 0);
+            _state.WriteCounter(side, evolvedCount, 0);
+        }
+        if (_state.ExpireTemporaryModifiers(playerId, atTurnStart: true) > 0)
+            _state.ProcessStateBasedActions();
+        // 首次进入对局回合前，将双方牌库的当前奇偶性同步为共鸣基线（起手与换牌阶段不计入转变次数）。
+        if (_state.TurnNumber == 0)
+        {
+            _state.SyncResonanceBaseline(0);
+            _state.SyncResonanceBaseline(1);
+        }
         // 用 FirstPlayer 而不是写死 0：玩家 1 先手时，他的第 1 回合也该让 TurnNumber 前进。
-        if (_state.TurnNumber == 0 || playerId == _state.FirstPlayer) _state.TurnNumber++;
+        if (isExtraTurn) _state.Players[playerId].ExtraTurnsStarted++;
+        else if (_state.TurnNumber == 0 || playerId == _state.FirstPlayer) _state.TurnNumber++;
+
+        var deckToHand = _schema.Counter("deck_cards_added_to_hand_this_turn");
+        _state.WriteCounter(0, deckToHand, 0);
+        _state.WriteCounter(1, deckToHand, 0);
 
         // 回合数推进后立刻判一次解锁：解锁前该玩家的 EP/SEP 恒为 0。
         _state.CheckAndUnlockEvolution(playerId);
@@ -94,15 +134,25 @@ public sealed class TurnRunner
         var ppKey = _schema.Counter("pp");
         // 涨费量与上限都走规则：DIY 卡池可以设「每回合 +2、上限 12」。
         var rules = _state.Rules;
-        int maxPp = Math.Min(rules.MaxPpCap, _state.ReadCounter(playerId, maxPpKey) + rules.PpGainPerTurn);
+        bool growthSuppressed = _state.HasEffectiveKeyword(p.Leader, _schema.Keyword("suppress_turn_start_pp_growth"));
+        int growth = growthSuppressed ? 0 : rules.PpGainPerTurn;
+        int maxPp = Math.Min(rules.MaxPpCap, _state.ReadCounter(playerId, maxPpKey) + growth);
         _state.WriteCounter(playerId, maxPpKey, maxPp);
         _state.WriteCounter(playerId, ppKey, maxPp);
 
         var comboKey = _schema.Counter("combo");
         _state.WriteCounter(playerId, comboKey, 0);
+        _state.WriteCounter(playerId, _schema.Counter("burial_rite_this_turn"), 0);
         // 本回合伤害与「本回合启动过线索护符」计数（条件计数器，每回合清零）。
         _state.WriteCounter(playerId, _schema.Counter("damage_dealt_this_turn"), 0);
         _state.WriteCounter(playerId, _schema.Counter("ced_engage"), 0);
+        _state.WriteCounter(playerId, _schema.Counter("leader_damaged_this_turn"), 0);
+        _state.WriteCounter(playerId, _schema.Counter("discard_this_turn"), 0);
+        _state.WriteCounter(playerId, _schema.Counter("leader_healed_this_turn"), 0);
+        _state.WriteCounter(playerId, _schema.Counter("accelerate_this_turn"), 0);
+        _state.WriteCounter(playerId, _schema.Counter("crystallize_this_turn"), 0);
+        _state.WriteCounter(playerId, _schema.Counter("bounce_this_turn"), 0);
+        _state.WriteCounter(playerId, _schema.Counter("reanimate_this_turn"), 0);
 
         // 本回合我方随从攻击次数清零 —— 「本回合我方随从没攻击过」的判据。
         _state.WriteCounter(playerId, _schema.Counter("turn_ally_attacks"), 0);
@@ -122,6 +172,11 @@ public sealed class TurnRunner
         p.EngagedEntityIdsThisTurn.Clear();
         p.FusedEntityIdsThisTurn.Clear();
         p.DestroyedThisTurn.Clear();
+        p.DiscardedThisTurn.Clear();
+        _state.Players[1 - playerId].DiscardedThisTurn.Clear();
+        p.PlayedSnapshotsLastOwnTurn.Clear();
+        p.PlayedSnapshotsLastOwnTurn.AddRange(p.PlayedSnapshotsThisTurn);
+        p.PlayedSnapshotsThisTurn.Clear();
 
         foreach (var e in _state.EnumerateZone(ZoneRef.Board, -1))
         {
@@ -156,7 +211,7 @@ public sealed class TurnRunner
             StepCrestArea(1 - playerId, vm, ownTurn: false);
             vm?.StepUntilBlocked();
 
-            int drawCount = ShouldDrawThisTurn(playerId) ? rules.CardsDrawnPerTurn : 0;
+            int drawCount = rules.TurnStartDrawCount(_state.PlayerTurnNumber(playerId), playerId, _state.FirstPlayer);
             if (drawCount > 0)
             {
                 _state.DrawCards(playerId, drawCount);
@@ -178,14 +233,6 @@ public sealed class TurnRunner
         _state.ProcessStateBasedActions();
     }
 
-    /// <summary>本回合该不该常规抽牌（先手第 1 回合按规则可开关）。</summary>
-    private bool ShouldDrawThisTurn(int playerId)
-    {
-        var rules = _state.Rules;
-        if (_state.TurnNumber == 1 && playerId == _state.FirstPlayer && !rules.FirstPlayerDrawsOnTurn1) return false;
-        return true;
-    }
-
     /// <summary>纹章区：回合初能力排入队列 + 吟唱推进。</summary>
     private void StepCrestArea(int playerId, CardVm vm, bool ownTurn)
     {
@@ -200,6 +247,14 @@ public sealed class TurnRunner
             if (!ownTurn) continue;          // 吟唱只在持有者回合推进
             cd--;
             e.Counters[cdKey] = cd;
+            EmitOrEnqueue(vm, new VmEvent
+            {
+                Kind = CoreEvent.OnCountdownChange,
+                Subject = EntityRef.From(e),
+                Amount = -1,
+                SecondaryAmount = 0,
+                PlayerId = playerId,
+            });
             if (cd == 0)
             {
                 EmitOrEnqueue(vm, new VmEvent { Kind = CoreEvent.OnCountdownExpire, Subject = EntityRef.From(e) });
@@ -223,6 +278,14 @@ public sealed class TurnRunner
             if (!e.Counters.TryGetValue(cdKey, out int cd) || cd <= 0) continue;
             cd--;
             e.Counters[cdKey] = cd;
+            EmitOrEnqueue(vm, new VmEvent
+            {
+                Kind = CoreEvent.OnCountdownChange,
+                Subject = EntityRef.From(e),
+                Amount = -1,
+                SecondaryAmount = 0,
+                PlayerId = playerId,
+            });
             if (cd == 0)
             {
                 EmitOrEnqueue(vm, new VmEvent { Kind = CoreEvent.OnCountdownExpire, Subject = EntityRef.From(e) });
@@ -261,6 +324,11 @@ public sealed class TurnRunner
 
     public void EndTurn(int playerId, CardVm vm)
     {
+        if (_state.ReadCounter(playerId, _schema.Counter("combo")) >= 4)
+        {
+            var c4 = _schema.Counter("turns_played_4_cards");
+            _state.WriteCounter(playerId, c4, _state.ReadCounter(playerId, c4) + 1);
+        }
         if (playerId != _state.ActivePlayer)
             throw new InvalidOperationException("只能结束当前回合玩家的回合");
 
@@ -283,16 +351,40 @@ public sealed class TurnRunner
         // ThisTurn 一律到期；UntilEndOfOpponentTurn 要等到对手回合结束才撤。
         if (vm != null)
         {
-            vm.EnqueueContinuation(() => _state.ExpireTemporaryModifiers(playerId));
+            vm.EnqueueContinuation(() =>
+            {
+                _state.ExpireTemporaryModifiers(playerId);
+                // 在己方回合彻底结束时把本回合主战者受伤次数转存为「上个自己的回合受伤次数」，
+                // 这样紧接着的「敌方回合开始时」监听就能准确读到刚刚结束的己方回合结果。
+                _state.WriteCounter(playerId, _schema.Counter("leader_damaged_last_turn"),
+                    _state.ReadCounter(playerId, _schema.Counter("leader_damaged_this_turn")));
+                CaptureCompletedTurn(playerId);
+            });
             vm.StepUntilBlocked();
         }
         else
         {
             _state.ExpireTemporaryModifiers(playerId);
+            _state.WriteCounter(playerId, _schema.Counter("leader_damaged_last_turn"),
+                _state.ReadCounter(playerId, _schema.Counter("leader_damaged_this_turn")));
+            CaptureCompletedTurn(playerId);
         }
 
         // 限时属性撤销后重算常驻光环面板（175 号第二部分 3-2）。
         _state.ProcessStateBasedActions();
+    }
+
+    private void CaptureCompletedTurn(int playerId)
+    {
+        int opponent = 1 - playerId;
+        _state.WriteCounter(opponent, _schema.Counter("leader_damage_last_opponent_turn"),
+            _state.ReadCounter(opponent, _schema.Counter("leader_damage_this_turn")));
+        _state.WriteCounter(playerId, _schema.Counter("evolutions_last_own_turn"),
+            _state.ReadCounter(playerId, _schema.Counter("evolutions_this_turn")));
+        var affected = _state.Players[opponent];
+        affected.DestroyedLastOpponentTurn.Clear();
+        affected.DestroyedLastOpponentTurn.AddRange(affected.DestroyedDuringOpponentTurn);
+        affected.DestroyedDuringOpponentTurn.Clear();
     }
 
     // ---------- 能量点支付（普通 PP 优先，额外槽位兜底）----------
@@ -311,34 +403,7 @@ public sealed class TurnRunner
     /// 之后即使卡牌效果恢复 PP，也不会把这次消耗退还（判定点是扣费那一刻）。
     /// </summary>
     public bool SpendPp(int playerId, int cost)
-    {
-        if (cost < 0) cost = 0;
-        var ppKey = _schema.Counter("pp");
-        int pp = _state.ReadCounter(playerId, ppKey);
-        if (pp >= cost)
-        {
-            _state.WriteCounter(playerId, ppKey, pp - cost);
-            return true;
-        }
-
-        int need = cost - pp;
-        var p = _state.Players[playerId];
-        if (p.BonusPp < need) return false;
-
-        _state.WriteCounter(playerId, ppKey, 0);
-        p.BonusPp -= need;
-        MarkExtraPpConsumed(playerId);
-        return true;
-    }
-
-    /// <summary>把当前阶段的额外能量点次数记为「真正使用掉」。</summary>
-    private void MarkExtraPpConsumed(int playerId)
-    {
-        var p = _state.Players[playerId];
-        bool early = _state.TurnNumber <= _state.Rules.ExtraPpEarlyPhaseLastTurn;
-        if (early) p.UsedEarlyExtraPp = true; else p.UsedLateExtraPp = true;
-        p.UsedExtraPpThisTurn = true;
-    }
+        => CostExecutor.TrySpendPp(_state, playerId, Math.Max(0, cost), allowBonus: true);
 
     // ---------- 出牌 ----------
 
@@ -362,62 +427,137 @@ public sealed class TurnRunner
         if (card == null || card.Def == null) { reason = "卡面缺失"; return false; }
         var pp0 = _state.Players[playerId];
         if (!pp0.Hand.Contains(card)) { reason = "不在手牌"; return false; }
-        if (card.Keywords.Contains(_schema.Keyword("cannot_be_played")))
+        if (_state.HasEffectiveKeyword(card, _schema.Keyword("cannot_be_played")))
         { reason = "这张卡不能打出"; return false; }
 
-        bool folOrAmu = card.Def.Kind == Ast.CardKind.Follower || card.Def.Kind == Ast.CardKind.Amulet;
+        var variants = LegalPlayVariants(playerId, card);
+        if (variants != null)
+        {
+            if (variants.Count != 0) return true;
+            reason = "没有可以打出的抉择形态";
+            return false;
+        }
+
         bool full = pp0.Board.Count >= _state.Rules.MaxBoardSize;
 
         int pp = AvailablePp(playerId);
-        int pay = card.Cost;
-        int best = 0;
-        foreach (var tier in EnhanceTiers(card)) if (pp >= tier && tier > best) best = tier;
-        if (best > pay) pay = best;
+        int pay = PlayCost(playerId, card).Cost;
 
-        if (pp < pay)
+        if (!CanUseNormalPlayForm(card.Def, pp, pay, full))
         {
-            // 激奏与结晶都要做**法术形态的目标预检**：
-            // 之前这里直接 return true，于是「敌方空场 + 只够激奏费」时
-            // GetLegalActions 说能打，真打时又被 PlayAsAltMode 拦下 ——
-            // 玩家看到的是一个点了没反应的动作。
-            if (card.Def.AccelerateDef != null && pp >= card.Def.AccelerateDef.BaseCost)
+            var alternative = SelectAlternatePlayForm(card, pp, pay, full);
+            if (alternative != null)
             {
-                var accProbe = card.Def;
-                card.Def = card.Def.AccelerateDef;
-                bool accLegal = HasLegalTargetForSpell(card);
-                card.Def = accProbe;
-                if (accLegal) return true;
+                if (IsPlayFormSuppressed(playerId, alternative.Kind)) { reason = "该出牌形态被封锁"; return false; }
+                if (alternative.Kind != Ast.CardKind.Spell || CheckAltSpellTarget(card, alternative)) return true;
+                reason = "没有合法目标";
+                return false;
             }
-
-            // 结晶打出后是**护符**，按 76-c 2.3-A-2：护符没合法手选目标也能拍上场。
-            // 套用法术的目标预检会让结晶卡在敌方空场时打不出去。
-            if (card.Def.CrystallizeDef != null && pp >= card.Def.CrystallizeDef.BaseCost && !full)
-                return true;
-
-            reason = "费用不足"; return false;
+            reason = pp < pay ? "费用不足" : "战场已满";
+            return false;
         }
-
-        // 满场时本体进不来，但激奏是法术、不占格子 ——
-        // 只要激奏费够、法术目标也合法，就该允许按激奏打出。
-        // 否则「8 费手里拿着 2 费激奏的 6 费随从、场上已满」会被直接封死。
-        if (folOrAmu && full)
-        {
-            if (card.Def.AccelerateDef != null && pp >= card.Def.AccelerateDef.BaseCost)
-            {
-                var probe = card.Def;
-                card.Def = card.Def.AccelerateDef;
-                bool legal = HasLegalTargetForSpell(card);
-                card.Def = probe;
-                if (legal) return true;
-            }
-            reason = "战场已满"; return false;
-        }
+        if (IsPlayFormSuppressed(playerId, card.Def.Kind)) { reason = "该出牌形态被封锁"; return false; }
         if (card.Def.Kind == Ast.CardKind.Spell && !HasLegalTargetForSpell(card))
         { reason = "没有合法目标"; return false; }
         return true;
     }
 
-    public bool PlayCard(int playerId, RuntimeEntity card, CardVm vm)
+    internal static bool CanUseNormalPlayForm(Ast.CardDef card, int pp, int cost, bool boardFull)
+        => pp >= cost && !(boardFull && card.Kind is Ast.CardKind.Follower or Ast.CardKind.Amulet);
+
+    internal bool IsPlayFormSuppressed(int playerId, Ast.CardKind kind)
+    {
+        var leader = _state.Players[playerId].Leader;
+        return kind switch
+        {
+            Ast.CardKind.Spell => _state.HasEffectiveKeyword(leader, _schema.Keyword("suppress_spell")),
+            Ast.CardKind.Amulet => _state.HasEffectiveKeyword(leader, _schema.Keyword("suppress_amulet")),
+            _ => false,
+        };
+    }
+
+    internal Ast.CardDef SelectAlternatePlayForm(RuntimeEntity card, int pp, int cost, bool boardFull)
+    {
+        if (CanUseNormalPlayForm(card.Def, pp, cost, boardFull)) return null;
+        var eval = new VmEval(_state);
+        var scope = new VmScope { Controller = card.PlayerId, Source = EntityRef.From(card) };
+        bool Eligible(Ast.CardDef tier) => tier != null && tier.BaseCost <= pp
+            && (tier.AlternatePlayCondition == null || eval.EvalBool(tier.AlternatePlayCondition, scope));
+
+        var accelerate = card.Def.AccelerateDefs.Where(Eligible).MaxBy(tier => tier.BaseCost);
+        if (accelerate != null) return accelerate;
+        var crystallize = card.Def.CrystallizeDef;
+        return !boardFull && Eligible(crystallize) ? crystallize : null;
+    }
+
+    internal (int Cost, int EnhanceTier) PlayCost(int playerId, RuntimeEntity card, int? handCost = null)
+    {
+        int pp = AvailablePp(playerId);
+        int cost = handCost ?? _state.EffectiveCost(card);
+        int tier = 0;
+        foreach (var available in EnhanceTiers(card))
+            if (pp >= available && available >= cost && available > tier) tier = available;
+        return (tier == 0 ? cost : tier, tier);
+    }
+
+    internal IReadOnlyList<Ast.CardDef> LegalPlayVariants(int playerId, RuntimeEntity card)
+    {
+        if (card?.Def?.PlayVariants is not { Count: > 0 } rules) return null;
+        var quote = PlayCost(playerId, card);
+        if (AvailablePp(playerId) < quote.Cost) return null;
+
+        var eval = new VmEval(_state);
+        var scope = new VmScope { Controller = playerId, Owner = ZoneScope.Self, Source = EntityRef.From(card) };
+        var candidates = rules.Where(v => eval.EvalBool(v.Condition, scope)).ToList();
+        if (candidates.Count == 0) return null;
+
+        var result = new List<Ast.CardDef>();
+        bool full = _state.Players[playerId].Board.Count >= _state.Rules.MaxBoardSize;
+        foreach (var rule in candidates)
+        {
+            var variant = _state.CardDefOf(rule.CardId);
+            if (variant == null || variant.CardId == card.Def.CardId || IsPlayFormSuppressed(playerId, variant.Kind)) continue;
+            if (variant.Kind is Ast.CardKind.Follower or Ast.CardKind.Amulet)
+            {
+                if (!full) result.Add(variant);
+            }
+            else if (variant.Kind == Ast.CardKind.Spell
+                && PreviewPlayVariant(card, variant, () => HasLegalTargetForSpell(card, quote.EnhanceTier))) result.Add(variant);
+        }
+        return result;
+    }
+
+    internal static T PreviewPlayVariant<T>(RuntimeEntity card, Ast.CardDef variant, Func<T> inspect)
+    {
+        if (variant == null) return inspect();
+        var before = (card.Def, card.Attack, card.Life, card.MaxLife);
+        try
+        {
+            card.Def = variant;
+            card.Attack = variant.BaseAttack;
+            card.Life = card.MaxLife = variant.BaseLife;
+            return inspect();
+        }
+        finally { (card.Def, card.Attack, card.Life, card.MaxLife) = before; }
+    }
+
+    public bool PlayCard(int playerId, RuntimeEntity card, CardVm vm, int variantId = 0)
+    {
+        if (playerId != _state.ActivePlayer || card?.Def == null || !_state.Players[playerId].Hand.Contains(card)
+            || _state.HasEffectiveKeyword(card, _schema.Keyword("cannot_be_played"))) return false;
+        var variants = LegalPlayVariants(playerId, card);
+        if (variants == null) return variantId == 0 && PlayCardCore(playerId, card, vm);
+
+        var variant = variantId == 0 && variants.Count == 1 ? variants[0] : variants.FirstOrDefault(v => v.CardId == variantId);
+        if (variant == null) return false;
+        var playCost = PlayCost(playerId, card);
+        int originalCost = card.Cost;
+        _state.ApplyCardDefinition(card, variant);
+        card.Cost = originalCost;
+        return PlayCardCore(playerId, card, vm, playCost);
+    }
+
+    private bool PlayCardCore(int playerId, RuntimeEntity card, CardVm vm, (int Cost, int EnhanceTier)? variantCost = null)
     {
         if (playerId != _state.ActivePlayer) return false;
         if (card == null || card.Def == null) return false;
@@ -427,7 +567,7 @@ public sealed class TurnRunner
 
         // ── 1. 限制与费用 ──
         // "Can't be played"（融合专用配件卡）禁止打出
-        if (card.Keywords.Contains(_schema.Keyword("cannot_be_played"))) return false;
+        if (variantCost == null && _state.HasEffectiveKeyword(card, _schema.Keyword("cannot_be_played"))) return false;
 
         // 随从与护符：战场已满 5 张时禁止按**本体**打出。
         // 但「满场」不该拦住激奏 —— 激奏按法术结算，根本不占格子。
@@ -440,46 +580,25 @@ public sealed class TurnRunner
 
         // ── 爆能强化强制铁律 ──
         // pp >= N 时必须按最高可支付档付费，不能选择只付原费。
-        int pay = card.Cost;
-        int bestTier = 0;
-        foreach (var tier in EnhanceTiers(card)) if (pp >= tier && tier > bestTier) bestTier = tier;
+        var (pay, bestTier) = variantCost ?? PlayCost(playerId, card);
+        bool isEnhanced = bestTier > 0;
 
-        // 只要命中合法档位（bestTier > 0）且不低于当前牌面费用，就算发动了爆能。
-        // 旧判据 `bestTier > card.Cost` 会漏掉「手牌被加费到与档位同额」的情形：
-        // 4 费卡带 Enhance(5) 在手里被加费成 5 费，5 PP 打出时 5 > 5 为假，
-        // 于是一档都不算发动。
-        bool isEnhanced = bestTier > 0 && bestTier >= card.Cost;
-        if (isEnhanced) pay = bestTier;
-
-        // 记录本卡本次是以【爆能强化】打出（供 "Whenever you play an Enhanced card" 判定）。
-        // 必须在扣费前记：进墓地/被回手的路径都不会再回来改这个标志。
-        card.PlayedWithEnhance = isEnhanced;
-
-        // 本体费用不够时，激奏 / 结晶是**合法的另一条出牌路径**。
-        // 规则的顺序是：能按本体打出就必须按本体，只有不够时才允许这两者。
-        if (pp < pay)
+        if (!CanUseNormalPlayForm(card.Def, pp, pay, boardFull))
         {
-            // 激奏：按法术结算，不占战场格子，满场也允许。
-            if (card.Def?.AccelerateDef != null && pp >= card.Def.AccelerateDef.BaseCost)
-                return PlayAsAltMode(playerId, card, card.Def.AccelerateDef, isAccelerate: true, vm);
-            // 结晶：按护符进场，占格子，满场不允许。
-            if (card.Def?.CrystallizeDef != null && pp >= card.Def.CrystallizeDef.BaseCost
-                && !boardFull)
-                return PlayAsAltMode(playerId, card, card.Def.CrystallizeDef, isAccelerate: false, vm);
-            return false;
+            var alternative = SelectAlternatePlayForm(card, pp, pay, boardFull);
+            return alternative != null && PlayAsAltMode(playerId, card, alternative, vm);
         }
 
-        // 能按本体打出时的满场拦截。
-        // 但满场不等于不能出牌：激奏是法术、不占格子，只要费够就允许。
-        if (isFollowerOrAmulet && boardFull)
-        {
-            if (card.Def?.AccelerateDef != null && pp >= card.Def.AccelerateDef.BaseCost)
-                return PlayAsAltMode(playerId, card, card.Def.AccelerateDef, isAccelerate: true, vm);
-            return false;
-        }
+        if (IsPlayFormSuppressed(playerId, card.Def.Kind)) return false;
 
         // ── 2. 法术的手选目标预检（随从/护符不受限）──
-        if (card.Def.Kind == Ast.CardKind.Spell && !HasLegalTargetForSpell(card)) return false;
+        bool wasEnhanced = card.PlayedWithEnhance;
+        card.PlayedWithEnhance = isEnhanced;
+        if (variantCost == null && card.Def.Kind == Ast.CardKind.Spell && !HasLegalTargetForSpell(card))
+        {
+            card.PlayedWithEnhance = wasEnhanced;
+            return false;
+        }
 
         // ── 扣费──
         // pp_at_play 是**本次生效的爆能档位**，不是玩家当前 PP。
@@ -493,13 +612,16 @@ public sealed class TurnRunner
 
         // 记入本局已使用卡牌（书页「使用」页签按它统计）。
         _state.Players[playerId].PlayedThisMatch.Add(card.Def);
+        var playedSnap = card.TakeSnapshot();
+        _state.Players[playerId].PlayedSnapshotsThisMatch.Add(playedSnap);
+        _state.Players[playerId].PlayedSnapshotsThisTurn.Add(playedSnap);
         // distinct_base_costs_played 是 ConditionCompiler 生成的条件计数器，
         // 但从来没人写过它 —— 「本局打出过 N 种不同基准费用的卡」永远为 0（174 号文档 四.9）。
         int distinctCosts = _state.Players[playerId].PlayedThisMatch
             .Where(d => d != null && d.BaseCost >= 1 && d.BaseCost <= 8)
             .Select(d => d.BaseCost).Distinct().Count();
         _state.WriteCounter(playerId, _schema.Counter("distinct_base_costs_played"), distinctCosts);
-        card.EnteredTurn = _state.TurnNumber;
+        card.EnteredTurn = _state.PlayerTurnNumber(playerId);
 
         // ── 3. 连击 +1（包含当前这张）──
         var comboKey = _schema.Counter("combo");
@@ -515,7 +637,7 @@ public sealed class TurnRunner
             // 于是入场曲后立刻触发的旁观能力读到的还是少 1 的旧值。
             bool isFollower = card.Def.Kind == Ast.CardKind.Follower;
             if (isFollower) _state.DeferRallyFor(card);
-            _state.MoveEntity(card, ZoneRef.Board, playerId);
+            _state.MoveEntity(card, ZoneRef.Board, playerId, null, played: true);
 
             // 自身【入场曲】（优先级 10）
             EmitOrEnqueue(vm, new VmEvent
@@ -540,6 +662,7 @@ public sealed class TurnRunner
                     PlayerId = playerId,
                 });
             }
+            if (isEnhanced) NotifyPlayModeAfterResolution(vm, CoreEvent.OnEnhance, EntityRef.From(card), playerId, bestTier);
             vm?.StepUntilBlocked();
             // 没有 VM 时事件走 EmitEvent 直接丢弃（无监听者），这里补一次落账。
             if (isFollower && vm == null) _state.FlushDeferredRally(card);
@@ -571,7 +694,6 @@ public sealed class TurnRunner
                     var shadowKey = _schema.Counter("shadow");
                     _state.WriteCounter(playerId, shadowKey, _state.ReadCounter(playerId, shadowKey) + 1);
                 });
-                vm.StepUntilBlocked();
             }
             else
             {
@@ -579,6 +701,8 @@ public sealed class TurnRunner
                 var shadowKey = _schema.Counter("shadow");
                 _state.WriteCounter(playerId, shadowKey, _state.ReadCounter(playerId, shadowKey) + 1);
             }
+            if (isEnhanced) NotifyPlayModeAfterResolution(vm, CoreEvent.OnEnhance, EntityRef.From(card), playerId, bestTier);
+            vm?.StepUntilBlocked();
         }
 
         return true;
@@ -615,77 +739,53 @@ public sealed class TurnRunner
 
         var p = _state.Players[playerId];
         int pp = AvailablePp(playerId);
-        bool folOrAmu = card.Def.Kind is Ast.CardKind.Follower or Ast.CardKind.Amulet;
         bool boardFull = p.Board.Count >= _state.Rules.MaxBoardSize;
 
-        // 1. 当前 PP 能支付的最高爆能档位。
-        int bestEnhance = 0;
-        foreach (var tier in EnhanceTiers(card))
-            if (pp >= tier && tier > bestEnhance) bestEnhance = tier;
-
-        // 与 PlayCard 的 "isEnhanced = bestTier > 0 && bestTier >= card.Cost" 严格同口径。
-        // 早先写 > 会让「减费后当前费用正好等于爆能档位」的卡显示绿色普通光圈，
-        // 但真打出去时底层按爆能扣费并播爆能动画 —— UI 与结算撕裂
-        // （179 号文档 深水区 2）。
-        // 必须带 bestEnhance > 0 前提，与 PlayCard 的 isEnhanced 完全同口径。
-        // 少了它，0 费卡（妖精萤火 / 减到 0 费的增幅卡）会命中
-        // 0 >= 0 恒真，在手牌里一直亮金色爆能光圈（180 号文档 A3）。
-        bool isEnhancedHand = bestEnhance > 0 && bestEnhance >= card.Cost;
-        int bodyPay = isEnhancedHand ? bestEnhance : card.Cost;
+        int handCost = _state.EffectiveCost(card);
+        var (bodyPay, enhanceTier) = PlayCost(playerId, card, handCost);
+        bool isEnhancedHand = enhanceTier > 0;
         bool canPlayNow = isMyActiveTurn && p.Hand.Contains(card)
-                          && !card.Keywords.Contains(_schema.Keyword("cannot_be_played"));
+                          && !_state.HasEffectiveKeyword(card, _schema.Keyword("cannot_be_played"));
 
-        // 2. PP 够付本体（或爆能档位）。
-        if (pp >= bodyPay)
+        var variants = LegalPlayVariants(playerId, card);
+        if (variants != null)
+            return (canPlayNow && variants.Count > 0
+                ? (isEnhancedHand ? HandPlayMode.Enhance : HandPlayMode.Normal)
+                : HandPlayMode.Unplayable, bodyPay);
+
+        if (CanUseNormalPlayForm(card.Def, pp, bodyPay, boardFull))
         {
-            // 满场下不了随从/护符本体；激奏不占场，能付就切激奏。
-            if (folOrAmu && boardFull)
-            {
-                if (card.Def.AccelerateDef != null && pp >= card.Def.AccelerateDef.BaseCost)
-                {
-                    bool accOk = canPlayNow && CheckAltSpellTarget(card, card.Def.AccelerateDef);
-                    return (accOk ? HandPlayMode.Accelerate : HandPlayMode.Unplayable,
-                            card.Def.AccelerateDef.BaseCost);
-                }
-                return (HandPlayMode.Unplayable, bodyPay);
-            }
-
-            bool spellOk = card.Def.Kind != Ast.CardKind.Spell || HasLegalTargetForSpell(card);
-            if (!canPlayNow || !spellOk)
+            if (!canPlayNow || IsPlayFormSuppressed(playerId, card.Def.Kind)
+                || (card.Def.Kind == Ast.CardKind.Spell && !HasLegalTargetForSpell(card)))
                 return (HandPlayMode.Unplayable, bodyPay);
 
             return (isEnhancedHand ? HandPlayMode.Enhance : HandPlayMode.Normal, bodyPay);
         }
 
-        // 3. 本体费不够 -> 激奏 / 结晶是另一条合法路径。
-        if (card.Def.AccelerateDef != null && pp >= card.Def.AccelerateDef.BaseCost)
-        {
-            bool accOk = canPlayNow && CheckAltSpellTarget(card, card.Def.AccelerateDef);
-            return (accOk ? HandPlayMode.Accelerate : HandPlayMode.Unplayable,
-                    card.Def.AccelerateDef.BaseCost);
-        }
-
-        if (card.Def.CrystallizeDef != null && pp >= card.Def.CrystallizeDef.BaseCost && !boardFull)
-        {
-            return (canPlayNow ? HandPlayMode.Crystallize : HandPlayMode.Unplayable,
-                    card.Def.CrystallizeDef.BaseCost);
-        }
-
-        return (HandPlayMode.Unplayable, card.Cost);
+        var alternative = SelectAlternatePlayForm(card, pp, bodyPay, boardFull);
+        if (alternative == null) return (HandPlayMode.Unplayable, pp >= bodyPay ? bodyPay : handCost);
+        var mode = alternative.Kind == Ast.CardKind.Spell ? HandPlayMode.Accelerate : HandPlayMode.Crystallize;
+        bool legal = canPlayNow && !IsPlayFormSuppressed(playerId, alternative.Kind)
+            && (mode != HandPlayMode.Accelerate || CheckAltSpellTarget(card, alternative));
+        return (legal ? mode : HandPlayMode.Unplayable, alternative.BaseCost);
     }
 
     private bool CheckAltSpellTarget(RuntimeEntity card, Ast.CardDef altDef)
     {
-        var saved = card.Def;
-        card.Def = altDef;
-        bool ok = HasLegalTargetForSpell(card);
-        card.Def = saved;
-        return ok;
+        var saved = (card.Def, card.Cost, card.PlayedWithEnhance);
+        try
+        {
+            card.Def = altDef;
+            card.Cost = altDef.BaseCost;
+            card.PlayedWithEnhance = false;
+            return HasLegalTargetForSpell(card, AvailablePp(card.PlayerId));
+        }
+        finally { (card.Def, card.Cost, card.PlayedWithEnhance) = saved; }
     }
 
-    private bool PlayAsAltMode(int playerId, RuntimeEntity card, Ast.CardDef altDef,
-                               bool isAccelerate, CardVm vm)
+    private bool PlayAsAltMode(int playerId, RuntimeEntity card, Ast.CardDef altDef, CardVm vm)
     {
+        if (IsPlayFormSuppressed(playerId, altDef.Kind)) return false;
         var p = _state.Players[playerId];
         int pp = AvailablePp(playerId);
         int cost = altDef.BaseCost;
@@ -695,15 +795,10 @@ public sealed class TurnRunner
 
         // 激奏按法术结算，必须先在**法术形态下**做目标预检 ——
         // 否则一张需要指定目标的激奏在没有合法目标时照样能打出去。
-        if (isAccelerate)
-        {
-            var probe = card.Def;
-            card.Def = altDef;
-            bool legal = HasLegalTargetForSpell(card);
-            card.Def = probe;
-            if (!legal) return false;
-        }
+        bool isAccelerate = altDef.Kind == Ast.CardKind.Spell;
+        if (isAccelerate && !CheckAltSpellTarget(card, altDef)) return false;
 
+        card.PlayedWithEnhance = false;
         _state.WriteCounter(playerId, _schema.Counter("pp_at_play"), pp);
         SpendPp(playerId, cost);
 
@@ -716,9 +811,43 @@ public sealed class TurnRunner
         card.OriginalDef = original;
         card.Def = altDef;
         card.Cost = cost;
+        if (!isAccelerate)
+        {
+            // 结晶作为独立护符形态，上场记录也只包含这个形态的固有属性。
+            card.Attack = 0;
+            card.Life = 0;
+            card.MaxLife = 0;
+            card.Keywords.Clear();
+            card.KeywordValues.Clear();
+            card.Traits.Clear();
+            card.Counters.Clear();
+            card.TempModifiers.Clear();
+            card.LostAbilities.Clear();
+            card.LifeBeforeDestruction = 0;
+            card.HasAbilityBuff = false;
+            _state.MountInnateProperties(card);
+        }
+        var altPlayedSnap = card.TakeSnapshot();
+        p.PlayedSnapshotsThisMatch.Add(altPlayedSnap);
+        p.PlayedSnapshotsThisTurn.Add(altPlayedSnap);
+        if (isAccelerate)
+        {
+            var acKey = _schema.Counter("accelerate_count");
+            _state.WriteCounter(playerId, acKey, _state.ReadCounter(playerId, acKey) + 1);
+            var acTurnKey = _schema.Counter("accelerate_this_turn");
+            _state.WriteCounter(playerId, acTurnKey, _state.ReadCounter(playerId, acTurnKey) + 1);
+        }
+        else
+        {
+            var crKey = _schema.Counter("crystallize_count");
+            _state.WriteCounter(playerId, crKey, _state.ReadCounter(playerId, crKey) + 1);
+            var crTurnKey = _schema.Counter("crystallize_this_turn");
+            _state.WriteCounter(playerId, crTurnKey, _state.ReadCounter(playerId, crTurnKey) + 1);
+        }
 
         if (isAccelerate)
         {
+            var playedForm = EntityRef.From(card);
             // 激奏：魔力增幅（效果生效前）→ 按法术结算 → 进墓地 → shadow +1 → 还原。
             // 与普通法术同理：增幅排在 OnPlay 之前；效果挂了起等选择时，
             // 卡不该提前进墓地，也不该提前把 Def 还原成本体随从 ——
@@ -746,7 +875,6 @@ public sealed class TurnRunner
                     card.Def = original;
                     card.OriginalDef = null;
                 });
-                vm.StepUntilBlocked();
             }
             else
             {
@@ -756,24 +884,13 @@ public sealed class TurnRunner
                 card.Def = original;
                 card.OriginalDef = null;
             }
+            NotifyPlayModeAfterResolution(vm, CoreEvent.OnAccelerate, playedForm, playerId, cost);
+            vm?.StepUntilBlocked();
         }
         else
         {
-            // 结晶：按护符进场。
-            //
-            // 必须先洗掉本体随从的一切：手牌里它已经带着本体的身材与关键词。
-            // 不清就变成「带守护和必杀的结晶护符」。
-            card.Attack = 0;
-            card.Life = 0;
-            card.MaxLife = 0;
-            card.Keywords.Clear();
-            card.KeywordValues.Clear();
-            card.Counters.Clear();
-            card.TempModifiers.Clear();
-            _state.MountInnateProperties(card);
-
             // MoveEntity 内部已通过 NotifySummoned 发过 OnEnterField，这里只补 OnPlay。
-            _state.MoveEntity(card, ZoneRef.Board, playerId);
+            _state.MoveEntity(card, ZoneRef.Board, playerId, null, played: true);
             EmitOrEnqueue(vm, new VmEvent
             {
                 Kind = CoreEvent.OnPlay,
@@ -783,6 +900,7 @@ public sealed class TurnRunner
                 // 敌方出牌才播「从敌方手牌飞出一张」的动画。
                 PlayerId = playerId,
             });
+            NotifyPlayModeAfterResolution(vm, CoreEvent.OnCrystallize, EntityRef.From(card), playerId, cost);
             vm?.StepUntilBlocked();
         }
 
@@ -793,12 +911,19 @@ public sealed class TurnRunner
         return true;
     }
 
+    private void NotifyPlayModeAfterResolution(CardVm vm, CoreEvent kind, EntityRef playedForm, int playerId, int paid)
+    {
+        var notification = new VmEvent { Kind = kind, Subject = playedForm, PlayerId = playerId, Amount = paid };
+        if (vm == null) EmitOrEnqueue(null, notification);
+        else vm.EnqueueContinuation(() => EmitOrEnqueue(vm, notification));
+    }
+
     /// <summary>
     /// 法术是否有合法目标。
     /// 只检查「需要玩家手选（Choose）」的目标：
     /// 自动取（All / Random）永远合法，只有 Choose 在池子为空时才会卡住。
     /// </summary>
-    private bool HasLegalTargetForSpell(RuntimeEntity card)
+    private bool HasLegalTargetForSpell(RuntimeEntity card, int? enhanceTier = null)
     {
         if (card.Def?.Abilities == null) return true;
 
@@ -815,16 +940,8 @@ public sealed class TurnRunner
         int savedCombo = _state.ReadCounter(card.PlayerId, comboKey0);
         try
         {
-            int ppAvail = AvailablePp(card.PlayerId);
-            bool suppressed = _state.HasEffectiveKeyword(
-                card, _schema.Keyword("suppress_enhance"));
-            int bestTier = 0;
-            if (!suppressed)
-                foreach (var tier in EnhanceTiers(card))
-                    if (ppAvail >= tier && tier > bestTier) bestTier = tier;
-            bool isEnh = bestTier > 0 && bestTier >= card.Cost;
-
-            _state.WriteCounter(card.PlayerId, ppAtPlayKey, isEnh ? bestTier : 0);
+            int tier = enhanceTier ?? PlayCost(card.PlayerId, card).EnhanceTier;
+            _state.WriteCounter(card.PlayerId, ppAtPlayKey, tier);
             _state.WriteCounter(card.PlayerId, comboKey0, savedCombo + 1);
 
             return HasLegalTargetForSpellCore(card);
@@ -887,6 +1004,8 @@ public sealed class TurnRunner
 
                 sawChoose = true;
                 var cands = LegalTargetsOf(spec0, card, scope);
+                if (spec0.Zone == Core.ZoneRef.Hand)
+                    cands = cands.Where(e => e.EntityId != card.EntityId).ToList();
                 if (cands.Count <= 0) return false;
 
                 // 把本次的选择结果推进作用域，供后面的 Select 引用：
@@ -907,7 +1026,7 @@ public sealed class TurnRunner
 
         foreach (var ab in card.Def.Abilities)
         {
-            if (ab?.Body == null) continue;
+            if (ab?.Body == null || card.IsAbilityLost(ab)) continue;
             if (!CheckNodes(ab.Body)) return false;
         }
 
@@ -930,6 +1049,8 @@ public sealed class TurnRunner
         Ast.SelectTargetNode st => st.Target,
         Ast.DealDamageNode d => d.Target,
         Ast.RestoreLifeNode r => r.Target,
+        Ast.AdjustLifeNode a => a.Target,
+        Ast.ResetAttackNode reset => reset.Target,
         Ast.MoveZoneNode m => m.Target,
         Ast.ModifyStatsNode ms => ms.Target,
         Ast.ModifyKeywordNode mk => mk.Target,
@@ -941,6 +1062,8 @@ public sealed class TurnRunner
         // 漏掉这三类会让「进化：给目标加减伤/改计数器/复刻能力」的
         // Choose 判定失效，预选阶段被跳过（191 号文档 问题 4）。
         Ast.DamageModifierNode dm => dm.Target,
+        Ast.ChangeAffiliationNode affiliation => affiliation.Target,
+        Ast.CopyTriggeredAbilitiesNode copyAbilities => copyAbilities.Donor,
         Ast.ModifyCounterNode mc2 => mc2.Target,
         Ast.InvokeAbilityNode iv => iv.Target,
         _ => null,
@@ -985,26 +1108,7 @@ public sealed class TurnRunner
             Controller = playerId,
             Source = source != null ? Vm.EntityRef.From(source) : null,
         };
-        var pool = new List<RuntimeEntity>();
-        foreach (var r in eval.ResolveRef(spec, sc))
-        {
-            var live = _state.GetLive(r.EntityId, r.EntrySerial);
-            if (live != null) pool.Add(live);
-        }
-
-        var ambush = _schema.Keyword("ambush");
-        var aura = _schema.Keyword("aura");
-        pool = pool.Where(e =>
-        {
-            if (e.Zone != ZoneRef.Board) return true;
-            // 土之印 / Clue 不可被能力点选，预检也要排除。
-            if (_state.IsProtectedAmulet(e)) return false;
-            if (e.PlayerId == playerId) return true;
-            // 光环授予的潜行/灵气同样算数（与 ResolveOrBlock / DoSelect 保持一致）。
-            return !_state.HasEffectiveKeyword(e, ambush)
-                && !_state.HasEffectiveKeyword(e, aura);
-        }).ToList();
-        return pool;
+        return _state.FilterEffectChoiceTargets(eval.Resolve(spec, sc), playerId);
     }
 
     /// <summary>该卡声明了哪些 Enhance (N) 档位。</summary>
@@ -1018,7 +1122,7 @@ public sealed class TurnRunner
             yield break;
         foreach (var ab in card.Def.Abilities)
         {
-            if (ab?.Costs == null) continue;
+            if (ab?.Costs == null || card.IsAbilityLost(ab)) continue;
             foreach (var c in ab.Costs)
             {
                 if (c.Kind != Ast.CostKind.UsePp) continue;
@@ -1039,6 +1143,7 @@ public sealed class TurnRunner
     private void BumpSpellboost(int playerId, RuntimeEntity spellCard, CardVm vm)
     {
         var sbKey = _schema.Counter("spellboost");
+        var boosted = new List<(RuntimeEntity Entity, int NewCount)>();
         foreach (var e in _state.Players[playerId].Hand)
         {
             if (ReferenceEquals(e, spellCard) || e == null) continue;   // 不包括给自己
@@ -1050,17 +1155,29 @@ public sealed class TurnRunner
             if (!ReadsSpellboost(e.Def)) continue;
 
             e.Counters.TryGetValue(sbKey, out var cur);
-            e.Counters[sbKey] = cur + 1;
+            int next = cur + 1;
+            e.Counters[sbKey] = next;
+            boosted.Add((e, next));
         }
-        // 任何法术都发一次事件（带 PlayerId）；没有增幅卡时事件无接收者，无害。
-        EmitOrEnqueue(vm, new VmEvent { Kind = CoreEvent.OnSpellboost, PlayerId = playerId });
+        // 只对实际被魔力增幅的手牌逐张发出带 Subject 的事件，既不触发正在打出的法术自身，也不影响战场上的随从/护符。
+        foreach (var (e, next) in boosted)
+        {
+            EmitOrEnqueue(vm, new VmEvent
+            {
+                Kind = CoreEvent.OnSpellboost,
+                Subject = EntityRef.From(e),
+                PlayerId = playerId,
+                Amount = 1,
+                SecondaryAmount = next,
+            });
+        }
     }
 
 
     /// <summary>
     /// 这张卡是否有任何能力读 spellboost 计数器（含 Body 内的条件与嵌套分支）。
     /// </summary>
-    private static bool ReadsSpellboost(Ast.CardDef def)
+    internal static bool ReadsSpellboost(Ast.CardDef def)
     {
         if (def?.Abilities == null) return false;
         static bool InBool(Ast.BoolExpr b)
@@ -1068,9 +1185,9 @@ public sealed class TurnRunner
             if (b == null) return false;
             if (b is Ast.CompareExpr c)
             {
-                if (c.Left != null && c.Left.Op == Ast.NumOp.Counter
+                if (c.Left != null && c.Left.Op is Ast.NumOp.Counter or Ast.NumOp.SplitOf
                     && c.Left.Counter.Name == "spellboost") return true;
-                if (c.Right != null && c.Right.Op == Ast.NumOp.Counter
+                if (c.Right != null && c.Right.Op is Ast.NumOp.Counter or Ast.NumOp.SplitOf
                     && c.Right.Counter.Name == "spellboost") return true;
             }
             if (b is Ast.AndExpr a2) foreach (var x in a2.Items) if (InBool(x)) return true;
@@ -1081,7 +1198,7 @@ public sealed class TurnRunner
         static bool InNum(Ast.NumExpr n)
         {
             if (n == null) return false;
-            if (n.Op == Ast.NumOp.Counter && n.Counter.Name == "spellboost") return true;
+            if (n.Op is Ast.NumOp.Counter or Ast.NumOp.SplitOf && n.Counter.Name == "spellboost") return true;
             if (n.Args != null) foreach (var x in n.Args) if (InNum(x)) return true;
             return false;
         }
@@ -1127,6 +1244,9 @@ public sealed class TurnRunner
                     case Ast.RestoreLifeNode rl3:
                         if (InNum(rl3.Amount)) return true;
                         break;
+                    case Ast.AdjustLifeNode adjust:
+                        if (InNum(adjust.Value)) return true;
+                        break;
                     case Ast.MoveZoneNode mz3:
                         if (mz3.Target != null && InNum(mz3.Target.Count)) return true;
                         break;
@@ -1148,92 +1268,50 @@ public sealed class TurnRunner
         return false;
     }
 
-    /// <summary>
-    /// 手牌中所有带【奥义】的卡，奥义槽 +1。
-    /// 规则：奥义槽 = 当前回合数 + 本卡在手时我方随从进化/超进化的次数。
-    /// 每张卡各自维护自己的槽位，所以槽位存在实体计数器上。
-    /// </summary>
-    private void BumpSkyboundGauge(int playerId) => BumpSkyboundGauge(_state, _schema, playerId);
-
-    /// <summary>
-    /// 奥义槽 +1 的唯一实现。手动进化（本类）与能力自动进化（CardVm.DoEvolve）
-    /// 都走这里 —— 两份实现必然漂移。
-    /// </summary>
-    internal static void BumpSkyboundGauge(IVmWorld world, GameSchema schema, int playerId)
+    /// <summary>一次己方随从进化为当时在手牌中的奥义或连结爆发提供一回合进度。</summary>
+    internal static void BumpEvolutionGauges(IVmWorld world, RuntimeEntity follower)
     {
-        var gaugeKey = schema.Counter("skybound_gauge");
-        foreach (var e in world.EnumerateZone(ZoneRef.Hand, playerId))
+        if (follower.Zone != ZoneRef.Board || follower.Def?.Kind != Ast.CardKind.Follower) return;
+        var skybound = world.Schema.Counter("skybound_gauge");
+        var unionBurst = world.Schema.Counter("union_burst_gauge");
+        foreach (var e in world.EnumerateZone(ZoneRef.Hand, follower.PlayerId))
         {
-            if (e.Def?.Abilities == null) continue;
-            // 只要卡面**任何位置**引用了 skybound_gauge 就算奥义卡。
-            // 早先只扫 ab.Condition（顶层条件），把「奥义 10 / 解放奥义 15」
-            // 编译进入场曲 Body 内部 ConditionalNode 的卡全部漏掉，
-            // 它们的奥义槽永远是 0（179 号文档 P1-7）。
-            bool hasSkybound = false;
-            foreach (var ab in e.Def.Abilities)
-            {
-                if (ab == null) continue;
-                if (ContainsSkyboundGauge(ab.Condition) || ContainsSkyboundGauge(ab.Body))
-                { hasSkybound = true; break; }
-            }
-            if (!hasSkybound) continue;
-            e.Counters.TryGetValue(gaugeKey, out var cur);
-            e.Counters[gaugeKey] = cur + 1;
+            if (UsesGauge(e.Def, skybound.Name))
+                e.Counters[skybound] = e.Counters.GetValueOrDefault(skybound) + 1;
+            if (UsesGauge(e.Def, unionBurst.Name)
+                || e.Def?.PlayVariants?.Any(v => world is BattleState state
+                    && UsesGauge(state.CardDefOf(v.CardId), unionBurst.Name)) == true)
+                world.WriteEntityCounter(e, unionBurst, world.ReadEntityCounter(e, unionBurst) + 1);
         }
     }
 
-    /// <summary>条件树里是否引用了 skybound_gauge。</summary>
-    private static bool ContainsSkyboundGauge(Ast.BoolExpr e)
-    {
-        if (e == null) return false;
-        if (e is Ast.CompareExpr c)
-        {
-            if (c.Left != null && c.Left.Op == Ast.NumOp.Counter
-                && c.Left.Counter.Name == "skybound_gauge") return true;
-            if (c.Right != null && c.Right.Op == Ast.NumOp.Counter
-                && c.Right.Counter.Name == "skybound_gauge") return true;
-        }
-        if (e is Ast.AndExpr a)
-            foreach (var x in a.Items) if (ContainsSkyboundGauge(x)) return true;
-        if (e is Ast.OrExpr o)
-            foreach (var x in o.Items) if (ContainsSkyboundGauge(x)) return true;
-        if (e is Ast.NotExpr nt) return ContainsSkyboundGauge(nt.Inner);
-        return false;
-    }
+    private static bool UsesGauge(Ast.CardDef def, string name)
+        => (def?.Abilities?.Any(a => a != null && (UsesGauge(a.Condition, name) || UsesGauge(a.Body, name))) ?? false)
+            || (def?.PlayVariants?.Any(v => UsesGauge(v.Condition, name)) ?? false);
 
-    /// <summary>
-    /// 效果体里是否引用了 skybound_gauge（含嵌套 ConditionalNode 的条件与循环体）。
-    /// 奥义卡最常见的就是把它编译进 Body 内部的条件分支。
-    /// </summary>
-    private static bool ContainsSkyboundGauge(IReadOnlyList<Ast.EffectNode> body)
+    private static bool UsesGauge(Ast.BoolExpr condition, string name) => condition switch
     {
-        if (body == null) return false;
-        foreach (var n in body)
+        Ast.CompareExpr c => UsesGauge(c.Left, name) || UsesGauge(c.Right, name),
+        Ast.AndExpr a => a.Items.Any(x => UsesGauge(x, name)),
+        Ast.OrExpr o => o.Items.Any(x => UsesGauge(x, name)),
+        Ast.NotExpr n => UsesGauge(n.Inner, name),
+        _ => false,
+    };
+
+    private static bool UsesGauge(Ast.NumExpr number, string name)
+        => number != null && ((number.Op == Ast.NumOp.Counter && number.Counter.Name == name)
+            || number.Args?.Any(n => UsesGauge(n, name)) == true || UsesGauge(number.Cond, name)
+            || UsesGauge(number.Then, name) || UsesGauge(number.Else, name));
+
+    private static bool UsesGauge(IReadOnlyList<Ast.EffectNode> body, string name)
+        => body?.Any(n => UsesGauge(n?.If, name) || (n switch
         {
-            if (n == null) continue;
-            if (n.If != null && ContainsSkyboundGauge(n.If)) return true;
-            switch (n)
-            {
-                case Ast.ConditionalNode cn:
-                    if (ContainsSkyboundGauge(cn.Condition)) return true;
-                    if (ContainsSkyboundGauge(cn.Then)) return true;
-                    if (ContainsSkyboundGauge(cn.Else)) return true;
-                    break;
-                case Ast.LoopNode lp:
-                    if (ContainsSkyboundGauge(lp.Body)) return true;
-                    break;
-                case Ast.BranchModeNode bm2:
-                    if (bm2.Options != null)
-                        foreach (var opt in bm2.Options)
-                            if (ContainsSkyboundGauge(opt)) return true;
-                    break;
-                case Ast.ModifyCounterNode mc:
-                    if (mc.Counter.Name == "skybound_gauge") return true;
-                    break;
-            }
-        }
-        return false;
-    }
+            Ast.ConditionalNode c => UsesGauge(c.Condition, name) || UsesGauge(c.Then, name) || UsesGauge(c.Else, name),
+            Ast.LoopNode l => UsesGauge(l.Until, name) || UsesGauge(l.Body, name),
+            Ast.BranchModeNode b => b.Options?.Any(o => UsesGauge(o, name)) == true,
+            Ast.ModifyCounterNode c => c.Counter.Name == name,
+            _ => false,
+        })) == true;
 
     // ---------- 启动护符 / 融合 ----------
 
@@ -1275,10 +1353,10 @@ public sealed class TurnRunner
     {
         if (e?.Def?.Abilities != null)
             foreach (var ab in e.Def.Abilities)
-                if (ab?.Trigger != null && ab.Trigger.Event == CoreEvent.OnEngage) return ab;
+                if (ab?.Trigger != null && ab.Trigger.Event == CoreEvent.OnEngage && !e.IsAbilityLost(ab)) return ab;
         foreach (var (ge, gab) in _state.GrantedAbilities)
             if (ge != null && ge.EntityId == e?.EntityId
-                && gab?.Trigger != null && gab.Trigger.Event == CoreEvent.OnEngage) return gab;
+                && gab?.Trigger != null && gab.Trigger.Event == CoreEvent.OnEngage && !e.IsAbilityLost(gab)) return gab;
         return null;
     }
 
@@ -1360,7 +1438,7 @@ public sealed class TurnRunner
             if (filter != null && filter.Where != null
                 && !(filter.Where is Ast.ConstBoolExpr cb && cb.Value))
             {
-                var sc = new Vm.VmScope { Owner = Core.ZoneScope.Self, Controller = playerId };
+                var sc = new Vm.VmScope { Owner = Core.ZoneScope.Self, Controller = playerId, Source = EntityRef.From(baseCard) };
                 sc.BindRefs(Ast.TargetSpec.SlotItem, new[] { Vm.EntityRef.From(m) });
                 // 必须归一化：Where 里的 HasKindExpr / HasTraitExpr 默认读 $self
                 // （主体卡自己），而这里要判的是材料 m。
@@ -1402,6 +1480,7 @@ public sealed class TurnRunner
         // 种类数按「这张卡历史融合过的不同卡号」计。
         // 记录放在 FusedKinds 集合里而不是只留一个整数，
         // 否则同名材料重复喂会把 kinds 也算上去。
+        var fusedRefs = new List<EntityRef>(materials.Count);
         foreach (var m in materials)
         {
             int mid = m.Def?.CardId ?? 0;
@@ -1423,8 +1502,16 @@ public sealed class TurnRunner
             // 「离开战场」的判定范围内（材料本来就在手牌），所以不会误发
             // OnLeaveField；下方再显式挡掉 OnDiscard。
             bool wasInHand = m.Zone == ZoneRef.Hand;
+            _state.Players[playerId].FusedSnapshotsThisMatch.Add(m.TakeSnapshot());
             m.FusedIntoId = baseCard.EntityId;
             _state.MoveEntity(m, ZoneRef.FuseMaterial, playerId);
+            if (m.Zone == ZoneRef.FuseMaterial)
+            {
+                var material = EntityRef.From(m);
+                fusedRefs.Add(material);
+                EmitOrEnqueue(vm, new VmEvent { Kind = CoreEvent.OnFusedMaterial, Subject = material,
+                    Object = EntityRef.From(baseCard), PlayerId = playerId });
+            }
             if (wasInHand && m.Zone != ZoneRef.FuseMaterial)
             {
                 // 极端兜底：迁移被拒时至少别让它留在手牌里当双份材料。
@@ -1434,7 +1521,8 @@ public sealed class TurnRunner
         }
 
         baseCard.FusedThisTurn = true;
-        EmitOrEnqueue(vm, new VmEvent { Kind = CoreEvent.OnFuse, Subject = EntityRef.From(baseCard) });
+        EmitOrEnqueue(vm, new VmEvent { Kind = CoreEvent.OnFuse, Subject = EntityRef.From(baseCard),
+            PlayerId = playerId, Amount = fusedRefs.Count, RelatedCards = fusedRefs });
         vm?.StepUntilBlocked();
         return true;
     }
@@ -1454,7 +1542,7 @@ public sealed class TurnRunner
         if (playerId != _state.ActivePlayer) return false;      // 只能在自己回合
         var pl = _state.Players[playerId];
         if (pl.UsedExtraPpThisTurn) return false;
-        bool earlyTurn = _state.TurnNumber <= _state.Rules.ExtraPpEarlyPhaseLastTurn;
+        bool earlyTurn = _state.PlayerTurnNumber(playerId) <= _state.Rules.ExtraPpEarlyPhaseLastTurn;
         return earlyTurn ? !pl.UsedEarlyExtraPp : !pl.UsedLateExtraPp;
     }
 
@@ -1489,7 +1577,9 @@ public sealed class TurnRunner
         var p = _state.Players[playerId];
         if (p.ManualEvolvedThisTurn) return false;
 
-        if (_state.TurnNumber < _state.Rules.EvolveUnlockTurn(playerId, _state.FirstPlayer)) return false;
+        if (_state.PlayerTurnNumber(playerId) < _state.Rules.EvolveUnlockTurn(playerId, _state.FirstPlayer)) return false;
+
+        if (unit != null && _state.HasEffectiveKeyword(unit, _schema.Keyword("cannot_evolve_with_ep"))) return false;
 
         // 走 HasEffectiveKeyword：光环授予的「无需进化点进化」同样要生效。
         if (unit != null && _state.HasEffectiveKeyword(unit, _schema.Keyword("free_evolve")))
@@ -1505,11 +1595,12 @@ public sealed class TurnRunner
     /// <summary>能否手动超进化；持有 free_super_evolve 时即使是 0 点也允许。</summary>
     public bool CanSuperEvolve(int playerId, RuntimeEntity unit)
     {
+        if (!_state.Rules.SuperEvolutionEnabled) return false;
         if (playerId != _state.ActivePlayer) return false;
         var p = _state.Players[playerId];
         if (p.ManualEvolvedThisTurn) return false;
 
-        if (_state.TurnNumber < _state.Rules.SuperEvolveUnlockTurn(playerId, _state.FirstPlayer)) return false;
+        if (_state.PlayerTurnNumber(playerId) < _state.Rules.SuperEvolveUnlockTurn(playerId, _state.FirstPlayer)) return false;
 
         if (unit != null && _state.HasEffectiveKeyword(unit, _schema.Keyword("free_super_evolve")))
             return true;
@@ -1542,6 +1633,9 @@ public sealed class TurnRunner
         if (e == null || e.Zone != ZoneRef.Board || e.PlayerId != playerId) return false;
         if (e.IsEvolved) return false;
 
+        if (!super && !_state.HasEffectiveKeyword(e, _schema.Keyword("free_evolve"))
+            && !CostExecutor.TrySpendEp(_state, playerId, 1))
+            return false;
         var p = _state.Players[playerId];
         p.ManualEvolvedThisTurn = true;
 
@@ -1553,25 +1647,8 @@ public sealed class TurnRunner
                 var sepKey = _schema.Counter("sep");
                 _state.WriteCounter(playerId, sepKey, _state.ReadCounter(playerId, sepKey) - 1);
             }
-            e.IsSuperEvolved = true;
-            e.IsEvolved = true;          // 超进化包含普通进化状态
-            e.Attack += _state.Rules.SuperEvolveBonusAttack;
-            e.Life += _state.Rules.SuperEvolveBonusLife;
-            e.MaxLife += _state.Rules.SuperEvolveBonusLife;
         }
-        else
-        {
-            // 「无需进化点即可进化」：不扣点。
-            if (!_state.HasEffectiveKeyword(e, _schema.Keyword("free_evolve")))
-            {
-                var epKey = _schema.Counter("ep");
-                _state.WriteCounter(playerId, epKey, _state.ReadCounter(playerId, epKey) - 1);
-            }
-            e.IsEvolved = true;
-            e.Attack += _state.Rules.EvolveBonusAttack;
-            e.Life += _state.Rules.EvolveBonusLife;
-            e.MaxLife += _state.Rules.EvolveBonusLife;
-        }
+        e.ApplyEvolution(_state.Rules, super);
 
         // 超进化同时触发 Evolve 与 Super-Evolve 两种能力（官方铁律）。
         // 之前无论普通还是超进化都只发 OnEvolve，
@@ -1579,10 +1656,7 @@ public sealed class TurnRunner
         var evoKey = _schema.Counter("evolve_count");
         _state.WriteCounter(playerId, evoKey, _state.ReadCounter(playerId, evoKey) + 1);
 
-        // 奥义槽 = TurnNumber + 进化次数 + 超进化次数。
-        // 之前只有**自动**进化会调 BumpSkyboundGauge（CardVm.Nodes.cs:604），
-        // 手动进化反而从不调用 —— 于是靠进化攒奥义的卡永远攒不起来。
-        BumpSkyboundGauge(playerId);
+        BumpEvolutionGauges(_state, e);
 
         EmitOrEnqueue(vm, new VmEvent
         {
@@ -1601,6 +1675,7 @@ public sealed class TurnRunner
                 IsManualEvolve = true,
             });
         }
+        if (e.Life <= 0) _state.ProcessStateBasedActions();
         vm?.StepUntilBlocked();
         return true;
     }
@@ -1616,26 +1691,5 @@ public sealed class TurnRunner
     ///   2. 牌组抽空（且牌组底部没有「胜利的卡牌」）
     ///   3. 抽空时持有「胜利的卡牌」-> 反而获胜
     /// </summary>
-    public int Winner()
-    {
-        var p0 = _state.Players[0];
-        var p1 = _state.Players[1];
-
-        bool p0Lose = IsLoser(p0);
-        bool p1Lose = IsLoser(p1);
-
-        // 「胜利的卡牌」优先于抽空判负
-        if (p0.WonByVictoryCard) p1Lose = true;
-        if (p1.WonByVictoryCard) p0Lose = true;
-
-        if (p0Lose && p1Lose) return -2;
-        if (p1Lose) return 0;
-        if (p0Lose) return 1;
-        return -1;
-    }
-
-    private static bool IsLoser(PlayerState p)
-        => p.LostByLifeOut
-           || (p.Leader != null && p.Leader.Life <= 0)
-           || p.LostByDeckOut;
+    public int Winner() => _state.Winner();
 }

@@ -20,6 +20,8 @@ public sealed class PreActionSession
     public PlayerActionKind ActionKind { get; init; }
     public int PlayerId { get; init; }
     public RuntimeEntity Subject { get; init; }
+    public bool AwaitingPlayVariant { get; set; }
+    public int PlayVariantId { get; set; }
 
     /// <summary>玩家在预选阶段依次选好的答案，按消费顺序排队。</summary>
     public List<IReadOnlyList<int>> Answers { get; } = new();

@@ -39,7 +39,7 @@ public partial class DiyWorkshopView : Control
     private BlockTreeEditorWidget _blockEditor;
     private AstCodeEdit _astJsonEdit;
     private OptionButton _packPicker;
-    private OptionButton _loadPicker;
+    private Button _loadBtn;
     private List<ShadowverseFan.KernelV3.Ast.CardDef> _activePoolCardList = new();
     private Control _hover;
 
@@ -49,6 +49,8 @@ public partial class DiyWorkshopView : Control
     private SpinBox _formCostSpin;
     private SpinBox _formAtkSpin;
     private SpinBox _formLifeSpin;
+    private LineEdit _formEvolvedStats, _formSuperEvolvedStats;
+    private Label _formEvolutionError;
     private CheckBox _formTokenCheck;
     private OptionButton _formKindPicker;
     private OptionButton _formClanPicker;
@@ -165,28 +167,11 @@ public partial class DiyWorkshopView : Control
         };
         row.AddChild(poolPicker);
 
-        // 从当前卡池导入一张真卡，看它的四端投影。
-        // 提升为成员：切换卡池后要能重填，否则列表还停在旧池子的卡上。
-        _loadPicker = new OptionButton { CustomMinimumSize = new Vector2(180, 32) };
-        SvWbTheme.StyleButton(_loadPicker);
-        SvWbTheme.StyleOptionPopup(_loadPicker);
-        FillLoadPicker();
-        _loadPicker.ItemSelected += idx =>
-        {
-            int k = (int)idx;
-            if (k <= 0 || k - 1 >= _activePoolCardList.Count) return;
-            _ctrl.LoadExistingCard(_activePoolCardList[k - 1]);
-            // 换了一张卡：工作台必须按新模型重建。
-            // RefreshEndpoint 现在会复用实例（保住选中态），所以这里先主动弃掉它。
-            if (_blockEditor != null && IsInstanceValid(_blockEditor))
-            {
-                _blockEditor.QueueFree();
-                _blockEditor = null;
-            }
-            RefreshAll();
-            if (_statusLabel != null) _statusLabel.Text = _ctrl.LastStatusMessage;
-        };
-        row.AddChild(_loadPicker);
+        // 从当前卡池导入一张真卡（支持按卡包/职业/类型筛选 + 打字实时搜索）。
+        _loadBtn = new Button { Text = "📂 查找现有卡牌…", CustomMinimumSize = new Vector2(160, 32) };
+        SvWbTheme.StyleButton(_loadBtn);
+        _loadBtn.Pressed += ShowLoadCardModal;
+        row.AddChild(_loadBtn);
 
         var defineBtn = new Button { Text = "➕ 注册词条", CustomMinimumSize = new Vector2(120, 32) };
         SvWbTheme.StyleButton(defineBtn, isPrimary: true, customAccent: SvWbTheme.AccentPurple);
@@ -344,31 +329,14 @@ public partial class DiyWorkshopView : Control
             SizeFlagsVertical = SizeFlags.ExpandFill,
         };
         _chinesePreview.AddThemeFontSizeOverride("normal_font_size", 12);
+        SvWbTheme.EnableCardRefLinks(_chinesePreview, _store);
         pane.AddChild(_chinesePreview);
 
         // 立绘上传（126 专题三）：落盘到目标卡包自己的 cards/ 目录。
         pane.AddChild(BuildArtUploadBar());
 
-        var astTitle = new Label { Text = "AST 规范形" };
-        astTitle.AddThemeFontSizeOverride("font_size", 13);
-        astTitle.AddThemeColorOverride("font_color", SvWbTheme.AccentPurple);
-        pane.AddChild(astTitle);
-
-        // RichTextLabel 才能把 #卡号 渲染成高亮卡名胶囊（179 号文档 C3）。
-        // 裸 Label 只会原样打印 #90011110，玩家完全看不出那是什么卡。
-        _astLabel = new RichTextLabel
-        {
-            BbcodeEnabled = true,
-            // 必须开滚动：带纹章 / 模式分支的卡，AST 有 15~25 行，
-            // FitContent=true 会把整个左栏顶出 720p 屏幕下沿（180 号文档 D10）。
-            FitContent = false,
-            ScrollActive = true,
-            CustomMinimumSize = new Vector2(0, 110),
-            SizeFlagsVertical = Control.SizeFlags.ExpandFill,
-        };
-        _astLabel.AddThemeFontSizeOverride("normal_font_size", 11);
-        _astLabel.AddThemeColorOverride("default_color", SvWbTheme.TextMuted);
-        pane.AddChild(_astLabel);
+        // 已按用户要求移除左侧卡片下方的「AST 规范形」预览区，把空间留给卡面与中文预览。
+        _astLabel = null;
 
         return pane;
     }
@@ -496,17 +464,179 @@ public partial class DiyWorkshopView : Control
     /// </summary>
     private void FillLoadPicker()
     {
-        if (_loadPicker == null || !IsInstanceValid(_loadPicker)) return;
-        _loadPicker.Clear();
-        _loadPicker.AddItem("📂 加载现有卡牌…", 0);
-
         _activePoolCardList = CurrentPoolCards();
-        for (int ci = 0; ci < _activePoolCardList.Count; ci++)
+    }
+
+    private void ShowLoadCardModal()
+    {
+        _activePoolCardList = CurrentPoolCards();
+
+        var backdrop = new ColorRect
         {
-            var cd = _activePoolCardList[ci];
-            string nm = string.IsNullOrWhiteSpace(cd.NameChs) ? (cd.Name ?? "") : cd.NameChs;
-            _loadPicker.AddItem(cd.CardId + " " + nm, ci + 1);
+            Color = new Color(0f, 0f, 0f, 0.62f),
+            MouseFilter = MouseFilterEnum.Stop,
+        };
+        backdrop.SetAnchorsPreset(LayoutPreset.FullRect);
+
+        var panel = new PanelContainer { CustomMinimumSize = new Vector2(740, 560) };
+        var pStyle = new StyleBoxFlat
+        {
+            BgColor = new Color("0F172A"),
+            BorderColor = new Color("D4AF37"),
+            BorderWidthTop = 2, BorderWidthBottom = 2, BorderWidthLeft = 2, BorderWidthRight = 2,
+            CornerRadiusTopLeft = 10, CornerRadiusTopRight = 10, CornerRadiusBottomLeft = 10, CornerRadiusBottomRight = 10,
+            ContentMarginLeft = 14, ContentMarginRight = 14, ContentMarginTop = 12, ContentMarginBottom = 12,
+        };
+        panel.AddThemeStyleboxOverride("panel", pStyle);
+        backdrop.AddChild(panel);
+        SvWbTheme.KeepCentered(this, panel, new Vector2(740, 560));
+
+        var vbox = new VBoxContainer();
+        vbox.AddThemeConstantOverride("separation", 8);
+        panel.AddChild(vbox);
+
+        // 标题行
+        var topRow = new HBoxContainer();
+        var title = new Label { Text = "📂 选择现有卡牌（支持筛选与打字搜索）", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        title.AddThemeFontSizeOverride("font_size", 15);
+        title.AddThemeColorOverride("font_color", new Color("FEF08A"));
+        topRow.AddChild(title);
+        var closeBtn = new Button { Text = "✕", CustomMinimumSize = new Vector2(32, 28) };
+        SvWbTheme.StyleButton(closeBtn);
+        closeBtn.Pressed += () => backdrop.QueueFree();
+        topRow.AddChild(closeBtn);
+        vbox.AddChild(topRow);
+
+        // 筛选行：搜索框 + 卡包 + 职业 + 卡种
+        var filterRow = new HBoxContainer();
+        filterRow.AddThemeConstantOverride("separation", 6);
+
+        var searchEdit = new LineEdit
+        {
+            PlaceholderText = "🔍 输入卡名 / 卡号 / 特征搜索…",
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            CustomMinimumSize = new Vector2(200, 32),
+            ClearButtonEnabled = true,
+        };
+        filterRow.AddChild(searchEdit);
+
+        var packFilter = new OptionButton { CustomMinimumSize = new Vector2(150, 32) };
+        SvWbTheme.StyleButton(packFilter);
+        SvWbTheme.StyleOptionPopup(packFilter);
+        var packIds = new List<string> { "" };
+        packFilter.AddItem("全部卡包", 0);
+        foreach (var (pid, label) in CardGalleryQuery.GetPackOptions(_store, _ctrl.ActivePoolId))
+        {
+            packIds.Add(pid);
+            packFilter.AddItem(label, packIds.Count - 1);
         }
+        filterRow.AddChild(packFilter);
+
+        var clanFilter = new OptionButton { CustomMinimumSize = new Vector2(105, 32) };
+        SvWbTheme.StyleButton(clanFilter);
+        SvWbTheme.StyleOptionPopup(clanFilter);
+        var clanOpts = new List<string> { "" };
+        clanFilter.AddItem("全部职业", 0);
+        foreach (var cn in CardGalleryQuery.GetClanOptions(_store, _ctrl.ActivePoolId))
+        {
+            clanOpts.Add(cn);
+            clanFilter.AddItem(cn, clanOpts.Count - 1);
+        }
+        filterRow.AddChild(clanFilter);
+
+        var kindFilter = new OptionButton { CustomMinimumSize = new Vector2(90, 32) };
+        SvWbTheme.StyleButton(kindFilter);
+        SvWbTheme.StyleOptionPopup(kindFilter);
+        kindFilter.AddItem("全部类型", 0);
+        kindFilter.AddItem("随从", 1);
+        kindFilter.AddItem("法术", 2);
+        kindFilter.AddItem("护符", 3);
+        filterRow.AddChild(kindFilter);
+
+        vbox.AddChild(filterRow);
+
+        var countLbl = new Label { Text = "" };
+        countLbl.AddThemeFontSizeOverride("font_size", 11);
+        countLbl.AddThemeColorOverride("font_color", SvWbTheme.TextMuted);
+        vbox.AddChild(countLbl);
+
+        var list = new ItemList
+        {
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            SizeFlagsVertical = SizeFlags.ExpandFill,
+        };
+        list.AddThemeFontSizeOverride("font_size", 13);
+        vbox.AddChild(list);
+
+        var filtered = new List<ShadowverseFan.KernelV3.Ast.CardDef>();
+
+        void RefreshList()
+        {
+            list.Clear();
+            filtered.Clear();
+            string kw = (searchEdit.Text ?? "").Trim();
+            string selPack = packFilter.Selected >= 0 && packFilter.Selected < packIds.Count ? packIds[packFilter.Selected] : "";
+            string selClan = clanFilter.Selected >= 0 && clanFilter.Selected < clanOpts.Count ? clanOpts[clanFilter.Selected] : "";
+            int selKind = kindFilter.Selected;
+
+            int totalMatched = 0;
+            foreach (var cd in _activePoolCardList)
+            {
+                if (!string.IsNullOrEmpty(selPack) && !string.Equals(cd.PackId, selPack, StringComparison.OrdinalIgnoreCase)) continue;
+                string clanName = cd.Clan.IsValid ? cd.Clan.Name : "中立";
+                if (!string.IsNullOrEmpty(selClan) && !string.Equals(clanName, selClan, StringComparison.OrdinalIgnoreCase)) continue;
+                if (selKind == 1 && cd.Kind != ShadowverseFan.KernelV3.Ast.CardKind.Follower) continue;
+                if (selKind == 2 && cd.Kind != ShadowverseFan.KernelV3.Ast.CardKind.Spell) continue;
+                if (selKind == 3 && cd.Kind != ShadowverseFan.KernelV3.Ast.CardKind.Amulet) continue;
+
+                string nm = string.IsNullOrWhiteSpace(cd.NameChs) ? (cd.Name ?? "") : cd.NameChs;
+                if (!string.IsNullOrEmpty(kw))
+                {
+                    bool hit = nm.Contains(kw, StringComparison.OrdinalIgnoreCase)
+                            || (cd.Name != null && cd.Name.Contains(kw, StringComparison.OrdinalIgnoreCase))
+                            || cd.CardId.ToString().Contains(kw, StringComparison.OrdinalIgnoreCase);
+                    if (!hit) continue;
+                }
+
+                totalMatched++;
+                if (filtered.Count < 300)
+                {
+                    filtered.Add(cd);
+                    string packName = string.IsNullOrEmpty(cd.PackId) ? "" : CardGalleryQuery.FormatPackLabel(_store, cd.PackId);
+                    string tok = cd.IsToken ? " [衍生]" : "";
+                    list.AddItem($"[{cd.BaseCost}费] {nm}{tok}  ({cd.CardId} · {clanName} · {packName})");
+                }
+            }
+            countLbl.Text = totalMatched > 300
+                ? $"共匹配 {totalMatched} 张（仅显示前 300 张，请输入关键词进一步缩小范围）"
+                : $"共匹配 {totalMatched} 张（单击或双击即可载入编辑）";
+        }
+
+        void PickIndex(long idx)
+        {
+            int k = (int)idx;
+            if (k < 0 || k >= filtered.Count) return;
+            _ctrl.LoadExistingCard(filtered[k]);
+            if (_blockEditor != null && IsInstanceValid(_blockEditor))
+            {
+                _blockEditor.QueueFree();
+                _blockEditor = null;
+            }
+            RefreshAll();
+            if (_statusLabel != null) _statusLabel.Text = _ctrl.LastStatusMessage;
+            backdrop.QueueFree();
+        }
+
+        searchEdit.TextChanged += _ => RefreshList();
+        packFilter.ItemSelected += _ => RefreshList();
+        clanFilter.ItemSelected += _ => RefreshList();
+        kindFilter.ItemSelected += _ => RefreshList();
+        list.ItemActivated += PickIndex;
+        list.ItemSelected += PickIndex;
+
+        AddChild(backdrop);
+        RefreshList();
+        searchEdit.GrabFocus();
     }
 
     private void FillPackPicker()
@@ -546,7 +676,7 @@ public partial class DiyWorkshopView : Control
             try { return _store?.Catalog?.TryGetCard(cid); }
             catch { return null; }
         });
-        _astLabel.Text = SvWbTheme.FormatAstWithCardNames(
+        if (_astLabel != null) _astLabel.Text = SvWbTheme.FormatAstWithCardNames(
             _ctrl.GetCanonicalAstText(), cardLookup);
         _statusLabel.Text = _ctrl.LastStatusMessage;
 
@@ -765,6 +895,13 @@ public partial class DiyWorkshopView : Control
         _formLifeSpin = MakeSpin(fm.Life, 0, 99);
         _endpointHost.AddChild(EditRow("生命值", _formLifeSpin));
 
+        _formEvolvedStats = new LineEdit { Text = fm.EvolvedStats?.ToString() ?? "", PlaceholderText = "攻击/生命，留空用卡池默认" };
+        _endpointHost.AddChild(EditRow("进化后身材", _formEvolvedStats));
+        _formSuperEvolvedStats = new LineEdit { Text = fm.SuperEvolvedStats?.ToString() ?? "", PlaceholderText = "攻击/生命，留空用卡池默认" };
+        _endpointHost.AddChild(EditRow("超进化后身材", _formSuperEvolvedStats));
+        _formEvolutionError = new Label { Text = "请输入有效的攻击/生命，例如 0/7，或留空。", Visible = false };
+        _endpointHost.AddChild(_formEvolutionError);
+
         _formKindPicker = new OptionButton { CustomMinimumSize = new Vector2(160, 32) };
         _formKindPicker.AddItem("随从", 0);
         _formKindPicker.AddItem("法术", 1);
@@ -846,6 +983,13 @@ public partial class DiyWorkshopView : Control
         var fm = _ctrl.FormModel;
         if (fm == null) return false;
 
+        var kind = _formKindPicker?.Selected switch { 1 => "Spell", 2 => "Amulet", _ => "Follower" };
+        EvolutionStats? evolved = null, super = null;
+        bool statsValid = kind != "Follower" || (EvolutionStats.TryParseOptional(_formEvolvedStats?.Text, out evolved)
+            && EvolutionStats.TryParseOptional(_formSuperEvolvedStats?.Text, out super));
+        if (_formEvolutionError != null) _formEvolutionError.Visible = !statsValid;
+        if (!statsValid) return false;
+
         // 一个名字写进两个字段：NameChs 是显示名，NameEng 是同值（旧字段，卡名查询用）。
         string nm = _formNameEdit?.Text ?? fm.NameChs;
         fm.NameChs = nm;
@@ -853,7 +997,9 @@ public partial class DiyWorkshopView : Control
         fm.Cost = _formCostSpin != null ? (int)_formCostSpin.Value : fm.Cost;
         fm.Attack = _formAtkSpin != null ? (int)_formAtkSpin.Value : fm.Attack;
         fm.Life = _formLifeSpin != null ? (int)_formLifeSpin.Value : fm.Life;
-        fm.Kind = _formKindPicker?.Selected switch { 1 => "Spell", 2 => "Amulet", _ => "Follower" };
+        fm.Kind = kind;
+        fm.EvolvedStats = evolved;
+        fm.SuperEvolvedStats = super;
         if (_formClanPicker != null && _formClanPicker.ItemCount > 0)
             fm.Clan = _formClanPicker.GetItemText(_formClanPicker.Selected);
 
@@ -878,9 +1024,12 @@ public partial class DiyWorkshopView : Control
             return;
         }
 
+        var errors = _ctrl.BlockModel.ProjectionErrors;
         var hint = new Label
         {
-            Text = "五彩积木树。事件帽下可增删动作块 —— 改完点下方【立即编译并同步四端】。",
+            Text = errors.Count == 0
+                ? "事件帽下可增删动作块。"
+                : "此卡的部分条件或数值需要在 PyAST 中编辑。\n" + string.Join("\n", errors.Distinct()),
             AutowrapMode = TextServer.AutowrapMode.WordSmart,
         };
         hint.AddThemeFontSizeOverride("font_size", 11);
@@ -891,7 +1040,7 @@ public partial class DiyWorkshopView : Control
         // 先绑控制器再 Build：三栏工作台的调色盘、全树增删改、
         // 孔位镶嵌器全部要经控制器落盘并重编译。
         tree.BindController(_ctrl);
-        tree.Build(_ctrl.BlockModel, _store.CardPrinter, editable: true);
+        tree.Build(_ctrl.BlockModel, _store.CardPrinter, editable: errors.Count == 0);
         _blockEditor = tree;
         _endpointHost.AddChild(tree);
     }
@@ -992,8 +1141,11 @@ public partial class DiyWorkshopView : Control
             Cost = spec.Cost,
             Attack = spec.Attack,
             Life = spec.Life,
+            EvolvedStats = spec.EvolvedStats, SuperEvolvedStats = spec.SuperEvolvedStats,
             Clan = spec.Clan,
             Traits = SplitList(_engTraitsEdit?.Text),
+            IsToken = spec.IsToken,
+            Rarity = spec.Rarity,
             EngText = _engTextEdit?.Text ?? spec.EngText,
         };
 

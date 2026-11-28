@@ -32,6 +32,17 @@ public static class AuthoritativeNames
     /// <summary>卡号 -> 简中名。</summary>
     public static IReadOnlyDictionary<int, string> Zh { get { Ensure(); return _zh; } }
 
+    /// <summary>动态登记卡包中加载的中文卡名（覆盖一代卡包与自定义 DIY 卡包，避免打印成“同名卡牌”）。</summary>
+    public static void RegisterChinese(int cardId, string zhName)
+    {
+        if (cardId <= 0 || string.IsNullOrWhiteSpace(zhName)) return;
+        Ensure();
+        lock (_lock)
+        {
+            if (!_zh.ContainsKey(cardId)) _zh[cardId] = zhName.Trim();
+        }
+    }
+
     private static readonly Dictionary<string, int> _enToId = new(StringComparer.OrdinalIgnoreCase);
 
     private static void Ensure()

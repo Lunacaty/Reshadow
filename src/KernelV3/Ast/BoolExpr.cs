@@ -114,6 +114,24 @@ public sealed class HasKeywordExpr : BoolExpr
     public TargetSpec? Of { get; init; }
 }
 
+/// <summary>本次关键词变更事件使主体实际获得了指定关键词。</summary>
+public sealed class GainedKeywordExpr : BoolExpr
+{
+    public Core.SymbolId<Core.KeywordTag> Keyword { get; init; }
+}
+
+/// <summary>卡牌当前的定义包含至少一个激奏档位。</summary>
+public sealed class HasAccelerateExpr : BoolExpr
+{
+    public TargetSpec? Of { get; init; }
+}
+
+/// <summary>卡牌当前的定义印有入场曲。</summary>
+public sealed class HasFanfareExpr : BoolExpr
+{
+    public TargetSpec? Of { get; init; }
+}
+
 /// <summary>实体处于某状态。</summary>
 public sealed class HasStateExpr : BoolExpr
 {
@@ -172,6 +190,13 @@ public sealed class NotSameEntityExpr : BoolExpr
     public TargetSpec? Of { get; init; }
 }
 
+/// <summary>目标是否为某个槽位中的同一实体。</summary>
+public sealed class SameEntityExpr : BoolExpr
+{
+    public string Slot { get; init; } = TargetSpec.SlotSelected;
+    public TargetSpec? Of { get; init; }
+}
+
 /// <summary>本次效果的上一条动作是否影响了某实体（"it" 的存在性检查）。</summary>
 public sealed class IsPreviousExpr : BoolExpr
 {
@@ -196,5 +221,12 @@ public sealed class HasCardNameExpr : BoolExpr
 public sealed class HasPackExpr : BoolExpr
 {
     public string PackId { get; init; } = "";
+    public TargetSpec Of { get; init; }
+}
+
+/// <summary>实体与目标槽位中的参考卡至少共享一个兵种（例如「与舍弃卡同类型」）。</summary>
+public sealed class SharesTraitExpr : BoolExpr
+{
+    public TargetSpec Reference { get; init; }
     public TargetSpec Of { get; init; }
 }

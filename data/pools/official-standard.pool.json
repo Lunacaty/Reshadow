@@ -2,8 +2,17 @@
   "pool_id": "standard",
   "name": "官方标准卡池",
   "enabled_packs": [
-    "official-sv",
-    "testset-v2"
+    "sv2-10",
+    "sv2-basic",
+    "sv2-01",
+    "sv2-02",
+    "sv2-03",
+    "sv2-04",
+    "sv2-05",
+    "sv2-06",
+    "sv2-07",
+    "sv2-08",
+    "sv2-09"
   ],
   "pool_clans": [],
   "leader_counters": [],

@@ -105,15 +105,17 @@ public partial class AstCodeEdit : CodeEdit
     {
         if (_autoAnnotating || !AutoAnnotateCardNames || CardSource == null) return;
         string text = Text;
-        if (string.IsNullOrEmpty(text) || text.IndexOf((char)35) < 0) return;
+        if (string.IsNullOrEmpty(text)) return;
+        if (text.IndexOf((char)35) < 0 && !text.Contains("BaseCardId") && !text.Contains("base_card_id") && !text.Contains("original card ID"))
+            return;
 
         var map = new System.Collections.Generic.Dictionary<int, string>();
         foreach (var c in CardSource())
             if (c.Id > 0 && !string.IsNullOrWhiteSpace(c.Zh)) map[c.Id] = c.Zh;
         if (map.Count == 0) return;
 
-        // 只匹配「#数字」且后面**没有**紧跟《…》的位置。
-        var rx = new Regex(@"#(\d+)(?!\s*《)");
+        // 匹配「#数字」或「prop:BaseCardId / base_card_id / original card ID =/==/!= 数字」且后面没有紧跟《…》的位置。
+        var rx = new Regex(@"(?:#|(?:prop:BaseCardId|base_card_id|original card ID)\s*(?:==|!=|=)\s*)(\d+)(?!\s*《)");
         var sb = new System.Text.StringBuilder(text.Length + 64);
         int last = 0;
         bool changed = false;
@@ -258,11 +260,14 @@ public partial class AstCodeEdit : CodeEdit
         "fanfare:", "last_words:", "evolve:", "super_evolve:", "strike:", "clash:",
         "engage:", "aura:", "turn_start:", "turn_end:", "on_enter", "on_leave",
         "on_destroy", "on_summon", "on_draw", "on_discard", "on_damaged",
-        "deal", "draw", "restore", "summon", "add_to_hand", "destroy", "banish",
-        "discard", "buff", "set_stats", "grant_keyword", "counter", "select",
-        "transform", "move", "where", "modes", "option", "if", "else",
+        "deal", "draw", "restore", "adjust_life", "summon", "add_to_hand", "destroy", "banish",
+        "discard", "buff", "set_stats", "grant_keyword", "grant_trait", "replace_trait", "affiliation", "lose_this_ability", "counter", "select",
+        "transform", "move", "trigger_last_words", "where", "modes", "option", "if", "else",
         "$self", "$selected", "$created", "$trigger", "$opposing", "$choose1",
         "ctr:", "prop:", "sum:", "split:", "trait:",
+        "RandomDistinctCost", "BoardSpace", "destroy_instead_of_banish",
+        "on_necromancy", "on_spend_pp", "on_spend_ep", "on_accelerate", "on_crystallize", "on_enhance", "on_deck_to_hand",
+        "event_amount", "event_secondary_amount", "spend_necromancy", "pay_pp", "pay_ep", "reset_attack",
     };
 
     private void ApplySelectedCard(int idx)
@@ -351,11 +356,11 @@ public partial class AstCodeEdit : CodeEdit
         // 动作动词
         foreach (var act in new[]
         {
-            "deal", "draw", "restore", "summon", "add_to_hand", "destroy", "banish",
-            "discard", "bounce", "buff", "set_stats", "grant_keyword", "discover",
+            "deal", "draw", "restore", "adjust_life", "summon", "add_to_hand", "destroy", "banish",
+            "discard", "bounce", "buff", "set_stats", "grant_keyword", "grant_trait", "replace_trait", "affiliation", "lose_this_ability", "discover",
             "reanimate", "gain_crest", "if", "elif", "else", "repeat", "for_each",
             "modes", "option", "pay", "where", "counter", "select", "transform",
-            "evolve", "invoke_ability", "grant_ability", "move",
+            "evolve", "invoke_ability", "trigger_last_words", "grant_ability", "move",
         })
             hl.AddKeywordColor(act, new Color("C084FC"));
 
@@ -398,9 +403,9 @@ public sealed partial class GradientAstHighlighter : SyntaxHighlighter
         @"|(?<card>#\d+\b)" +
         @"|(?<slot>\$[a-zA-Z0-9_]+|\b(?:ctr|prop|sum|split|trait|clan):[a-zA-Z0-9_\u4e00-\u9fa5]+)" +
         @"|(?<trig>\b(?:fanfare|last_words|evolve|super_evolve|strike|clash|engage|aura|turn_start|turn_end|crest|faith|accelerate|crystallize|on_\w+|Fanfare|Last\s+Words|Evolve|Super-Evolve|Strike|Clash|Engage|Activate|Countdown|Necromancy|Earth\s+Rite|Combo|Rally|Overflow|Wrath|Spellboost|Skybound\s+Art|Super\s+Skybound\s+Art|Enhance|Fuse|Reanimate|Invoke)\b:?)" +
-        @"|(?<act>\b(?:card|deck_mod|keywords|deal|draw|restore|summon|add_to_hand|destroy|banish|discard|bounce|buff|set_stats|grant_keyword|remove_keyword|discover|reanimate|gain_crest|if|elif|else|repeat|for_each|modes|option|pay|where|counter|select|transform|invoke_ability|grant_ability|move|give|gain|damage|life|leader|followers?|amulets?|spells?|cards?)\b)" +
+        @"|(?<act>\b(?:card|deck_mod|keywords|deal|draw|restore|adjust_life|summon|add_to_hand|destroy|banish|discard|bounce|buff|set_stats|grant_keyword|remove_keyword|grant_trait|replace_trait|affiliation|lose_this_ability|discover|reanimate|gain_crest|if|elif|else|repeat|for_each|modes|option|pay|where|counter|select|transform|invoke_ability|trigger_last_words|grant_ability|move|give|gain|damage|life|leader|followers?|amulets?|spells?|cards?)\b)" +
         @"|(?<kw>\b(?:ward|rush|storm|bane|drain|ambush|intimidate|barrier|ignores_ward|free_evolve|free_super_evolve|immune_\w+|cannot_\w+|Ward|Rush|Storm|Bane|Drain|Ambush|Aura|Intimidate|Barrier)\b)" +
-        @"|(?<tgt>\b(?:self|opponent|any|board|hand|deck|cemetery|banished|crest_area|ex_area|All|Choose|Random|First|Last|Distinct|Follower|Spell|Amulet|Crest|Faith|Leader|ThisTurn|Permanent|UntilEndOfOpponentTurn)\b)" +
+        @"|(?<tgt>\b(?:self|opponent|any|board|hand|deck|cemetery|banished|crest_area|ex_area|All|Choose|Random|RandomDistinctCost|First|Last|Distinct|Follower|Spell|Amulet|Crest|Faith|Leader|ThisTurn|Permanent|UntilEndOfOpponentTurn)\b)" +
         @"|(?<num>[+-]?\d+(?:/[+-]?\d+)?)",
         RegexOptions.Compiled | RegexOptions.Multiline);
 

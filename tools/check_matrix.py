@@ -1,14 +1,7 @@
 # -*- coding: utf-8 -*-
-"""AST 支持矩阵校验。
+"""检查 VM、PyAST 和积木的节点分派与高风险字段。
 
-背景：四端（英文/脚本/积木/表单）× 三向（正向编译/反向反编译/打印）＝ 12 个落点。
-90/91/92 三轮文档审查都抓到同一类问题：加了 A 端忘了 B 端。
-靠人脑记 12 个落点必然漏，所以把「哪个节点/字段必须在哪个方法里出现」写成表，用脚本校验。
-
-三类检查：
-  A. 节点覆盖：EffectNode 的每个子类，必须在各端的派发方法里出现
-  B. 字段往返：反复漏过的字段，必须在各端各方向出现
-  C. 分支顺序：特判必须排在通用分支之前（否则写了也走不到）
+行为与完整往返由 C# 回归测试验证。
 """
 import io
 import re
@@ -18,9 +11,10 @@ ROOT = 'src/KernelV3'
 
 FILES = {
     'block': ROOT + '/Diy/DiyBlockModel.cs',
-    'script': ROOT + '/Diy/ReshadowScriptCompiler.cs',
+    'parse': ROOT + '/Lang/AstCanonicalParser.cs',
     'form': ROOT + '/Diy/DiyFormModel.cs',
-    'print': ROOT + '/Lang/AstEnglishPrinter.cs',
+    'print': ROOT + '/Lang/AstCanonicalPrinter.cs',
+    'vm': ROOT + '/Vm/CardVm.Nodes.cs',
 }
 
 SRC = {k: io.open(v, encoding='utf-8').read() for k, v in FILES.items()}
@@ -201,88 +195,75 @@ def order(file_key, method, first, then, why, nth=0):
 nodes = sorted(set(re.findall(r'public sealed class (\w+Node) : EffectNode',
                               io.open(ROOT + '/Ast/EffectNode.cs', encoding='utf-8').read())))
 
-# 宏节点（MacroNode）由专门的 MacroExecutor 处理，四端 DIY 不支持它 ——
-# 它不是「漏了」，而是「明确不在范围内」。排除要写明理由，
-# 否则排除表会变成藏污纳垢的地方。
-NOT_IN_DIY = {'MacroNode'}
-nodes = [n for n in nodes if n not in NOT_IN_DIY]
-
-NODE_DISPATCH = {
-    'block': ('CompileStack', 'Stack'),
-    'print': ('PrintNode',),
-    'script': ('PrintNode',),
-}
-
 for n in nodes:
-    for fk, methods in NODE_DISPATCH.items():
-        for m in methods:
-            requires(fk, m, n, '节点 %s 未在 %s::%s 处理' % (n, fk, m))
+    requires('vm', 'ExecNode', n, '运行期必须能分派每个节点')
+    requires('print', 'PrintNode', n, 'PyAST 必须能打印每个节点')
+    if n != 'MacroNode':
+        requires('block', 'CompileStack', n, '积木必须能编译该动作')
+        requires('block', 'StackRaw', n, '积木必须能反编译该动作')
 
 # ---------------- B. 字段往返 ----------------
 requires('block', 'CompileStack', 'CardIdOf', 'SpawnCard 的 CardId 必须由卡名解析')
 requires('block', 'CompileStack', 'CrestDef', '纹章节点必须内嵌子卡定义')
 requires('block', 'CompileStack', 'ZoneRef.CrestArea', '纹章落点是纹章区，不是战场')
-requires('block', 'Stack', 'sp.CardId', '积木反编译要存卡号兜底')
+requires('block', 'StackRaw', 'sp.CardId', '积木反编译要存卡号兜底')
 
 requires('block', 'CompileStack', 'IsExactCopy', '复制体必须区分 exact')
-requires('block', 'Stack', 'CopyOfTarget', '积木反编译要识别复制体')
-order('block', 'Stack', 'CopyOfTarget', 'act_summon',
+requires('block', 'StackRaw', 'CopyOfTarget', '积木反编译要识别复制体')
+order('block', 'StackRaw', 'CopyOfTarget', 'act_summon',
       '复制体分支必须排在通用召唤之前，否则永远走不到')
-requires('script', 'PrintNode', 'CopyOfTarget', '脚本打印要识别复制体')
-requires('script', 'ParseCopyCard', 'IsExactCopy', '脚本解析要还原 exact')
+requires('print', 'FormatSpawnCard', 'CopyOfTarget', '脚本打印要识别复制体')
+requires('parse', 'ParseCopySpawn', 'IsExactCopy', '脚本解析要还原 exact')
 
 requires('block', 'CompileStack', 'GrantAbilityNode', '积木编译要处理实体授予能力')
-requires('block', 'Stack', 'GrantAbilityNode', '积木反编译要处理实体授予能力')
-requires('script', 'PrintNode', 'GrantAbilityNode', '脚本打印要处理实体授予能力')
-requires('script', 'ParseGrantEntityAbility', 'GrantAbilityNode', '脚本解析要产出实体授予能力')
+requires('block', 'StackRaw', 'GrantAbilityNode', '积木反编译要处理实体授予能力')
+requires('print', 'PrintNode', 'GrantAbilityNode', '脚本打印要处理实体授予能力')
+requires('parse', 'ParseGrantAbility', 'GrantAbilityNode', '脚本解析要产出实体授予能力')
 
 requires('block', 'CompileStack', 'InvokeAbilityNode', '积木编译要处理复刻能力')
-requires('block', 'Stack', 'InvokeAbilityNode', '积木反编译要处理复刻能力')
-requires('script', 'PrintNode', 'InvokeAbilityNode', '脚本打印要处理复刻能力')
-requires('script', 'PrintNode', 'ia.Target', 'Invoke 的 Target 必须打印')
-requires('script', 'ParseInvoke', 'Target = tgt', 'Invoke 的 Target 必须解析')
+requires('block', 'StackRaw', 'InvokeAbilityNode', '积木反编译要处理复刻能力')
+requires('print', 'PrintNode', 'InvokeAbilityNode', '脚本打印要处理复刻能力')
+requires('print', 'PrintNode', 'ia.Target', 'Invoke 的 Target 必须打印')
+requires('parse', 'ParseInvoke', 'Target = ParseTarget()', 'Invoke 的 Target 必须解析')
 
 requires('block', 'CompileStack', 'ReanimateHelper', '亡者召还必须用唯一标准构造')
-requires('block', 'Stack', 'ReanimateHelper', '亡者召还反编译要取费用上限')
-requires('script', 'PrintNode', 'ReanimateHelper', '脚本打印要用费用上限而不是 Count')
-requires('script', 'ParseReanimate', 'ReanimateHelper', '脚本解析要用唯一标准构造')
-requires('form', 'RowToNode', 'ReanimateHelper', '表单也必须用唯一标准构造')
+requires('block', 'StackRaw', 'ReanimateHelper', '亡者召还反编译要取费用上限')
+requires('print', 'FormatSpawnCard', 'ReanimateHelper', '脚本打印要用费用上限而不是 Count')
+requires('parse', 'ParseReanimate', 'ReanimateHelper', '脚本解析要用唯一标准构造')
 
 requires('block', 'CompileStack', 'ParseDuration', '积木编译要还原 Duration')
-requires('block', 'Stack', 'Duration', '积木反编译要保存 Duration')
-requires('script', 'PrintNode', 'DurArg', '脚本打印要输出 Duration')
-requires('script', 'ParseBuff', 'TryParseDur', 'buff 要读 Duration')
-requires('script', 'ParseSetStats', 'TryParseDur', 'set_stats 要读 Duration')
-requires('script', 'ParseGrantKw', 'TryParseDur', 'grant_kw 要读 Duration')
+requires('block', 'StackRaw', 'Duration', '积木反编译要保存 Duration')
+requires('print', 'PrintNode', 'DurSuffix', '脚本打印要输出 Duration')
+requires('parse', 'ParseStats', 'TryDur', 'buff 要读 Duration')
+requires('parse', 'ParseGrantKeyword', 'TryDur', 'grant_kw 要读 Duration')
 
 requires('block', 'CompileHat', 'SecondaryEvent', '并列事件是运行期判定依据')
 requires('block', 'Hat', 'SecondaryEvent', '积木反编译要保存并列事件')
-requires('script', 'ParseOnBlock', 'SecondaryEvent', '脚本解析要还原并列事件')
-requires('script', 'PrintAbility', 'SecondaryEvent', '脚本打印要输出并列事件')
+requires('block', 'CompileHat', 'SecondaryFilter', '积木必须还原事件目标过滤')
+requires('block', 'Hat', 'ab.Trigger.SecondaryFilter', '积木必须保存事件目标过滤')
+requires('parse', 'ParseTriggerHeader', 'SecondaryFilter', 'PyAST 必须解析事件目标过滤')
+requires('print', 'FormatTriggerHeader', 'SecondaryFilter', 'PyAST 必须输出事件目标过滤')
+requires('parse', 'ParseTriggerHeader', 'SecondaryEvent', '脚本解析要还原并列事件')
+requires('print', 'FormatTriggerHeader', 'SecondaryEvent', '脚本打印要输出并列事件')
 requires('block', 'CompileHat', 'MaxTriggersPerTurn', '每回合次数上限必须还原')
 requires('block', 'Hat', 'MaxTriggersPerTurn', '积木反编译要保存次数上限')
-requires('script', 'ParseOnBlock', 'MaxTriggersPerTurn', '脚本解析要还原次数上限')
-requires('script', 'PrintAbility', 'MaxTriggersPerTurn', '脚本打印要输出次数上限')
+requires('parse', 'ParseTriggerHeader', 'MaxTriggersPerTurn', '脚本解析要还原次数上限')
+requires('print', 'FormatTriggerHeader', 'MaxTriggersPerTurn', '脚本打印要输出次数上限')
 
 requires('block', 'CompileHat', 'Label', '代价的种类必须写回 Label')
 requires('block', 'Hat', 'Label', '积木反编译要读 Label')
-requires('script', 'PrintCost', 'Label', '脚本打印要输出 Label')
-requires('script', 'ParseCostSpec', 'Label', '脚本解析要写回 Label')
-requires('form', 'Cost', 'Label', '表单代价必须填 Label')
+requires('print', 'FormatTriggerHeader', 'Label', '脚本打印要输出 Label')
+requires('parse', 'BuildCost', 'Label', '脚本解析要写回 Label')
 
 requires('block', 'CompileCond', 'CompileTarget(b.Target)', '布尔条件的 Of 必须还原')
 requires('block', 'Cond', 'hs.Of', '布尔条件反编译要保存 Of')
-requires('script', 'PrintBoolExpr', 'has_state', '脚本要打印状态条件的 Of')
+requires('print', 'PrintB', 'OfSuffix(hs.Of)', '脚本要打印状态条件的 Of')
 
 requires('block', 'CompileTarget', 'Sort', '目标筛选的排序必须还原')
 requires('block', 'Target', 'Sort', '目标筛选反编译要保存排序')
-requires('script', 'ParseTargetArgsCore', 'Sort', '脚本解析要还原排序')
-requires('script', 'PrintTargetArgs', 'Sort', '脚本打印要输出排序')
+requires('parse', 'ParseTarget', 'WithSort', '脚本解析要还原排序')
+requires('print', 'PrintT', 'Sort', '脚本打印要输出排序')
 
-requires('form', 'RowToNode', 'CardIdOf', '表单召唤/变身必须填卡号')
-requires('form', 'RowToNode', 'ZoneRef.CrestArea', '表单纹章落点是纹章区')
-requires('form', 'RowToNode', 'IntoCardId', '表单变身必须填目标卡号')
-requires('form', 'FormAbilityToDef', 'CtrGe', '门槛必须生成同源条件')
 requires('form', 'TryCardDefToForm', 'HasFuse', '含融合声明的卡必须显式拒绝')
 
 # ---------------- D. 重复分派（同一个 opcode 在同一 switch 里出现两次） ----------------
@@ -320,7 +301,7 @@ def switch_blocks(src):
     return out
 
 
-SWITCH_FILES = ('block', 'script', 'form')
+SWITCH_FILES = ('block', 'parse', 'form')
 for fk in SWITCH_FILES:
     for pos, block in switch_blocks(SRC[fk]):
         ops = re.findall(r'"([a-z_0-9]{3,})"(?:\s+or\s+"([^"]+)")?\s*=>', block)

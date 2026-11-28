@@ -41,7 +41,7 @@ public sealed class Lexicon
         // 这类报错看起来像「卡池没定义关键词」，实际上 Schema 里全都有，
         // 只是两个表各管各的、从没同步过。
         foreach (var k in Schema.Keywords.All) _keywords.Add(k.Name);
-        foreach (var t in Schema.Traits.All) _traits.Add(t.Name);
+        foreach (var t in Schema.Traits.All) AddTrait(t.Name);
         foreach (var c in Schema.Clans.All) _clans.Add(c.Name);
     }
 
@@ -49,6 +49,7 @@ public sealed class Lexicon
     private readonly Dictionary<string, int> _cardIds = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _keywords = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _traits = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _traitAliases = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _clans = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>所有卡名按长度降序，用于最长前缀匹配。</summary>
@@ -59,7 +60,9 @@ public sealed class Lexicon
 
     public SymbolId<CounterTag> Counter(string name) => Schema.Counter(name);
     public SymbolId<KeywordTag> Keyword(string name) => Schema.Keyword(name);
-    public SymbolId<TraitTag> Trait(string name) => Schema.Trait(name);
+    public SymbolId<TraitTag> Trait(string name)
+        => Schema.Trait(name != null && _traitAliases.TryGetValue(name.Trim(), out var canonical)
+            ? canonical : name);
     public SymbolId<ClanTag> Clan(string name) => Schema.Clan(name);
     public SymbolId<MacroTag> Macro(string name) => Schema.Macro(name);
 
@@ -80,7 +83,39 @@ public sealed class Lexicon
         => _cardNamesById.TryGetValue(cardId, out name);
 
     public void AddKeyword(string kw) { if (!string.IsNullOrWhiteSpace(kw)) _keywords.Add(kw.Trim()); }
-    public void AddTrait(string tr) { if (!string.IsNullOrWhiteSpace(tr)) _traits.Add(tr.Trim()); }
+    public void AddTrait(string tr)
+    {
+        if (string.IsNullOrWhiteSpace(tr)) return;
+        tr = tr.Trim();
+        _traits.Add(tr);
+        var english = OfficialTraitEnglish(tr);
+        if (english != null)
+        {
+            _traits.Add(english);
+            _traitAliases[english] = tr;
+        }
+    }
+
+    internal static string OfficialTraitEnglish(string name) => name switch
+    {
+        "士兵" => "Officer",
+        "鲁米那斯" => "Luminous",
+        "雷维翁" => "Levin",
+        "妖精" => "Pixie",
+        "亡者" => "Departed",
+        "土之印" => "Earth Sigil",
+        "玛纳利亚" => "Mysteria",
+        "巨像" => "Golem",
+        "式神" => "Shikigami",
+        "创造物" => "Artifact",
+        "人偶" => "Puppetry",
+        "海洋" => "Marine",
+        "财宝" => "Loot",
+        "侵蚀者" => "Encroacher",
+        "安纳提玛" => "Anathema",
+        "证据" => "Clue",
+        _ => null,
+    };
     public void AddClan(string cl) { if (!string.IsNullOrWhiteSpace(cl)) _clans.Add(cl.Trim()); }
 
     /// <summary>构建最长匹配表（加完所有词后调用一次）。</summary>

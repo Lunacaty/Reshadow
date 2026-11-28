@@ -26,7 +26,7 @@ public enum MatchPhase
     Finished,
 }
 
-public sealed class MatchRunner
+public sealed partial class MatchRunner
 {
     /// <summary>主战者卡 ID 偏移量，避免与真实卡冲突。</summary>
     public const int LeaderCardIdBase = 990000;
@@ -38,6 +38,7 @@ public sealed class MatchRunner
 
     /// <summary>发动前预选会话；null 表示不在预选中。</summary>
     private PreActionSession _preAction;
+    private int _preActionChoiceId = int.MinValue;
     private readonly CombatResolver _combat;
 
     public MatchRunner(BattleState state, GameSchema schema = null)
@@ -47,12 +48,27 @@ public sealed class MatchRunner
         _turns = new TurnRunner(_state, _schema);
         _combat = new CombatResolver(_state, _schema);
         _vm = new CardVm(_state);
-        CardVm.Schema = _schema;
     }
 
     public MatchPhase Phase { get; private set; } = MatchPhase.NotStarted;
+
+    /// <summary>
+    /// 在主阶段空闲克隆状态上附着全新的 MatchRunner（同步复制本回合已消耗的触发限次计数）。
+    /// 严禁在 sourceRunner.IsWaitingForInput 为真时调用。
+    /// </summary>
+    public static MatchRunner AttachPlaying(BattleState clonedState, MatchRunner sourceRunner = null)
+    {
+        if (sourceRunner != null && sourceRunner.IsWaitingForInput)
+            throw new InvalidOperationException("禁止在存在未决选择（IsWaitingForInput）的挂起态附着克隆运行器。");
+        var runner = new MatchRunner(clonedState) { Phase = MatchPhase.Playing };
+        if (sourceRunner != null)
+            runner._vm.CopyIdleStateFrom(sourceRunner._vm);
+        else
+            runner._vm.CurrentTurnOwner = clonedState.ActivePlayer;
+        return runner;
+    }
     public int ActivePlayer => _state.ActivePlayer;
-    public int TurnNumber => _state.TurnNumber;
+    public int TurnNumber => _state.PlayerTurnNumber(_state.ActivePlayer);
 
     /// <summary>胜负：0/1 胜方，-1 未结束，-2 平局。</summary>
     public int Winner() => _turns.Winner();
@@ -78,6 +94,8 @@ public sealed class MatchRunner
         Packs.ConstructedDeck deck0, Packs.EffectiveDeckProfile prof0,
         Packs.ConstructedDeck deck1, Packs.EffectiveDeckProfile prof1)
     {
+        if (firstPlayer is not (0 or 1))
+            throw new ArgumentOutOfRangeException(nameof(firstPlayer));
         if (deck0 == null || deck1 == null)
             throw new ArgumentNullException("构筑不能为空");
         if (prof0 == null || prof1 == null)
@@ -86,6 +104,10 @@ public sealed class MatchRunner
             throw new InvalidOperationException("玩家 0 构筑不合法：" + string.Join("; ", prof0.Errors));
         if (!prof1.IsValid)
             throw new InvalidOperationException("玩家 1 构筑不合法：" + string.Join("; ", prof1.Errors));
+
+        _state.FirstPlayer = firstPlayer;
+        _state.ActivePlayer = firstPlayer;
+        _state.ResetTurnProgress();
 
         // 内置衍生卡必须先就位，否则效果召唤 Fairy / 神器会造出 Def == null 的空壳。
         _state.RegisterBuiltinTokens();
@@ -106,9 +128,6 @@ public sealed class MatchRunner
         _state.DrawCards(0, Math.Max(0, prof0.StartingHandSize));
         _state.DrawCards(1, Math.Max(0, prof1.StartingHandSize));
 
-        _state.ActivePlayer = firstPlayer;
-        _state.FirstPlayer = firstPlayer;
-        _state.TurnNumber = 0;
         Phase = MatchPhase.Mulligan;
 
         _state.EmitEvent(new VmEvent { Kind = CoreEvent.BattleStart });
@@ -122,7 +141,8 @@ public sealed class MatchRunner
         _state.WriteCounter(playerId, schema.Counter("pp"), 0);
         _state.WriteCounter(playerId, schema.Counter("max_pp"), rules.InitialMaxPp);
         int targetEp = Math.Max(0, rules.InitialEp(playerId, _state.FirstPlayer) + prof.InitialEpBonus);
-        int targetSep = Math.Max(0, rules.InitialSep(playerId, _state.FirstPlayer) + prof.InitialSepBonus);
+        int targetSep = rules.SuperEvolutionEnabled
+            ? Math.Max(0, rules.InitialSep(playerId, _state.FirstPlayer) + prof.InitialSepBonus) : 0;
 
         // 先拓宽上限再写：WriteCounter 会按 CounterLimits 钳制，
         // 而 BattleState 构造时把 ep/sep 上限设成了 MaxEpCap(=2)。
@@ -181,7 +201,7 @@ public sealed class MatchRunner
         _state.Pool ??= view;
         foreach (var c in pool.AllCards.Values) _state.RegisterCard(c);
 
-        CardVm.DeckDefs = pool.DeckDefs;
+        _state.DeckDefs = pool.DeckDefs ?? _state.DeckDefs;
         // 转发给 StartWithProfiles：两个入口共用同一条开局路径才不会漂移。
         StartWithProfiles(firstPlayer, deck0, prof0, deck1, prof1);
     }
@@ -191,6 +211,10 @@ public sealed class MatchRunner
     {
         if (firstPlayer is not (0 or 1))
             throw new ArgumentOutOfRangeException(nameof(firstPlayer));
+
+        _state.FirstPlayer = firstPlayer;
+        _state.ActivePlayer = firstPlayer;
+        _state.ResetTurnProgress();
 
         // 内置衍生卡必须先就位：效果召唤 Fairy / 神器、换 Apocalypse 牌库、
         // 生成土之印与线索护符都要读 CardDef，缺一个就会造出 Def == null 的空壳。
@@ -216,9 +240,6 @@ public sealed class MatchRunner
         _state.DrawCards(0, _state.Rules.StartingHandSize);
         _state.DrawCards(1, _state.Rules.StartingHandSize);
 
-        _state.ActivePlayer = firstPlayer;
-        _state.FirstPlayer = firstPlayer;
-        _state.TurnNumber = 0;
         Phase = MatchPhase.Mulligan;
 
         // 对局开始事件。「At the start of the match」类能力靠它。
@@ -301,7 +322,7 @@ public sealed class MatchRunner
             // CardVm.FlushNextTrigger 会直接扫双方 Leader 承载的计数器能力，
             // 因此玩家空场时这些规则同样生效。
             foreach (var ab in ctrDef.RulesAbilities ?? Array.Empty<Ast.AbilityDef>())
-                if (ab != null) _state.GrantCounterAbility(playerId, key, ab);
+                if (ab != null) _state.GrantPoolCounterRule(playerId, key, ab);
         }
     }
 
@@ -345,6 +366,20 @@ public sealed class MatchRunner
         }
         if (back.Count == 0) return;
 
+        // 若牌库张数不足换牌数，先洗回再抽，避免手牌被换空。
+        if (p.Deck.Count < back.Count)
+        {
+            foreach (var e in back)
+            {
+                e.Zone = ZoneRef.Deck;
+                e.EntrySerial++;
+                p.Deck.Add(e);
+            }
+            ShuffleDeck(playerId);
+            _state.DrawCards(playerId, back.Count);
+            return;
+        }
+
         _state.DrawCards(playerId, back.Count);
 
         foreach (var e in back)
@@ -369,7 +404,7 @@ public sealed class MatchRunner
     // ---------------------------------------------------------------- 对局循环
 
     /// <summary>
-    /// 结束当前回合，交给对手。
+    /// 结算当前回合结束后，开启额外回合或交给对手。
     ///
     /// 关键：回合末能力可能弹出手选目标（TurnEnd 挂起）。此时**绝不能**
     /// 同步往下开对手回合 —— 那会在玩家的选择还没消解时就把 ActivePlayer
@@ -388,7 +423,7 @@ public sealed class MatchRunner
         _vm.EnqueueContinuation(() =>
         {
             if (CheckFinished()) return;
-            _turns.StartTurn(1 - cur, _vm);
+            _turns.StartNextTurn(_vm);
         });
         DrainVm();
         CheckFinished();
@@ -476,8 +511,8 @@ public sealed class MatchRunner
         // 发动前预选：答案交给会话，卡还没上场、VM 还没开始跑。
         if (_preAction != null)
         {
-            SubmitPreActionChoice(selectedIds);
-            return !CheckFinished();
+            if (_preAction.CurrentPrompt?.ChoiceId != choiceId) return false;
+            return SubmitPreActionChoice(selectedIds) && !CheckFinished();
         }
 
         if (_vm.Pending == null || _vm.Pending.ChoiceId != choiceId) return false;
@@ -501,8 +536,21 @@ public sealed class MatchRunner
         // 也会进入瞄准预选，选完目标才因费用不足打不出。
         if (!_turns.CanPlayCard(_state.ActivePlayer, card, out _)) return false;
 
-        // 发动前预选：先问目标/模式，问完才真正出牌。
-        if (!TryStartPreAction(PlayerActionKind.PlayCard, card)) return false;
+        var variants = _turns.LegalPlayVariants(_state.ActivePlayer, card);
+        if (variants is { Count: > 0 })
+        {
+            _preAction = new PreActionSession
+            {
+                ActionKind = PlayerActionKind.PlayCard, PlayerId = card.PlayerId, Subject = card, AwaitingPlayVariant = true,
+                CurrentPrompt = new PendingChoice
+                {
+                    ChoiceId = NextPreActionChoiceId(), Kind = ChoiceKind.PlayVariant, Player = ZoneScope.Self, PlayerId = card.PlayerId,
+                    Candidates = variants.Select(v => v.CardId).ToArray(),
+                    CanCancel = true, Prompt = "选择这张牌要打出的形态",
+                },
+            };
+        }
+        else if (!TryStartPreAction(PlayerActionKind.PlayCard, card)) return false;
         if (_preAction != null)
         {
             // 已挂起等预选。Bot / 回归设了自动策略时，这里要顺手把它答完，
@@ -536,7 +584,7 @@ public sealed class MatchRunner
             ActionKind = kind,
             PlayerId = subject.PlayerId,
             Subject = subject,
-            CurrentPrompt = probe.Prompt,
+            CurrentPrompt = probe.Prompt with { ChoiceId = NextPreActionChoiceId() },
         };
         return true;
     }
@@ -550,19 +598,29 @@ public sealed class MatchRunner
     /// </summary>
     public bool SubmitPreActionChoice(IReadOnlyList<int> chosen)
     {
-        if (_preAction == null) return false;
-        _preAction.Answers.Add(chosen ?? Array.Empty<int>());
-        _preAction.CurrentPrompt = null;
+        if (_preAction?.CurrentPrompt is not { } prompt) return false;
+        int count = chosen?.Count ?? 0;
+        if (count < prompt.MinSelect || count > prompt.MaxSelect
+            || (count > 0 && (chosen.Distinct().Count() != count || chosen.Any(id => !prompt.Candidates.Contains(id))))) return false;
+        var session = _preAction;
+        if (session.AwaitingPlayVariant)
+        {
+            session.PlayVariantId = chosen[0];
+            session.AwaitingPlayVariant = false;
+        }
+        else session.Answers.Add(chosen ?? Array.Empty<int>());
 
-        var again = PreChoiceInspector.Inspect(_state, _preAction.Subject,
-                                               _preAction.ActionKind, _preAction.Answers);
+        var variant = session.PlayVariantId == 0 ? null : _state.CardDefOf(session.PlayVariantId);
+        var quote = variant == null ? ((int Cost, int EnhanceTier)?)null
+            : _turns.PlayCost(session.PlayerId, session.Subject);
+        var again = TurnRunner.PreviewPlayVariant(session.Subject, variant,
+            () => PreChoiceInspector.Inspect(_state, session.Subject, session.ActionKind, session.Answers, quote));
         if (again.Prompt != null)
         {
-            _preAction.CurrentPrompt = again.Prompt;
+            session.CurrentPrompt = again.Prompt with { ChoiceId = NextPreActionChoiceId() };
             return true;   // 还有下一处必选
         }
 
-        var session = _preAction;
         _preAction = null;
 
         // 答案交给发起操作的那张卡
@@ -583,12 +641,14 @@ public sealed class MatchRunner
                 ok = _turns.EngageAmulet(session.PlayerId, session.Subject, _vm);
                 break;
             default:
-                ok = _turns.PlayCard(session.PlayerId, session.Subject, _vm);
+                ok = _turns.PlayCard(session.PlayerId, session.Subject, _vm, session.PlayVariantId);
                 break;
         }
         DrainVm();
         return ok;
     }
+
+    private int NextPreActionChoiceId() => _preActionChoiceId++;
 
     public bool Evolve(RuntimeEntity e, bool super)
     {

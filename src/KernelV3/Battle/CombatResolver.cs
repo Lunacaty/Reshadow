@@ -40,15 +40,23 @@ public sealed class CombatResolver
 
     /// <summary>攻击是否合法。返回 false 时 reason 说明原因。</summary>
     public bool CanAttack(RuntimeEntity attacker, RuntimeEntity defender, out string reason)
+        => CanAttack(attacker, defender, skipWard: false, out reason);
+
+    public bool CanAttackIgnoringWard(RuntimeEntity attacker, RuntimeEntity defender)
+        => CanAttack(attacker, defender, skipWard: true, out _);
+
+    private bool CanAttack(RuntimeEntity attacker, RuntimeEntity defender, bool skipWard, out string reason)
     {
         reason = null;
         if (attacker == null) { reason = "攻击者为空"; return false; }
         if (attacker.Zone != ZoneRef.Board) { reason = "攻击者不在场上"; return false; }
-        if (attacker.Attack <= 0) { reason = "攻击力为 0"; return false; }
+        if (!_state.Rules.AllowZeroDamageAttacks && CombatDamage(attacker) <= 0)
+        { reason = "战斗伤害为 0"; return false; }
 
         // 「不能攻击」关键词（cannot_attack）。
         // 卡面写 Can't attack 的随从之前照样能打人。
         if (Has(attacker, "cannot_attack")) { reason = "该随从不能攻击"; return false; }
+        if (Has(attacker, "maneuver") && !attacker.IsManeuvering) { reason = "操控随从需要驾驶者"; return false; }
         if (defender == null) { reason = "目标为空"; return false; }
 
         bool isLeaderTarget = defender.Zone == ZoneRef.Leader;
@@ -67,6 +75,8 @@ public sealed class CombatResolver
         { reason = "该随从不能攻击主战者"; return false; }
         if (!isLeaderTarget && Has(attacker, "cannot_attack_followers"))
         { reason = "该随从不能攻击随从"; return false; }
+        if (!isLeaderTarget && Has(attacker, "cannot_attack_followers_without_ward") && !Has(defender, "ward"))
+        { reason = "该随从只能攻击有守护的随从或主战者"; return false; }
 
         // 攻击次数上限
         int maxAttacks = 1;
@@ -75,7 +85,7 @@ public sealed class CombatResolver
         if (attacker.AttacksThisTurn >= maxAttacks) { reason = "本回合攻击次数已用尽"; return false; }
 
         // 召唤失调
-        if (attacker.EnteredTurn >= _state.TurnNumber)
+        if (attacker.EnteredTurn >= _state.PlayerTurnNumber(attacker.PlayerId))
         {
             bool storm = Has(attacker, "storm");
             bool rush = Has(attacker, "rush") || attacker.IsEvolved || attacker.IsSuperEvolved;
@@ -88,19 +98,21 @@ public sealed class CombatResolver
         {
             if (Has(defender, "ambush"))    { reason = "潜行(Ambush)的随从不能被攻击"; return false; }
             if (Has(defender, "intimidate")){ reason = "威慑(Intimidate)的随从不能被随从攻击"; return false; }
+            if (AttackValueBlocksTarget(attacker, defender))
+            { reason = "该目标不能被此攻击力的随从攻击"; return false; }
             // 灵气(aura) 不在这里：它只阻止被对手能力选中，
             // 随从仍然可以正常攻击它。写在这里会让灵气随从无法被打。
         }
 
         // 守护
-        bool ignoresWard = Has(attacker, "ignores ward");
+        bool ignoresWard = skipWard || Has(attacker, "ignores ward");
         if (!ignoresWard)
         {
             // 守护与威慑同时拥有时「守护失效」（76-c 3.1 / 76-d Phase 5 第 5 条）：
             // 威慑随从本来就不能被随从攻击，若它还参与守护过滤，
             // 就会出现「只能打守护」与「守护不能被打」同时成立 —— 玩家一手都打不出。
             var guards = _state.EnumerateZone(ZoneRef.Board, defender.PlayerId)
-                .Where(e => Has(e, "ward") && !Has(e, "ambush") && !Has(e, "intimidate"))
+                .Where(e => Has(e, "ward") && !Has(e, "ambush") && !Has(e, "intimidate") && !AttackValueBlocksTarget(attacker, e))
                 .ToList();
             if (guards.Count > 0)
             {
@@ -111,6 +123,12 @@ public sealed class CombatResolver
         }
 
         return true;
+    }
+
+    private bool AttackValueBlocksTarget(RuntimeEntity attacker, RuntimeEntity defender)
+    {
+        var keyword = _schema.Keyword("cannot_be_attacked_by_attack");
+        return _state.HasEffectiveKeywordValue(defender, keyword, Math.Max(0, attacker.Attack), fallback: 1);
     }
 
     /// <summary>战斗五步时序：宣告 -> OnAttack -> 伤害 -> OnDamaged -> SBA。</summary>
@@ -129,6 +147,8 @@ public sealed class CombatResolver
         var prevAttacker = _state.CurrentCombatAttacker;
         var prevDefender = _state.CurrentCombatDefender;
         var prevCombat = _state.CurrentCombat;
+        int attackEntry = attacker.EntrySerial;
+        var attackTarget = EntityRef.From(defender);
         _state.CurrentCombatAttacker = attacker;
         _state.CurrentCombatDefender = defender;
         // 超进化溢出由 DestroyEntity/DestroyByState 在破坏瞬间唯一结算，
@@ -168,6 +188,12 @@ public sealed class CombatResolver
         });
 
         bool isFollowerTarget = defender.Zone == ZoneRef.Board;
+        EmitOrEnqueue(vm, new VmEvent
+        {
+            Kind = CoreEvent.OnAttacked,
+            Subject = EntityRef.From(defender),
+            Object = EntityRef.From(attacker),
+        });
 
         // 3. 交战（Clash）——**双方各触发一次**。
         // 事件主体永远是「这张卡自己」，Object 永远是对面的那一方，
@@ -244,6 +270,7 @@ public sealed class CombatResolver
                 _state.CurrentCombatAttacker = prevAttacker;
                 _state.CurrentCombatDefender = prevDefender;
                 _state.CurrentCombat = prevCombat;
+                vm.EnqueueContinuation(EmitAfterAttack);
             });
             vm.StepUntilBlocked();
         }
@@ -253,6 +280,17 @@ public sealed class CombatResolver
             _state.CurrentCombatAttacker = prevAttacker;
             _state.CurrentCombatDefender = prevDefender;
             _state.CurrentCombat = prevCombat;
+            EmitAfterAttack();
+        }
+
+        void EmitAfterAttack()
+        {
+            if (attacker.Zone != ZoneRef.Board || attacker.EntrySerial != attackEntry) return;
+            EmitOrEnqueue(vm, new VmEvent
+            {
+                Kind = CoreEvent.OnAfterAttack, PlayerId = attacker.PlayerId,
+                Subject = EntityRef.From(attacker), Object = attackTarget,
+            });
         }
     }
 
@@ -272,9 +310,11 @@ public sealed class CombatResolver
 
         if (attacker.Zone != ZoneRef.Board) { _state.ProcessStateBasedActions(); return; }
 
-        int atk = attacker.Attack;
+        int atk = CombatDamage(attacker);
         bool defenderHasBane = isFollowerTarget && Has(defender, "bane");
         bool attackerHasBane = Has(attacker, "bane");
+        bool exchangedWithFollower = false;
+        int attackDamage = 0;
 
         // 7. 攻击方造成伤害
         if (defender.Zone == ZoneRef.Leader)
@@ -283,10 +323,14 @@ public sealed class CombatResolver
             // 对随从平 A 完全失效，反而被「不受能力伤害」莫名挡住。
             int dealt = ApplyDamage(defender, atk, attacker.PlayerId, vm,
                                     Ast.DamageSourceMask.Combat, attacker);
+            attackDamage = dealt;
             ApplyDrain(attacker, dealt, vm);
         }
         else if (defender.Zone == ZoneRef.Board)
         {
+            exchangedWithFollower = true;
+            // 双方在交换伤害前取值，避免本次受伤先降低了反击伤害。
+            int retaliation = CombatDamage(defender);
             // 屏障必须在伤害管线之前取快照：ApplyDamage 命中屏障时会当场把
             // barrier 关键词删掉，之后再 Has() 永远为 false，
             // 于是「被屏障抵消」与「真的造成 0 点伤害」无从区分，Bane 直接破坏对方。
@@ -297,8 +341,9 @@ public sealed class CombatResolver
             // 8. 被攻击方反击
             int dealtToDefender = ApplyDamage(defender, atk, attacker.PlayerId, vm,
                                                Ast.DamageSourceMask.Combat, attacker);
+            attackDamage = dealtToDefender;
             ApplyDrain(attacker, dealtToDefender, vm);
-            int dealtToAttacker = ApplyDamage(attacker, defender.Attack, defender.PlayerId, vm,
+            int dealtToAttacker = ApplyDamage(attacker, retaliation, defender.PlayerId, vm,
                                                Ast.DamageSourceMask.Combat, defender);
             // 【虹吸 Drain】只在「主动发动攻击造成伤害」时回血。
             // 被攻击方的反击不触发它自己的 Drain（官方定义）。
@@ -317,6 +362,13 @@ public sealed class CombatResolver
         }
 
         _state.ProcessStateBasedActions(attacker != null && attacker.IsSuperEvolved);
+
+        if (attackDamage > 0)
+            EmitOrEnqueue(vm, new VmEvent { Kind = CoreEvent.OnAttackDamage,
+                Subject = EntityRef.From(attacker), Object = EntityRef.From(defender), Amount = attackDamage });
+        if (exchangedWithFollower && attacker.Zone == ZoneRef.Board && defender.Zone == ZoneRef.Cemetery)
+            EmitOrEnqueue(vm, new VmEvent { Kind = CoreEvent.OnAttackDestroy,
+                Subject = EntityRef.From(attacker), Object = EntityRef.From(defender) });
 
         // 10. 超进化溢出 1 点（交战破坏对方随从时）——
         // 同样已由破坏瞬间唯一结算（180 号文档 A1），这里不再重复扣。
@@ -355,12 +407,22 @@ public sealed class CombatResolver
         else { _state.EventLog.Add(ev); vm.EnqueueEvent(ev); }
     }
 
+    private int CombatDamage(RuntimeEntity unit)
+        => Has(unit, "combat_damage_by_life") ? unit.Life : unit.Attack;
+
     public int ApplyDamage(RuntimeEntity target, int amount, int sourcePlayerId,
                            CardVm vm = null,
                            DamageSourceMask source = DamageSourceMask.Ability,
                            RuntimeEntity sourceEntity = null)
     {
-        if (target == null || amount <= 0) return 0;
+        bool resolveZero = _state.Rules.ResolveZeroDamageEvents;
+        if (target == null || amount < 0 || (amount == 0 && !resolveZero)) return 0;
+
+        if (target.Zone == ZoneRef.Leader && Has(target, "redirect_damage_to_enemy_leader"))
+        {
+            // 每次伤害最多改向一次，避免双方同时拥有改向能力时来回跳转。
+            target = _state.Players[1 - target.PlayerId].Leader ?? target;
+        }
 
         if (target.IsSuperEvolved && _state.ActivePlayer == target.PlayerId) return 0;
 
@@ -396,18 +458,22 @@ public sealed class CombatResolver
 
         var bonusKey = _schema.Keyword("damage_taken_bonus");
         if (target.KeywordValues.TryGetValue(bonusKey, out var bonus)) amount += bonus;
-        if (amount <= 0) return 0;
+        if (amount <= 0 && !resolveZero) return 0;
+        amount = Math.Max(0, amount);
+        // 记录上限截断前的伤害量（供疫病假面等「免伤并按原伤害减倒数」能力通过 event_secondary_amount 读取）。
+        int preCapAmount = amount;
 
         amount = _state.ApplyDealtCap(sourcePlayerId, sourceEntity, amount, source);
         amount = _state.ApplyTakenCap(target, amount, source);
 
         var capKey = _schema.Keyword("damage_cap");
         if (target.KeywordValues.TryGetValue(capKey, out var cap)) amount = Math.Min(amount, cap);
-        if (amount <= 0) return 0;
+        if (amount <= 0 && !resolveZero) return 0;
+        amount = Math.Max(0, amount);
 
         var barrierKey = _schema.Keyword("barrier");
         // 必须走 HasEffectiveKeyword：光环授予的屏障同样要拦。
-        if (_state.HasEffectiveKeyword(target, barrierKey))
+        if (amount > 0 && _state.HasEffectiveKeyword(target, barrierKey))
         {
             // 移除要覆盖**三种来源**：实体 Keywords、限时授予的 TempModifiers、
             // 以及 GrantAbilityNode 的 _granted。早先只写 Keywords.Remove，
@@ -420,12 +486,21 @@ public sealed class CombatResolver
             return 0;
         }
 
+        if (target.Life > 0 && target.Life - amount <= 0)
+            target.LifeBeforeDestruction = target.Life;
         target.Life -= amount;
 
         // 主战者血量归零当场锁死：之后效果链里的回血不能再把它奶回来
         // （174 号文档 BUG5；锁存必须写在真正的扣血点）。
         if (target.Zone == ZoneRef.Leader && target.Life <= 0)
             _state.Players[target.PlayerId].LostByLifeOut = true;
+
+        if (target.Zone == ZoneRef.Leader && amount > 0)
+        {
+            var received = _schema.Counter("leader_damage_this_turn");
+            _state.WriteCounter(target.PlayerId, received,
+                _state.ReadCounter(target.PlayerId, received) + amount);
+        }
 
         // 本回合造成的伤害累加：StatKey.DamageDealtThisTurn 读的就是它。
         // 漏了这行，该属性恒为 0（175 号第二部分 4-1）。
@@ -447,6 +522,12 @@ public sealed class CombatResolver
             var wrathKey = _schema.Counter("wrath");
             _state.WriteCounter(target.PlayerId, wrathKey,
                 _state.ReadCounter(target.PlayerId, wrathKey) + 1);
+            if (amount > 0)
+            {
+                var turnDmgKey = _schema.Counter("leader_damaged_this_turn");
+                _state.WriteCounter(target.PlayerId, turnDmgKey,
+                    _state.ReadCounter(target.PlayerId, turnDmgKey) + 1);
+            }
         }
 
         // 同上：入队由 vm 通道走，日志由 BattleState.ApplyDamage 补。
@@ -456,6 +537,7 @@ public sealed class CombatResolver
             Kind = CoreEvent.OnDamaged,
             Subject = EntityRef.From(target),
             Amount = amount,
+            SecondaryAmount = preCapAmount,
         });
         return amount;
     }
@@ -470,10 +552,11 @@ public sealed class CombatResolver
         var leader = _state.Players[source.PlayerId].Leader;
         // 已阵亡的主战者不能再被虹吸奶回来（174 号文档 BUG5）。
         if (leader == null || leader.Life <= 0 || _state.Players[source.PlayerId].LostByLifeOut) return;
-        int before = leader.Life;
-        leader.Life = Math.Min(leader.MaxLife, leader.Life + amount);
-        int healed = leader.Life - before;
+        int healed = Healing.Apply(_state, leader, amount);
         if (healed > 0)
+        {
             EmitOrEnqueue(vm, new VmEvent { Kind = CoreEvent.OnHealed, Subject = EntityRef.From(leader), Amount = healed });
+            EmitOrEnqueue(vm, new VmEvent { Kind = CoreEvent.OnHealGroup, Subject = EntityRef.From(leader), PlayerId = source.PlayerId, Amount = healed });
+        }
     }
 }

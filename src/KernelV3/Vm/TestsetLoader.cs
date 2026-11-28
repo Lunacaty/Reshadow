@@ -182,7 +182,7 @@ public static class TestsetLoader
                 FuseMaterialFilter = res.FuseMaterialFilter,
                 CrestDef = res.CrestDef,
                 FaithDef = res.FaithDef,
-                AccelerateDef = res.AccelerateDef,
+                AccelerateDefs = res.AccelerateDefs,
                 CrystallizeDef = res.CrystallizeDef,
                 SourceText = r.text,
             };

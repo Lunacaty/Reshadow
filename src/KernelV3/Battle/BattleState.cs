@@ -19,7 +19,7 @@ namespace ShadowverseFan.KernelV3.Battle;
 //   3. 只有被「破坏」才触发 OnDestroy 并让 shadow+1；放逐/回手/变形都不算
 // ============================================================================
 
-public sealed class BattleState : IVmWorld
+public sealed partial class BattleState : IVmWorld
 {
     public PlayerState[] Players { get; } = new PlayerState[2];
 
@@ -52,7 +52,57 @@ public sealed class BattleState : IVmWorld
     /// <summary>回合数，先手第 1 回合开始计。</summary>
     public int TurnNumber { get; set; }
 
+    public int PlayerTurnNumber(int playerId) => TurnNumber + Players[playerId].ExtraTurnsStarted;
+
+    private int _winnerByEffect = -1;
+
+    public void WinMatch(int playerId)
+    {
+        if (playerId is (0 or 1) && Winner() == -1)
+            _winnerByEffect = playerId;
+    }
+
+    public int Winner()
+    {
+        if (_winnerByEffect != -1) return _winnerByEffect;
+
+        var p0 = Players[0];
+        var p1 = Players[1];
+        bool p0Lose = IsLoser(p0) || p1.WonByVictoryCard;
+        bool p1Lose = IsLoser(p1) || p0.WonByVictoryCard;
+        if (p0Lose && p1Lose) return -2;
+        if (p1Lose) return 0;
+        if (p0Lose) return 1;
+        return -1;
+    }
+
+    private static bool IsLoser(PlayerState p)
+        => p.LostByLifeOut || p.Leader is { Life: <= 0 } || p.LostByDeckOut;
+
+    public void GrantExtraTurns(int playerId, int count)
+    {
+        if (playerId is not (0 or 1) || count <= 0) return;
+        var player = Players[playerId];
+        player.PendingExtraTurns = (int)Math.Min(int.MaxValue, (long)player.PendingExtraTurns + count);
+    }
+
+    internal void ResetTurnProgress()
+    {
+        TurnNumber = 0;
+        _winnerByEffect = -1;
+        foreach (var player in Players)
+        {
+            player.PendingExtraTurns = 0;
+            player.ExtraTurnsStarted = 0;
+            player.ReplacedDeckName = null;
+            player.ReplacedDeckMinEntityId = 0;
+            player.ReplacedDeckEpoch = 0;
+            player.ReplacedDeckBaseCardIds.Clear();
+        }
+    }
+
     public GameSchema Schema { get; }
+    public DeckDefTable DeckDefs { get; internal set; } = DeckDefTable.CreateDefault();
     public Random Rng { get; }
 
     /// <summary>
@@ -65,14 +115,21 @@ public sealed class BattleState : IVmWorld
 
     private readonly Dictionary<int, CardDef> _cardPool = new();
     private readonly List<RuntimeEntity> _all = new();
+    private readonly Dictionary<int, (RuntimeEntity Pilot, bool PreserveState)> _maneuvers = new();
     // 第三个字段是期限：授予能力也支持「直到回合结束」，
     // 没有它，本回合授予的能力到了下回合依然生效。
     private readonly List<(RuntimeEntity e, AbilityDef ab, DurationKind dur, int casterPid)> _granted = new();
     private readonly List<(int playerId, SymbolId<CounterTag> ctr, AbilityDef ab)> _grantedCounters = new();
     private int _nextEntityId = 1;
+    private long _nextBoardEntryOrder = 1;
 
-    public BattleState(GameSchema schema = null, int seed = 0, MatchRules rules = null)
+    private readonly bool _loadInstalledContent;
+    public bool CaptureBattleLogs { get; init; } = true;
+
+    public BattleState(GameSchema schema = null, int seed = 0, MatchRules rules = null,
+        bool loadInstalledContent = true)
     {
+        _loadInstalledContent = loadInstalledContent;
         Schema = schema ?? GameSchema.CreateDefault();
         // 默认标准规则：所有现有测试不传 rules，行为与改造前完全一致。
         Rules = rules ?? MatchRules.CreateStandard();
@@ -93,7 +150,7 @@ public sealed class BattleState : IVmWorld
         // 少了这一步，卡包里定义的「自定义牌组」在换牌库时仍然查不到。
         try
         {
-            var packsRoot = Packs.CardPackLoader.ResolvePacksRoot();
+            var packsRoot = _loadInstalledContent ? Packs.CardPackLoader.ResolvePacksRoot() : null;
             if (packsRoot != null)
             {
                 var all = Packs.CardPackLoader.LoadAll(packsRoot);
@@ -129,7 +186,7 @@ public sealed class BattleState : IVmWorld
                 var merged = DeckDefTable.CreateDefault();
                 foreach (var name in packed.Names())
                     merged.Register(name, packed.TryGet(name));
-                Vm.CardVm.BindDeckDefs(merged);
+                DeckDefs = merged;
             }
         }
         catch
@@ -263,7 +320,9 @@ public sealed class BattleState : IVmWorld
     }
 
     /// <summary>该卡是否定义了信仰（卡面提到 faith）。</summary>
-    private static bool DefinesFaith(CardDef def)
+    /// <remarks>internal 而非 private：决定化克隆需要复用同一判定来约束信仰卡采样，
+    /// 复制一份等价逻辑会造成两处判定漂移。</remarks>
+    internal static bool DefinesFaith(CardDef def)
     {
         if (def == null) return false;
 
@@ -315,6 +374,7 @@ public sealed class BattleState : IVmWorld
             ? NumExpr.Ctr(mc.Counter)
             : mc.Delta,
         RestoreLifeNode r => r.Amount,
+        AdjustLifeNode a => a.Value,
         _ => null,
     };
 
@@ -372,6 +432,7 @@ public sealed class BattleState : IVmWorld
 
     public void RegisterBuiltinTokens(Lang.Lexicon lex = null)
     {
+        if (!_loadInstalledContent) return;
 
         void Token(int id, string name, CardKind kind, int cost, int atk, int life,
                    string[] traits, string packText, params string[] keywords)
@@ -513,9 +574,10 @@ public sealed class BattleState : IVmWorld
         if (playerId is < 0 or > 1) return;
         var p = Players[playerId];
 
+        int playerTurn = PlayerTurnNumber(playerId);
         int epTurn = Rules.EvolveUnlockTurn(playerId, FirstPlayer);
-        if (!p.EpUnlocked && (TurnNumber > epTurn
-            || (TurnNumber == epTurn && ActivePlayer == playerId)))
+        if (!p.EpUnlocked && (playerTurn > epTurn
+            || (playerTurn == epTurn && ActivePlayer == playerId)))
         {
             p.EpUnlocked = true;
             var epKey = Schema.Counter("ep");
@@ -523,13 +585,29 @@ public sealed class BattleState : IVmWorld
         }
 
         int sepTurn = Rules.SuperEvolveUnlockTurn(playerId, FirstPlayer);
-        if (!p.SepUnlocked && (TurnNumber > sepTurn
-            || (TurnNumber == sepTurn && ActivePlayer == playerId)))
+        if (Rules.SuperEvolutionEnabled && !p.SepUnlocked && (playerTurn > sepTurn
+            || (playerTurn == sepTurn && ActivePlayer == playerId)))
         {
             p.SepUnlocked = true;
             var sepKey = Schema.Counter("sep");
             p.Counters[sepKey.Id] = Schema.ClampCounter(sepKey, p.InitialSepToGrant);
         }
+    }
+
+    /// <summary>该玩家本局是否已到达进化解禁时点（与当前剩余 EP 无关）。</summary>
+    public bool IsEvolveUnlocked(int playerId)
+    {
+        if (playerId is < 0 or > 1) return false;
+        CheckAndUnlockEvolution(playerId);
+        return Players[playerId].EpUnlocked;
+    }
+
+    /// <summary>该玩家本局是否已到达超进化解禁时点（与当前剩余 SEP 无关）。</summary>
+    public bool IsSuperEvolveUnlocked(int playerId)
+    {
+        if (playerId is < 0 or > 1 || !Rules.SuperEvolutionEnabled) return false;
+        CheckAndUnlockEvolution(playerId);
+        return Players[playerId].SepUnlocked;
     }
 
     public int ReadCounter(int playerId, SymbolId<CounterTag> counter)
@@ -552,6 +630,7 @@ public sealed class BattleState : IVmWorld
         }
         else if (counter.IsValid && counter.Name == "sep")
         {
+            if (!Rules.SuperEvolutionEnabled) return 0;
             CheckAndUnlockEvolution(playerId);
             if (!Players[playerId].SepUnlocked) return 0;
         }
@@ -589,6 +668,9 @@ public sealed class BattleState : IVmWorld
     {
         if (playerId < 0 || playerId > 1) return;
 
+        if (counter.Name == "max_pp" && value < ReadCounter(playerId, counter)
+            && HasEffectiveKeyword(Players[playerId].Leader, Schema.Keyword("cannot_reduce_pp"))) return;
+
         // 解锁前无论谁想加 EP / SEP 都拦下并清零 ——
         // 只把开局点数设成 0 是不够的，「回复 1 点进化点」照样能加上去。
         if (counter.IsValid && counter.Name == "ep")
@@ -603,7 +685,7 @@ public sealed class BattleState : IVmWorld
         else if (counter.IsValid && counter.Name == "sep")
         {
             CheckAndUnlockEvolution(playerId);
-            if (!Players[playerId].SepUnlocked)
+            if (!Rules.SuperEvolutionEnabled || !Players[playerId].SepUnlocked)
             {
                 Players[playerId].Counters[counter.Id] = 0;
                 return;
@@ -687,6 +769,8 @@ public sealed class BattleState : IVmWorld
         MountInnateProperties(e);
         _all.Add(e);
         PlaceInZone(e, zone, playerId);
+        if (zone == ZoneRef.Deck && _deckBatchDepth[playerId] == 0)
+            SyncResonanceBaseline(playerId);
         return e;
     }
 
@@ -746,7 +830,7 @@ public sealed class BattleState : IVmWorld
                     // 溯源面板要回到主人卡的图，否则条目全是空底色。
                     ArtCardId = crestDef.ArtCardId > 0
                         ? crestDef.ArtCardId
-                        : (crestDef.CardId > 0 && crestDef.CardId < 40000000 ? crestDef.CardId : cardId),
+                        : (crestDef.CardId > 0 && crestDef.CardId < CrestSynthCardIdBase ? crestDef.CardId : cardId),
                 };
             cardId = synth;
             // 注意：这里**不能**写 _cardPool[cardId] = def。
@@ -1035,12 +1119,16 @@ public sealed class BattleState : IVmWorld
                 || !string.Equals(oldSpec.CounterName, spec.CounterName, StringComparison.OrdinalIgnoreCase))
                 continue;
 
-            old.Counters.TryGetValue(key, out int cv);
-            carried += cv;
+            int oldValue = ReadEntityCounter(old, key);
+            // 一代的土之印由新护符使旧护符消失，因此会触发离场时能力。
+            if (Rules.EarthSigilStackBanishes && key.Name == "earth_sigil")
+            {
+                BanishEntity(old);
+                if (old.Zone == ZoneRef.Banished) carried += Math.Max(1, oldValue);
+                continue;
+            }
 
-            // 合并方式由规格决定：
-            //   AbsorbQuietly（土之印）—— 安静吸收，不算离场；
-            //   BanishOld（线索）—— 按 76-c 6.2-2 铁律走【消失】，必须发 OnBanish。
+            carried += oldValue;
             if (spec.MergePolicy == StackMergePolicy.BanishOld) BanishEntity(old);
             else RemoveQuietly(old);
         }
@@ -1119,8 +1207,31 @@ public sealed class BattleState : IVmWorld
             HistoryScope.DestroyedThisTurn => ps.SelectMany(p => p.DestroyedThisTurn).ToList(),
             HistoryScope.DestroyedThisMatch => ps.SelectMany(p => p.DestroyedThisMatch).ToList(),
             HistoryScope.EnteredThisMatch => ps.SelectMany(p => p.EnteredThisMatch).ToList(),
+            HistoryScope.LeftThisMatch => ps.SelectMany(p => p.LeftThisMatch).ToList(),
+            HistoryScope.DestroyedLastOpponentTurn => ps.SelectMany(p => p.DestroyedLastOpponentTurn).ToList(),
+            HistoryScope.PlayedThisTurn => ps.SelectMany(p => p.PlayedSnapshotsThisTurn).ToList(),
+            HistoryScope.PlayedLastOwnTurn => ps.SelectMany(p => p.PlayedSnapshotsLastOwnTurn).ToList(),
+            HistoryScope.PlayedThisMatch => ps.SelectMany(p => p.PlayedSnapshotsThisMatch).ToList(),
+            HistoryScope.FusedThisMatch => ps.SelectMany(p => p.FusedSnapshotsThisMatch).ToList(),
+            HistoryScope.DiscardedThisTurn => ps.SelectMany(p => p.DiscardedThisTurn).ToList(),
+            HistoryScope.AddedToDeckThisMatch => ps.SelectMany(p => p.AddedToDeckThisMatch).ToList(),
             _ => Array.Empty<EntitySnapshot>(),
         };
+    }
+
+    private void NotifyAddedToDeck(RuntimeEntity e, int toPlayerId)
+    {
+        if (e == null || e.Zone != ZoneRef.Deck || TurnNumber <= 0) return;
+        if (toPlayerId is 0 or 1)
+        {
+            Players[toPlayerId].AddedToDeckThisMatch.Add(e.TakeSnapshot());
+            if (e.Def?.Kind == Ast.CardKind.Follower && e.Traits.Contains(Schema.Trait("创造物")))
+            {
+                var artDeckKey = Schema.Counter("artifacts_added_to_deck");
+                WriteCounter(toPlayerId, artDeckKey, ReadCounter(toPlayerId, artDeckKey) + 1);
+            }
+        }
+        EmitEvent(new VmEvent { Kind = CoreEvent.OnAddToDeck, Subject = EntityRef.From(e), PlayerId = toPlayerId, Amount = 1 });
     }
 
     /// <summary>
@@ -1172,8 +1283,15 @@ public sealed class BattleState : IVmWorld
     public void EmitEvent(VmEvent ev)
     {
         if (ev == null) return;
+        if (ev.Kind is CoreEvent.OnEvolve or CoreEvent.OnSuperEvolve
+            && ev.Subject?.Snapshot?.PlayerId is 0 or 1)
+        {
+            int player = ev.Subject.Value.Snapshot.PlayerId;
+            var count = Schema.Counter("evolutions_this_turn");
+            WriteCounter(player, count, ReadCounter(player, count) + 1);
+        }
         EventLog.Add(ev);
-        AppendBattleLog(ev);
+        if (CaptureBattleLogs) AppendBattleLog(ev);
 
         // OnAbilityActivated / OnCardBurned 是**纯演出与日志事件**：
         // 只进 EventLog 给前端消费，绝不转发给 TriggerSink ——
@@ -1208,7 +1326,7 @@ public sealed class BattleState : IVmWorld
         switch (ev.Kind)
         {
             case CoreEvent.TurnStart:
-                BattleLogs.Add("\u2014\u2014 第 " + TurnNumber + " 回合 " + Side(pid) + " 开始 \u2014\u2014");
+                BattleLogs.Add("\u2014\u2014 第 " + PlayerTurnNumber(pid) + " 回合 " + Side(pid) + " 开始 \u2014\u2014");
                 break;
             case CoreEvent.OnDraw:
                 BattleLogs.Add(Side(pid) + " 抽取了 " + (pid == 0 ? NameOf(ev.Subject) : "1 张卡牌"));
@@ -1224,6 +1342,9 @@ public sealed class BattleState : IVmWorld
                 break;
             case CoreEvent.OnAttack:
                 BattleLogs.Add(Side(pid) + " " + NameOf(ev.Subject) + " 攻击了 " + NameOf(ev.Object));
+                break;
+            case CoreEvent.OnResonance:
+                BattleLogs.Add(Side(pid) + " 进入共鸣状态");
                 break;
             case CoreEvent.OnAbilityActivated:
             {
@@ -1270,6 +1391,9 @@ public sealed class BattleState : IVmWorld
             case CoreEvent.OnBanish:
                 BattleLogs.Add(Side(pid) + " " + NameOf(ev.Subject) + " 消失");
                 break;
+            case CoreEvent.OnInvoke:
+                BattleLogs.Add(Side(pid) + " 【瞬念召唤】了 " + NameOf(ev.Subject));
+                break;
         }
     }
 
@@ -1302,7 +1426,54 @@ public sealed class BattleState : IVmWorld
 
         _all.Add(e);
         PlaceInZone(e, zone, playerId);
+        if (zone == ZoneRef.Deck && _deckBatchDepth[playerId] == 0)
+            SyncResonanceBaseline(playerId);
         return e;
+    }
+
+    private readonly int[] _deckBatchDepth = new int[2];
+
+    /// <summary>将当前牌库张数的奇偶性静默同步为共鸣基线（不计数、不发事件）。</summary>
+    public void SyncResonanceBaseline(int playerId)
+    {
+        if (playerId is < 0 or > 1) return;
+        Players[playerId].WasInResonance = Players[playerId].Deck.Count % 2 == 0;
+    }
+
+    /// <summary>开启一次原子牌库变更批处理（例如 draw 2、一次洗入多张卡、整副换牌库）。</summary>
+    public void BeginDeckBatch(int playerId)
+    {
+        if (playerId is < 0 or > 1) return;
+        _deckBatchDepth[playerId]++;
+    }
+
+    /// <summary>结束一次原子牌库变更批处理；仅在最外层批结束时检查是否由非共鸣转为共鸣。</summary>
+    public void EndDeckBatch(int playerId)
+    {
+        if (playerId is < 0 or > 1) return;
+        if (_deckBatchDepth[playerId] > 0) _deckBatchDepth[playerId]--;
+        if (_deckBatchDepth[playerId] == 0) CheckResonanceTransition(playerId);
+    }
+
+    private void CheckResonanceTransition(int playerId)
+    {
+        if (playerId is < 0 or > 1) return;
+        var p = Players[playerId];
+        bool nowInResonance = p.Deck.Count % 2 == 0;
+        bool wasInResonance = p.WasInResonance;
+        p.WasInResonance = nowInResonance;
+        if (TurnNumber <= 0 || wasInResonance || !nowInResonance) return;
+
+        var key = Schema.Counter("resonance_count");
+        int next = ReadCounter(playerId, key) + 1;
+        WriteCounter(playerId, key, next);
+        EmitEvent(new VmEvent
+        {
+            Kind = CoreEvent.OnResonance,
+            Subject = p.Leader != null ? EntityRef.From(p.Leader) : null,
+            PlayerId = playerId,
+            Amount = next,
+        });
     }
 
     /// <summary>
@@ -1315,6 +1486,7 @@ public sealed class BattleState : IVmWorld
     /// </summary>
     public void MountInnateProperties(RuntimeEntity e)
     {
+        e.ClanOverride = SymbolId<ClanTag>.Invalid;
         var def = e?.Def;
         if (def == null) return;
 
@@ -1331,7 +1503,12 @@ public sealed class BattleState : IVmWorld
             {
                 switch (n)
                 {
-                    case Ast.ModifyKeywordNode mk when mk.Op == Ast.KeywordOp.Grant:
+                    case Ast.ModifyKeywordNode mk when mk.Op == Ast.KeywordOp.Grant
+                        && mk.Target is { SourceKind: Ast.TargetSourceKind.Slot, Slot: Ast.TargetSpec.SlotSelf }
+                        && (mk.Target.Where == null || mk.Target.Where is ConstBoolExpr { Value: true })
+                        && (ab.Condition == null || ab.Condition is ConstBoolExpr { Value: true })
+                        && (mk.If == null || mk.If is ConstBoolExpr { Value: true })
+                        && ab.Trigger.DuringTurn == TurnOwnerScope.Any:
                         if (!e.Keywords.Contains(mk.Keyword)) e.Keywords.Add(mk.Keyword);
                         if (mk.Value?.Op == Ast.NumOp.Const) e.KeywordValues[mk.Keyword] = mk.Value.Value;
                         break;
@@ -1435,12 +1612,9 @@ public sealed class BattleState : IVmWorld
             // 「EnteredTurn >= TurnNumber」恒假 —— 召唤出来的随从当回合就能打脸。
             //
             // 进战场的路径不止一条（MoveEntity / CreateEntity 都经过这里），
-            // 把盖章点放在这里才能覆盖全部；PlayCard 已经写过一次同样的值，重复无害。
-            //
-            // 基准取 TurnNumber：它在 TurnRunner.StartTurn 里**只有 player 0 回合**才 +1，
-            // 所以它是「轮次」而不是「半步」。先手回合 N 与后手回合 N 同属一轮，
-            // 这与「上回合入场的随从下一轮可攻击」的判定基准一致。
-            e.EnteredTurn = TurnNumber;
+            // 额外回合只推进该玩家的入场时钟。
+            e.EnteredTurn = PlayerTurnNumber(e.PlayerId);
+            e.BoardEntryOrder = _nextBoardEntryOrder++;
             p.EnteredThisMatch.Add(e.TakeSnapshot());
         }
     }
@@ -1449,7 +1623,7 @@ public sealed class BattleState : IVmWorld
     /// 清空某张卡名下停放的融合材料实体。
     /// 只清实体，卡上的 fuse_count / fuse_cost / fuse_kinds 全部保留。
     /// </summary>
-    private void ClearFuseMaterials(RuntimeEntity baseCard)
+    internal void ClearFuseMaterials(RuntimeEntity baseCard)
     {
         if (baseCard == null) return;
         foreach (var p in Players)
@@ -1481,6 +1655,10 @@ public sealed class BattleState : IVmWorld
     /// 离开场上只发 OnLeaveField；是否发 OnDestroy 由 DestroyEntity 决定。
     /// </summary>
     public void MoveEntity(RuntimeEntity e, ZoneRef toZone, int toPlayerId)
+        => MoveEntity(e, toZone, toPlayerId, null);
+
+    internal void MoveEntity(RuntimeEntity e, ZoneRef toZone, int toPlayerId, ICollection<RuntimeEntity> extraCards,
+        bool played = false)
     {
         if (e == null) return;
         if (e.Zone == toZone && e.PlayerId == toPlayerId) return;
@@ -1503,46 +1681,89 @@ public sealed class BattleState : IVmWorld
         }
 
         var fromZone = e.Zone;                                  // 移出前记下来源区域
+        int fromPlayerId = e.PlayerId;
         bool leftBoard = fromZone == ZoneRef.Board && toZone != ZoneRef.Board;
+        var departure = leftBoard ? e.TakeSnapshot() : null;
         bool fromDeck = fromZone == ZoneRef.Deck;
+        bool toDeck = toZone == ZoneRef.Deck;
         bool fromCemetery = fromZone == ZoneRef.Cemetery;
         bool fromExArea = fromZone == ZoneRef.ExArea;
-        Detach(e);
-        e.EntrySerial++;
-        PlaceInZone(e, toZone, toPlayerId);
+        bool fromBanished = fromZone == ZoneRef.Banished;
 
-        // 回到牌库的卡要洗回随机位置，且**保留全部状态**（减费 / Buff / 魔力增幅 / 奥义）。
-        // 与回手相反：ResetToPrintedValues 只在 Board → Hand 那一条路径生效。
-        if (toZone == ZoneRef.Deck) ShuffleZone(ZoneRef.Deck, toPlayerId);
-
-        if (leftBoard)
-            EmitEvent(new VmEvent { Kind = CoreEvent.OnLeaveField, Subject = EntityRef.From(e) });
-
-        if (leftBoard) RestoreOriginalDef(e);
-
-        // 迁入战场的路径不止 SpawnCard：能力把牌库/手牌/墓地的卡搬上场也走这里。
-        // 不在这里通知，「进入战场时」与连携对这条路径一律失明。
-        if (!leftBoard && toZone == ZoneRef.Board) NotifySummoned(e);
-
-        // 回手 / 加到手牌各有自己的事件。
-        // 少了它们，「Whenever a card is returned to your hand」
-        // 与「Whenever you add a card to your hand」这两类监听全部失明。
-        // 必须按**实际落点**判：手牌满 9 张时 MoveEntity 会把卡爆进墓地，
-        // 此时 e.Zone 已是 Cemetery，再按 toZone 发「加入手牌」就是假事件（174 号文档 三.7）。
-        if (e.Zone == ZoneRef.Hand)
+        bool trackFrom = fromDeck;
+        bool trackTo = toDeck && (!fromDeck || toPlayerId != fromPlayerId);
+        if (trackFrom) BeginDeckBatch(fromPlayerId);
+        if (trackTo) BeginDeckBatch(toPlayerId);
+        try
         {
-            if (leftBoard) EmitEvent(new VmEvent { Kind = CoreEvent.OnReturnToHand, Subject = EntityRef.From(e) });
-            if (fromDeck || fromCemetery || fromExArea)
-                EmitEvent(new VmEvent { Kind = CoreEvent.OnAddToHand, Subject = EntityRef.From(e) });
-        }
+            Detach(e);
+            e.EntrySerial++;
+            PlaceInZone(e, toZone, toPlayerId);
 
-        // 融合素材区在卡离开手牌（打出 / 被变化 / 被烧毁 / 被弃牌）时清空。
-        // 清的是**实体**，fuse_count / fuse_cost / fuse_kinds 三个计数器留在卡上 ——
-        // 否则 Sinciro 打出时 Fanfare 读到 fuse_kinds = 0，整条逻辑断掉。
-        if (toZone != ZoneRef.FuseMaterial && (toZone == ZoneRef.Board
-            || toZone == ZoneRef.Cemetery || toZone == ZoneRef.Banished
-            || toZone == ZoneRef.None || toZone == ZoneRef.Deck))
-            ClearFuseMaterials(e);
+            if (leftBoard)
+            {
+                Players[fromPlayerId].LeftThisMatch.Add(departure);
+                EmitEvent(new VmEvent { Kind = CoreEvent.OnLeaveField, Subject = EntityRef.From(e) });
+                RestoreOriginalDef(e);
+            }
+
+            if ((leftBoard && toZone == ZoneRef.Hand)
+                || (toZone == ZoneRef.Deck && Rules.ResetCardsReturnedToDeck))
+            {
+                e.ResetToPrintedValues();
+                ClearGrantedAbilities(e);
+                MountInnateProperties(e);
+            }
+
+            if (toZone == ZoneRef.Deck)
+            {
+                e.DrawnFromReplacedDeckEpoch = 0;
+                ShuffleZone(ZoneRef.Deck, toPlayerId);
+                if (fromZone != ZoneRef.Deck && TurnNumber > 0)
+                    NotifyAddedToDeck(e, toPlayerId);
+            }
+            if (leftBoard) ReleasePilot(TakePilot(e));
+
+            // 迁入战场的路径不止 SpawnCard：能力把牌库/手牌/墓地的卡搬上场也走这里。
+            // 不在这里通知，「进入战场时」与连携对这条路径一律失明。
+            if (!leftBoard && toZone == ZoneRef.Board) NotifySummoned(e, played);
+
+            if (fromDeck && toZone == ZoneRef.Hand && fromPlayerId is 0 or 1)
+                e.DrawnFromReplacedDeckEpoch = Players[fromPlayerId].ReplacedDeckEpoch;
+
+            // 渴望沿用牌库取牌批次的计数，其中也包括超出手牌上限而入墓的牌。
+            if (fromDeck && toZone == ZoneRef.Hand && TurnNumber > 0)
+            {
+                var deckToHand = Schema.Counter("deck_cards_added_to_hand_this_turn");
+                WriteCounter(toPlayerId, deckToHand, ReadCounter(toPlayerId, deckToHand) + 1);
+                var deckToHandMatch = Schema.Counter("deck_cards_added_to_hand_this_match");
+                WriteCounter(toPlayerId, deckToHandMatch, ReadCounter(toPlayerId, deckToHandMatch) + 1);
+                if (e.Zone == ZoneRef.Hand)
+                    EmitEvent(new VmEvent { Kind = CoreEvent.OnDeckToHand, Subject = EntityRef.From(e), PlayerId = toPlayerId, Amount = 1 });
+            }
+            if (toZone == ZoneRef.Hand)
+            {
+                // 回手也产生加手牌事件，另保留专门监听回手的时机。爆牌由实际落点过滤。
+                bool mayDuplicate = leftBoard || fromCemetery || fromExArea || fromBanished;
+                NotifyHandAddition(e, toPlayerId, extraCards, mayDuplicate
+                    ? () => SpawnCard(e.Def.CardId, ZoneRef.Hand, toPlayerId, null, false) : null);
+                if (leftBoard && e.Zone == ZoneRef.Hand)
+                    EmitEvent(new VmEvent { Kind = CoreEvent.OnReturnToHand, Subject = EntityRef.From(e), PlayerId = toPlayerId });
+            }
+
+            // 融合素材区在卡离开手牌（打出 / 被变化 / 被烧毁 / 被弃牌）时清空。
+            // 清的是**实体**，fuse_count / fuse_cost / fuse_kinds 三个计数器留在卡上 ——
+            // 否则 Sinciro 打出时 Fanfare 读到 fuse_kinds = 0，整条逻辑断掉。
+            if (toZone != ZoneRef.FuseMaterial && (toZone == ZoneRef.Board
+                || toZone == ZoneRef.Cemetery || toZone == ZoneRef.Banished
+                || toZone == ZoneRef.None || toZone == ZoneRef.Deck))
+                ClearFuseMaterials(e);
+        }
+        finally
+        {
+            if (trackTo) EndDeckBatch(toPlayerId);
+            if (trackFrom) EndDeckBatch(fromPlayerId);
+        }
     }
 
     /// <summary>
@@ -1631,12 +1852,91 @@ public sealed class BattleState : IVmWorld
     ///   2. 场上或纹章区的 PassiveAura 里 ModifyKeywordNode(Grant) 给他的
     ///      —— 「当本卡在场时，我方其他随从获得【守护】」必须实时生效，
     ///         光环源离场或被沉默后立刻失效
+    /// <summary>读取当前费用，手牌的常驻修正按查询时的局面计算。</summary>
+    public int EffectiveCost(RuntimeEntity card)
+    {
+        if (card == null) return 0;
+        int storedCost = Math.Max(0, card.Cost);
+        if (card.Zone != ZoneRef.Hand) return storedCost;
+        if (card.NetHandCost is int synced) return synced;
+        if (card.IsSilenced || card.Def == null) return storedCost;
+
+        var abilities = (card.Def.Abilities ?? Array.Empty<AbilityDef>())
+            .Concat(ActiveGrants().Where(x => x.e == card).Select(x => x.ab));
+        Vm.VmEval eval = null;
+        Vm.VmScope scope = null;
+        long cost = storedCost;
+        foreach (var ability in abilities)
+        {
+            if (ability?.Trigger is not { Event: CoreEvent.PassiveAura, ActiveZone: ActiveZoneScope.Hand } trigger
+                || (trigger.DuringTurn == TurnOwnerScope.Self && card.PlayerId != ActivePlayer)
+                || (trigger.DuringTurn == TurnOwnerScope.Opponent && card.PlayerId == ActivePlayer)
+                || ability.Body?.Any(ModifyCostNode.IsHandCostRule) != true) continue;
+
+            // 条件中的费用属性读取现存费用，避免常驻公式递归引用报价。
+            eval ??= new Vm.VmEval(this, useStoredCosts: true);
+            scope ??= new Vm.VmScope { Controller = card.PlayerId, Owner = ZoneScope.Self, Source = Vm.EntityRef.From(card) };
+            scope.SourceAbility = ability;
+            try
+            {
+                if (eval.EvalBool(ability.Condition, scope)) cost += HandCostDelta(ability.Body, eval, scope);
+            }
+            catch (Vm.VmFaultException)
+            {
+                // 无法确定的公式不参与这次报价，也不改变对局随机序列。
+            }
+        }
+        return (int)Math.Clamp(cost, 0L, int.MaxValue);
+    }
+
+    private static long HandCostDelta(IReadOnlyList<EffectNode> body, Vm.VmEval eval, Vm.VmScope scope)
+    {
+        if (body == null) return 0;
+        long delta = 0;
+        foreach (var node in body)
+        {
+            if (!ModifyCostNode.IsHandCostRule(node) || !eval.EvalBool(node.If, scope)) continue;
+            if (node is ModifyCostNode modifier) delta += eval.EvalNum(modifier.Value, scope);
+            else if (node is ConditionalNode condition)
+                delta += HandCostDelta(eval.EvalBool(condition.Condition, scope) ? condition.Then : condition.Else, eval, scope);
+        }
+        return delta;
+    }
+
     /// <summary>
-    /// 该实体当前享有的常驻光环攻防修正（PassiveAura + ModifyStatsNode）。
-    /// 与 HasEffectiveKeyword 同构：扫全场与纹章区的 PassiveAura，按当时局面求值条件、
-    /// 回合限定与目标范围。早先把这类修正静态写死在创建时的面板上，
-    /// 于是「在你的回合中 +2/+0」「我方其他随从 +1/+1」全部失效或加错对象（174 号文档 三.7）。
+    /// 该实体当前享有的常驻光环攻防修正。按当时局面求值条件、回合限定与目标范围。
     /// </summary>
+    /// <summary>
+    /// 展开常驻光环体中的条件节点（ConditionalNode / node.If），只产出当前条件成立的叶子动作节点。
+    /// 这样 `aura: if overflow: ...` 与 `aura if overflow: ...` 在攻防 / 关键词 / 伤害修正 / 授予能力 / 双倍入手五条路径上完全等价。
+    /// </summary>
+    private static IEnumerable<Ast.EffectNode> ExpandAuraNodes(
+        IReadOnlyList<Ast.EffectNode> body, Vm.VmEval eval, Vm.VmScope scope)
+    {
+        if (body == null) yield break;
+        foreach (var n in body)
+        {
+            if (n == null) continue;
+            bool ifOk;
+            try { ifOk = n.If == null || eval.EvalBool(n.If, scope); }
+            catch { ifOk = false; }
+            if (!ifOk) continue;
+
+            if (n is Ast.ConditionalNode cn)
+            {
+                bool condOk;
+                try { condOk = cn.Condition == null || eval.EvalBool(cn.Condition, scope); }
+                catch { condOk = false; }
+                var branch = condOk ? cn.Then : cn.Else;
+                if (branch != null)
+                    foreach (var child in ExpandAuraNodes(branch, eval, scope))
+                        yield return child;
+                continue;
+            }
+            yield return n;
+        }
+    }
+
     public (int Atk, int Life) AuraStatBonus(RuntimeEntity target)
     {
         int atk = 0, life = 0;
@@ -1674,7 +1974,7 @@ public sealed class BattleState : IVmWorld
                     if (ab.Trigger.DuringTurn == Core.TurnOwnerScope.Self && src.PlayerId != ActivePlayer) continue;
                     if (ab.Trigger.DuringTurn == Core.TurnOwnerScope.Opponent && src.PlayerId == ActivePlayer) continue;
 
-                    foreach (var n in ab.Body)
+                    foreach (var n in ExpandAuraNodes(ab.Body, eval, scope))
                     {
                         if (n is not Ast.ModifyStatsNode ms || ms.Op != Ast.StatModOp.Add) continue;
                         if (ms.Attack == null && ms.Life == null) continue;
@@ -1700,12 +2000,12 @@ public sealed class BattleState : IVmWorld
         // HasEffectiveKeyword 与 QueryDamageModifiers 都在末尾扫了 _granted，
         // 唯独这里只扫 src.Def.Abilities。于是「赋予随从：在你的回合中 +2/+0」
         // 这类通过 GrantAbilityNode 授予的光环完全不生效。
-        foreach (var (ge, gab, _, _) in _granted.ToList())
+        foreach (var (ge, gab, _, _) in ActiveGrants().ToList())
         {
             // 与 HasEffectiveKeyword / QueryDamageModifiers 口径完全一致：
             // 纹章区里的实体同样能承载授予的常驻光环（182 号文档问题 1）。
             if (ge == null || ge.IsSilenced) continue;
-            if (ge.Zone != ZoneRef.Board && ge.Zone != ZoneRef.CrestArea) continue;
+            if (ge.Zone is not (ZoneRef.Board or ZoneRef.CrestArea or ZoneRef.Leader)) continue;
             if (gab?.Trigger == null || gab.Trigger.Event != CoreEvent.PassiveAura || gab.Body == null) continue;
             if (gab.Trigger.DuringTurn == Core.TurnOwnerScope.Self && ge.PlayerId != ActivePlayer) continue;
             if (gab.Trigger.DuringTurn == Core.TurnOwnerScope.Opponent && ge.PlayerId == ActivePlayer) continue;
@@ -1722,7 +2022,7 @@ public sealed class BattleState : IVmWorld
             catch { gcondOk = true; }
             if (!gcondOk) continue;
 
-            foreach (var n in gab.Body)
+            foreach (var n in ExpandAuraNodes(gab.Body, eval, gscope))
             {
                 if (n is not Ast.ModifyStatsNode ms || ms.Op != Ast.StatModOp.Add) continue;
                 if (!AuraTargets(eval, ms.Target, gscope, target)) continue;
@@ -1738,12 +2038,51 @@ public sealed class BattleState : IVmWorld
     /// 不能只信 MountInnateProperties：它只在出生那一刻跑一次，
     /// 既不会随光环源离场而撤销，也不会随光环源入场而补上。
     /// </summary>
+    private readonly HashSet<(int EntityId, int KeywordId)> _keywordQueries = new();
+
+    internal bool IsFanfareSuppressed(RuntimeEntity card, CardKind kind)
+    {
+        if (card == null || kind is not (CardKind.Follower or CardKind.Amulet)) return false;
+        var keyword = Schema.Keyword("suppress_fanfare");
+        return (kind == CardKind.Follower && HasEffectiveKeyword(card, keyword))
+            || HasEffectiveKeyword(Players[card.PlayerId].Leader, keyword);
+    }
+
     public bool HasEffectiveKeyword(RuntimeEntity target, SymbolId<KeywordTag> kw)
+        => MatchesEffectiveKeyword(target, kw, null);
+
+    internal bool HasEffectiveKeywordValue(RuntimeEntity target, SymbolId<KeywordTag> kw, int expected, int fallback)
+        => MatchesEffectiveKeyword(target, kw, value => (value ?? fallback) == expected);
+
+    private bool MatchesEffectiveKeyword(RuntimeEntity target, SymbolId<KeywordTag> kw, Func<int?, bool> matchesValue)
     {
         if (target == null || !kw.IsValid) return false;
-        if (target.Keywords.Contains(kw)) return true;
+        if (target.Keywords.Contains(kw)
+            && (matchesValue == null || matchesValue(target.KeywordValues.TryGetValue(kw, out var value) ? value : null)))
+            return true;
         if (target.IsSilenced) return false;
+        var key = (target.EntityId, kw.Id);
+        if (!_keywordQueries.Add(key)) return false;
+        try { return HasKeywordAura(target, kw, matchesValue); }
+        finally { _keywordQueries.Remove(key); }
+    }
 
+    internal List<RuntimeEntity> FilterEffectChoiceTargets(IEnumerable<RuntimeEntity> candidates, int controller)
+    {
+        var ambush = Schema.Keyword("ambush");
+        var aura = Schema.Keyword("aura");
+        var legal = candidates.Where(target => target != null && (target.Zone != ZoneRef.Board
+            || (!IsProtectedAmulet(target) && (target.PlayerId == controller
+                || (!HasEffectiveKeyword(target, ambush) && !HasEffectiveKeyword(target, aura)))))).ToList();
+
+        var forceTarget = Schema.Keyword("taunt_only_me");
+        var forced = legal.Where(target => target.Zone == ZoneRef.Board && target.PlayerId != controller
+            && HasEffectiveKeyword(target, forceTarget)).ToList();
+        return forced.Count > 0 ? forced : legal;
+    }
+
+    private bool HasKeywordAura(RuntimeEntity target, SymbolId<KeywordTag> kw, Func<int?, bool> matchesValue)
+    {
         var eval = new Vm.VmEval(this);
         for (int pid = 0; pid < 2; pid++)
         {
@@ -1754,8 +2093,6 @@ public sealed class BattleState : IVmWorld
             foreach (var src in sources)
             {
                 if (src?.Def?.Abilities == null || src.IsSilenced) continue;
-                if (src.EntityId == target.EntityId) continue;   // 自身已在上文判过
-
                 var scope = new Vm.VmScope
                 {
                     Owner = ZoneScope.Self,
@@ -1770,16 +2107,17 @@ public sealed class BattleState : IVmWorld
                     // 带上来源能力：左上角点开这条光环时要能高亮对应的那句话。
                     scope.SourceAbility = ab;
 
-                    bool condOk;
-                    try { condOk = ab.Condition == null || eval.EvalBool(ab.Condition, scope); }
-                    catch { condOk = true; }
-                    if (!condOk) continue;
+                    if (ab.Trigger.DuringTurn == TurnOwnerScope.Self && src.PlayerId != ActivePlayer) continue;
+                    if (ab.Trigger.DuringTurn == TurnOwnerScope.Opponent && src.PlayerId == ActivePlayer) continue;
 
-                    foreach (var n in ab.Body)
+                    if (ab.Condition != null && !eval.EvalBool(ab.Condition, scope)) continue;
+                    foreach (var n in ExpandAuraNodes(ab.Body, eval, scope))
                     {
                         if (n is not Ast.ModifyKeywordNode mk) continue;
                         if (mk.Op != Ast.KeywordOp.Grant || !mk.Keyword.Equals(kw)) continue;
-                        if (AuraTargets(eval, mk.Target, scope, target)) return true;
+                        if (AuraTargets(eval, mk.Target, scope, target, allowHandFollowerFallback: kw.Name != "cannot_be_played")
+                            && (matchesValue == null || matchesValue(mk.Value != null ? eval.EvalNum(mk.Value, scope) : null)))
+                            return true;
                     }
                 }
             }
@@ -1793,11 +2131,10 @@ public sealed class BattleState : IVmWorld
         //   · 目标是否受光环影响交给 AuraTargets 判定，
         //     **不能**写死「只能作用于宿主自己」—— 否则
         //     「赋予 A 一条：使你的其他随从获得守护」永远不生效。
-        var evalKw = new Vm.VmEval(this);
-        foreach (var (ge, gab, _, _) in _granted.ToList())
+        foreach (var (ge, gab, _, _) in ActiveGrants().ToList())
         {
             if (ge == null || ge.IsSilenced) continue;
-            if (ge.Zone != ZoneRef.Board && ge.Zone != ZoneRef.CrestArea) continue;
+            if (ge.Zone is not (ZoneRef.Board or ZoneRef.CrestArea or ZoneRef.Leader)) continue;
             if (gab?.Trigger == null || gab.Trigger.Event != CoreEvent.PassiveAura) continue;
             if (gab.Body == null) continue;
             if (gab.Trigger.DuringTurn == Core.TurnOwnerScope.Self && ge.PlayerId != ActivePlayer) continue;
@@ -1810,16 +2147,14 @@ public sealed class BattleState : IVmWorld
                 Source = Vm.EntityRef.From(ge),
                 SourceAbility = gab,
             };
-            bool condOk;
-            try { condOk = gab.Condition == null || evalKw.EvalBool(gab.Condition, gscope); }
-            catch { condOk = true; }
-            if (!condOk) continue;
-
-            foreach (var n in gab.Body)
+            if (gab.Condition != null && !eval.EvalBool(gab.Condition, gscope)) continue;
+            foreach (var n in ExpandAuraNodes(gab.Body, eval, gscope))
                 if (n is Ast.ModifyKeywordNode mk2
                     && mk2.Op == Ast.KeywordOp.Grant && mk2.Keyword.Equals(kw))
                 {
-                    if (AuraTargets(evalKw, mk2.Target, gscope, target)) return true;
+                    if (AuraTargets(eval, mk2.Target, gscope, target, allowHandFollowerFallback: kw.Name != "cannot_be_played")
+                        && (matchesValue == null || matchesValue(mk2.Value != null ? eval.EvalNum(mk2.Value, gscope) : null)))
+                        return true;
                 }
         }
 
@@ -1867,7 +2202,7 @@ public sealed class BattleState : IVmWorld
                     catch { condOk = true; }
                     if (!condOk) continue;
 
-                    foreach (var n in ab.Body)
+                    foreach (var n in ExpandAuraNodes(ab.Body, eval, scope))
                     {
                         if (n is not Ast.DamageModifierNode dm) continue;
                         if (AuraTargets(eval, dm.Target, scope, target)) yield return (dm, scope);
@@ -1885,10 +2220,10 @@ public sealed class BattleState : IVmWorld
         //     否则「赋予 A：使你的主战者受到的伤害 -1」永远不生效。
         // scope 的 Source/Controller 也必须指向**宿主 ge**，
         // 早先写成 target 会让条件里的 $self 读错实体。
-        foreach (var (ge, gab, _, _) in _granted.ToList())
+        foreach (var (ge, gab, _, _) in ActiveGrants().ToList())
         {
             if (ge == null || ge.IsSilenced) continue;
-            if (ge.Zone != ZoneRef.Board && ge.Zone != ZoneRef.CrestArea) continue;
+            if (ge.Zone is not (ZoneRef.Board or ZoneRef.CrestArea or ZoneRef.Leader)) continue;
             if (gab?.Trigger == null || gab.Trigger.Event != CoreEvent.PassiveAura) continue;
             if (gab.Body == null) continue;
             if (gab.Trigger.DuringTurn == Core.TurnOwnerScope.Self && ge.PlayerId != ActivePlayer) continue;
@@ -1906,13 +2241,14 @@ public sealed class BattleState : IVmWorld
             catch { condOk = true; }
             if (!condOk) continue;
 
-            foreach (var n in gab.Body)
+            foreach (var n in ExpandAuraNodes(gab.Body, eval, gscope))
                 if (n is Ast.DamageModifierNode dm2 && AuraTargets(eval, dm2.Target, gscope, target))
                     yield return (dm2, gscope);
         }
     }
 
-    private bool AuraTargets(Vm.VmEval eval, Ast.TargetSpec spec, Vm.VmScope scope, RuntimeEntity target)
+    private bool AuraTargets(Vm.VmEval eval, Ast.TargetSpec spec, Vm.VmScope scope, RuntimeEntity target,
+        bool allowHandFollowerFallback = true)
     {
         if (spec == null || target == null) return false;
         var norm = Vm.CardVm.NormalizeZoneWhere(spec);
@@ -1934,7 +2270,7 @@ public sealed class BattleState : IVmWorld
         //   2. 归属方要比的是**光环持有者**（scope.Controller），
         //      早先比 ActivePlayer，对手的光环会错误地套到我方手牌上。
         // 另外必须真的核对 Where，否则「友方随从」这类限定被整段跳过。
-        if (norm.SourceKind == Ast.TargetSourceKind.Zone
+        if (allowHandFollowerFallback && norm.SourceKind == Ast.TargetSourceKind.Zone
             && target.Zone == ZoneRef.Hand && target.Def?.Kind == CardKind.Follower)
         {
             int auraOwner = scope.Controller;
@@ -1952,6 +2288,37 @@ public sealed class BattleState : IVmWorld
         }
 
         return false;
+    }
+
+    internal IEnumerable<(AuraGrantSource Source, AbilityDef Ability)> AuraGrantedAbilities(RuntimeEntity target, CoreEvent moment)
+    {
+        if (target == null || target.IsSilenced || target.Zone is not (ZoneRef.Board or ZoneRef.Leader or ZoneRef.CrestArea)) yield break;
+
+        var printed = Players.SelectMany(p => p.Board.Concat(p.CrestArea))
+            .SelectMany(e => (e.Def?.Abilities ?? Array.Empty<AbilityDef>()).Select(a => (Source: e, Aura: a)));
+        var granted = ActiveGrants().Select(g => (Source: g.e, Aura: g.ab));
+        var eval = new VmEval(this);
+        foreach (var (source, aura) in printed.Concat(granted))
+        {
+            if (source == null || source.IsSilenced || source.Zone is not (ZoneRef.Board or ZoneRef.CrestArea or ZoneRef.Leader)) continue;
+            if (aura?.Trigger is not { Event: CoreEvent.PassiveAura, ActiveZone: ActiveZoneScope.Board } || aura.Body == null) continue;
+            if (aura.Trigger.DuringTurn == TurnOwnerScope.Self && source.PlayerId != ActivePlayer) continue;
+            if (aura.Trigger.DuringTurn == TurnOwnerScope.Opponent && source.PlayerId == ActivePlayer) continue;
+
+            var sourceRef = EntityRef.From(source);
+            var scope = new VmScope { Controller = source.PlayerId, Source = sourceRef, SourceAbility = aura };
+            if (!eval.EvalBool(aura.Condition, scope)) continue;
+            foreach (var grant in ExpandAuraNodes(aura.Body, eval, scope).OfType<GrantAbilityNode>())
+            {
+                var trigger = grant.Granted?.Trigger;
+                if (trigger == null || (trigger.Event != moment && trigger.SecondaryEvent != moment)) continue;
+                if (AuraTargets(eval, grant.Target, scope, target, allowHandFollowerFallback: false))
+                {
+                    var origin = new AuraGrantSource(source.EntityId, source.EntrySerial, aura);
+                    if (!target.IsAbilityLost(grant.Granted, origin)) yield return (origin, grant.Granted);
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -1975,9 +2342,12 @@ public sealed class BattleState : IVmWorld
         {
             if (dm.Kind != Ast.DamageAuraKind.TakenDelta) continue;
             if ((dm.SourceMask & source) == 0) continue;
+            if (!MatchesIncoming(dm, scope, amount, eval)) continue;
             int x;
             try { x = eval.EvalNum(dm.Amount, scope); } catch { continue; }
+            if (dm.Charges > 0 && (dealt <= 0 || x == 0)) continue;
             dealt = dm.IsReduction ? dealt - x : dealt + x;
+            ConsumeDamageCharge(dm, scope);
             // 绝不能在这里提前 return 0（181 号文档 1）：
             // 同一目标可能同时挂着「受到 -1」和「受到 +1」两条修正，
             // 第一轮算到 0 就退出的话，后面的 +1 增伤被整个吞掉；
@@ -2000,12 +2370,25 @@ public sealed class BattleState : IVmWorld
         {
             if (dm.Kind != Ast.DamageAuraKind.TakenCap) continue;
             if ((dm.SourceMask & source) == 0) continue;
+            if (!MatchesIncoming(dm, scope, amount, eval)) continue;
             int x;
             try { x = eval.EvalNum(dm.Amount, scope); } catch { continue; }
             if (x < 0) x = 0;
-            if (dealt > x) dealt = x;
+            if (dealt <= x) continue;
+            dealt = x;
+            ConsumeDamageCharge(dm, scope);
         }
         return Math.Max(0, dealt);
+    }
+
+    private static bool MatchesIncoming(DamageModifierNode modifier, VmScope scope, int amount, VmEval eval)
+        => (modifier.Charges == 0 || scope.SourceAbility?.DamageChargesRemaining > 0)
+            && (modifier.MaxIncoming == null || (amount > 0 && amount <= eval.EvalNum(modifier.MaxIncoming, scope)));
+
+    private void ConsumeDamageCharge(DamageModifierNode modifier, VmScope scope)
+    {
+        if (modifier.Charges == 0 || scope.SourceAbility is not { } ability) return;
+        if (--ability.DamageChargesRemaining == 0) _granted.RemoveAll(g => g.ab == ability);
     }
 
     /// <summary>
@@ -2025,8 +2408,6 @@ public sealed class BattleState : IVmWorld
                             Ast.DamageSourceMask source = Ast.DamageSourceMask.Ability,
                             RuntimeEntity sourceEntity = null)
     {
-        if (target == null || amount <= 0) return;
-
         // OnDamaged 由 CombatResolver.ApplyDamage 内部统一通过 EmitOrEnqueue 发出，
         // 这里**绝不能再发一次**。
         //
@@ -2137,7 +2518,12 @@ public sealed class BattleState : IVmWorld
     /// <summary>IVmWorld 接口实现：能力破坏，受保护拦截。</summary>
     void IVmWorld.DestroyEntity(RuntimeEntity e) => DestroyEntity(e);
 
-    public void DestroyEntity(RuntimeEntity e, bool byRule = false, bool bySuperEvolved = false)
+    public void DestroyEntity(RuntimeEntity e, bool byRule = false, bool bySuperEvolved = false,
+        EntityRef? effectSource = null, bool fromFanfare = false)
+        => DestroyByEffect(e, byRule, bySuperEvolved, allowLeaveReplacement: true, effectSource, fromFanfare);
+
+    private void DestroyByEffect(RuntimeEntity e, bool byRule, bool bySuperEvolved, bool allowLeaveReplacement,
+        EntityRef? effectSource = null, bool fromFanfare = false)
     {
         if (e == null) return;
         if (e.Zone != ZoneRef.Board) return;
@@ -2146,38 +2532,20 @@ public sealed class BattleState : IVmWorld
         // 这条规则之前完全没有实现，法术可以直接炸死刚超进化的随从。
         if (e.IsSuperEvolved && e.PlayerId == ActivePlayer) return;
 
-        // 土之印 / Clue 护符不能被能力破坏（R-6.2）。
-        // 它们只能因「层数归 0」而规则性破坏。
-        // byRule = true 表示「规则性收尾」（层数归 0），不受保护拦截。
-        if (!byRule && IsProtectedAmulet(e)) return;
+        // 土之印或线索层数归零由规则破坏，能力破坏需要通过保护判定。
+        if (!byRule && (IsProtectedAmulet(e)
+            || HasEffectiveKeyword(e, Schema.Keyword("cannot_destroy"))
+            || IsImmuneToEffectFrom(e))) return;
 
-        // 「不能被破坏」关键词（cannot_destroy）。
-        // 这个关键词之前只有写入、从来没有读取点——
-        // 卡面写着 Can't be destroyed 也照样一把炸掉。
-        if (e.Keywords.Contains(Schema.Keyword("cannot_destroy"))) return;
-
-        // 「不受能力影响」：连能力造成的破坏也免疫，无例外。
-        //
-        // 这里**不需要**给「规则性收尾」开口子：生命归零走的是
-        // DestroyByState（ProcessStateBasedActions 的收尾），
-        // 压根不经过本方法；byRule 目前只有「土之印层数归 0」一处，
-        // 那同样是能力结算的结果，理应一起被免疫。
-        if (IsImmuneToEffectFrom(e)) return;
-
-        // 「以消失替代破坏」：先跑一次离场时触发链。
-        // 卡面写 "When this card leaves the field, banish it." 的实体
-        // （Ghost 是典型）会在这一步被搬到放逐区；此时它已不在战场，
-        // 后面整条破坏流程自然失去目标。
-        //
-        // 这正是「替代」与「事后补救」的区别：先破坏再被 OnLeaveField 挪走，
-        // shadow 已经加了、DestroyedThisMatch 已经记了、墓场已经走过一遭。
-        if (ShouldBanishOnLeave(e))
+        // 已由消失改为破坏时直接结算，避免两个替代效果反复改写同一次离场。
+        if (allowLeaveReplacement && ShouldBanishOnLeave(e))
         {
-            BanishEntity(e);
-            if (e.Zone != ZoneRef.Board) return;
+            BanishResolved(e, bySuperEvolved: bySuperEvolved);
+            return;
         }
 
         int owner = e.PlayerId;
+        if (e.Life > 0) e.LifeBeforeDestruction = e.Life;
         var snap = e.TakeSnapshot();
 
         // 必须在**移到墓地之前**拍快照：EntityRef.From(e) 会当场取一份 Snapshot，
@@ -2197,7 +2565,9 @@ public sealed class BattleState : IVmWorld
         PlaceInZone(e, ZoneRef.Cemetery, owner);
 
         Players[owner].DestroyedThisMatch.Add(snap);
+        Players[owner].LeftThisMatch.Add(snap);
         Players[owner].DestroyedThisTurn.Add(snap);
+        if (ActivePlayer == 1 - owner) Players[owner].DestroyedDuringOpponentTurn.Add(snap);
 
         var shadow = Schema.Counter("shadow");
         WriteCounter(owner, shadow, ReadCounter(owner, shadow) + 1);
@@ -2220,9 +2590,12 @@ public sealed class BattleState : IVmWorld
         {
             Kind = CoreEvent.OnDestroy,
             Subject = WithNewSerial(boardRef),
+            Object = effectSource,
+            SecondaryAmount = fromFanfare ? 1 : 0,
             PlayerId = owner,
             KnockedBackBySuperEvolve = bySuperEvolved,
         });
+        ReleasePilot(TakePilot(e));
     }
 
     /// <summary>
@@ -2317,33 +2690,21 @@ public sealed class BattleState : IVmWorld
     }
 
     private static bool ShouldBanishOnLeave(RuntimeEntity e)
-    {
-        if (e?.Def?.Abilities == null || e.IsSilenced) return false;
-        foreach (var ab in e.Def.Abilities)
-        {
-            if (ab?.Trigger == null || ab.Trigger.Event != CoreEvent.OnLeaveField) continue;
-            if (ab.Body == null) continue;
-            foreach (var n in ab.Body)
-            {
-                if (n is Ast.MoveZoneNode mz
-                    && mz.ToZone == ZoneRef.Banished
-                    && mz.Target != null
-                    && mz.Target.SourceKind == Ast.TargetSourceKind.Slot
-                    && (mz.Target.Slot == Ast.TargetSpec.SlotTrigger
-                        || mz.Target.Slot == Ast.TargetSpec.SlotSelf))
-                    return true;
-            }
-        }
-        return false;
-    }
+        => !e.IsSilenced && e.Def?.Abilities?.Any(IsLegacyBanishOnLeave) == true;
+
+    // 旧卡以单条自体离场监听声明离场替代。运行时由移区入口统一处理。
+    internal static bool IsLegacyBanishOnLeave(AbilityDef ability)
+        => ability?.Trigger is { Event: CoreEvent.OnLeaveField, ActiveZone: ActiveZoneScope.Board,
+            DuringTurn: TurnOwnerScope.Any, SecondaryEvent: null, MaxTriggersPerTurn: 0 } trigger
+            && (trigger.SubjectFilter == null || trigger.SubjectFilter is { SourceKind: TargetSourceKind.Slot, Slot: TargetSpec.SlotSelf })
+            && ability.Condition is null or ConstBoolExpr { Value: true }
+            && (ability.Costs == null || ability.Costs.Count == 0)
+            && ability.Body is { Count: 1 }
+            && ability.Body[0] is MoveZoneNode { ToZone: ZoneRef.Banished, If: null or ConstBoolExpr { Value: true },
+                Target: { SourceKind: TargetSourceKind.Slot, Slot: TargetSpec.SlotSelf or TargetSpec.SlotTrigger } };
 
     /// <summary>
-    /// 放逐（Banish）：进放逐区，不触发 OnDestroy，不加 shadow。
-    ///
-    /// 先发 OnLeaveField，再移区，最后发 OnBanish。
-    /// 不能反过来：MoveEntity 内部也会对「离开战场」补发一次 OnLeaveField，
-    /// 两条路径叠加时事件发两次，而 OnBanish 反而一次都没有——
-    /// 于是「当被放逐时」类能力全体失明。
+    /// 放逐前检查移区替代。真正放逐时由 MoveEntity 发离场事件，再发 OnBanish。
     /// </summary>
     public void BanishEntity(RuntimeEntity e)
     {
@@ -2351,10 +2712,159 @@ public sealed class BattleState : IVmWorld
 
         // 「不受能力影响」：能力消失无效。
         if (IsImmuneToEffectFrom(e)) return;
+        BanishResolved(e);
+    }
+
+    private void BanishResolved(RuntimeEntity e, bool allowDestroyReplacement = true, bool bySuperEvolved = false)
+    {
+        if (allowDestroyReplacement && e.Zone == ZoneRef.Board && !e.IsSilenced
+            && HasEffectiveKeyword(e, Schema.Keyword("destroy_instead_of_banish")))
+        {
+            DestroyByEffect(e, byRule: false, bySuperEvolved: bySuperEvolved, allowLeaveReplacement: false);
+            return;
+        }
         // OnLeaveField 由 MoveEntity 统一发一次（它只在「离开战场」时发）。
         // 这里手发会与之叠加成两次，而 OnBanish 反倒一次都没有。
+        var origin = e.Zone;
         MoveEntity(e, ZoneRef.Banished, e.PlayerId);
-        EmitEvent(new VmEvent { Kind = CoreEvent.OnBanish, Subject = EntityRef.From(e) });
+        if (e.Zone == ZoneRef.Banished)
+            EmitEvent(new VmEvent { Kind = CoreEvent.OnBanish, Subject = EntityRef.From(e), SecondaryAmount = (int)origin });
+    }
+
+    internal bool MountPilot(RuntimeEntity vehicle, RuntimeEntity pilot, bool preserveState)
+    {
+        if (vehicle?.Zone != ZoneRef.Board || pilot?.Zone != ZoneRef.Board || vehicle == pilot
+            || vehicle.PlayerId != pilot.PlayerId || pilot.Def?.Kind != CardKind.Follower
+            || vehicle.Def?.Kind != CardKind.Follower || vehicle.IsSilenced || vehicle.IsManeuvering || pilot.IsManeuvering
+            || !HasEffectiveKeyword(vehicle, Schema.Keyword("maneuver")) || IsImmuneToEffectFrom(pilot, EntityRef.From(vehicle))) return false;
+
+        Detach(pilot);
+        pilot.EntrySerial++;
+        pilot.Zone = ZoneRef.None;
+        _all.Remove(pilot);
+        _maneuvers.Add(vehicle.EntityId, (pilot, preserveState));
+        vehicle.IsManeuvering = true;
+        EmitEvent(new VmEvent { Kind = CoreEvent.OnManeuver, PlayerId = vehicle.PlayerId,
+            Subject = EntityRef.From(vehicle), Object = EntityRef.From(pilot) });
+        return true;
+    }
+
+    private (RuntimeEntity Pilot, bool PreserveState) TakePilot(RuntimeEntity vehicle)
+    {
+        if (!_maneuvers.Remove(vehicle.EntityId, out var pending)) return default;
+        vehicle.IsManeuvering = false;
+        return pending;
+    }
+
+    private void ReleasePilot((RuntimeEntity Pilot, bool PreserveState) pending)
+    {
+        var pilot = pending.Pilot;
+        if (pilot == null) return;
+        int owner = pilot.PlayerId;
+        var board = Players[owner].Board;
+        if (board.Count >= Rules.MaxBoardSize)
+        {
+            RemovePilot(pilot);
+            return;
+        }
+
+        if (!pending.PreserveState)
+        {
+            int cardId = pilot.Def.CardId;
+            RemovePilot(pilot);
+            pilot = CreateEntity(cardId, ZoneRef.None, owner);
+        }
+        else _all.Add(pilot);
+        pilot.EntrySerial++;
+        pilot.Zone = ZoneRef.Board;
+        pilot.EnteredTurn = PlayerTurnNumber(owner);
+        pilot.BoardEntryOrder = _nextBoardEntryOrder++;
+        board.Add(pilot);
+        EmitEvent(new VmEvent { Kind = CoreEvent.OnDismount, PlayerId = owner, Subject = EntityRef.From(pilot) });
+    }
+
+    internal void CancelManeuver(RuntimeEntity vehicle)
+    {
+        var pending = TakePilot(vehicle);
+        if (pending.Pilot != null) RemovePilot(pending.Pilot);
+    }
+
+    private void RemovePilot(RuntimeEntity pilot)
+    {
+        ClearGrantedAbilities(pilot);
+        ClearFuseMaterials(pilot);
+        _all.Remove(pilot);
+    }
+
+    internal RuntimeEntity MergeBoard(RuntimeEntity source, RuntimeEntity partner, int resultCardId,
+        MergeRemoval removal, EntityRef? effectSource = null)
+    {
+        if (source?.Zone != ZoneRef.Board || partner?.Zone != ZoneRef.Board || source.EntityId == partner.EntityId
+            || source.PlayerId != partner.PlayerId || IsImmuneToEffectFrom(partner, effectSource ?? EntityRef.From(source)))
+            return null;
+        if (CardDefOf(resultCardId)?.Kind is not (CardKind.Follower or CardKind.Amulet)) return null;
+        int playerId = source.PlayerId;
+        var board = Players[playerId].Board;
+        if (!board.Contains(source) || !board.Contains(partner) || board.Count - 2 >= Rules.MaxBoardSize) return null;
+
+        var sourcePilot = TakePilot(source);
+        var partnerPilot = TakePilot(partner);
+        if (removal == MergeRemoval.Banish)
+        {
+            BanishResolved(source);
+            BanishResolved(partner);
+        }
+        else
+        {
+            RemoveBoardMaterial(source);
+            RemoveBoardMaterial(partner);
+        }
+        var result = SpawnCard(resultCardId, ZoneRef.Board, playerId);
+        if (result?.Zone == ZoneRef.Board)
+            EmitEvent(new VmEvent { Kind = CoreEvent.OnBoardMerge, PlayerId = playerId, Subject = EntityRef.From(result) });
+        ReleasePilot(sourcePilot);
+        ReleasePilot(partnerPilot);
+        return result?.Zone == ZoneRef.Board ? result : null;
+    }
+
+    private void RemoveBoardMaterial(RuntimeEntity entity)
+    {
+        Detach(entity);
+        entity.EntrySerial++;
+        entity.Zone = ZoneRef.None;
+        _all.Remove(entity);
+        RestoreOriginalDef(entity);
+        ClearFuseMaterials(entity);
+        ClearGrantedAbilities(entity);
+    }
+
+    internal bool CanBury(int playerId, int count)
+        => count > 0 && Players[playerId].Board.Count <= Rules.MaxBoardSize - count;
+
+    internal bool BuryFollowers(int playerId, IReadOnlyList<RuntimeEntity> followers)
+    {
+        var hand = Players[playerId].Hand;
+        if (!CanBury(playerId, followers.Count) || followers.Distinct().Count() != followers.Count
+            || followers.Any(f => f?.Def?.Kind != CardKind.Follower || !hand.Contains(f))) return false;
+
+        foreach (var follower in followers)
+        {
+            follower.Keywords.Clear();
+            follower.KeywordValues.Clear();
+            follower.IsSilenced = true;
+            ClearGrantedAbilities(follower);
+            MoveEntity(follower, ZoneRef.Board, playerId);
+        }
+        var matchCount = Schema.Counter("burial_rite");
+        var turnCount = Schema.Counter("burial_rite_this_turn");
+        foreach (var follower in followers)
+        {
+            DestroyByState(follower);
+            WriteCounter(playerId, matchCount, ReadCounter(playerId, matchCount) + 1);
+            WriteCounter(playerId, turnCount, ReadCounter(playerId, turnCount) + 1);
+            EmitEvent(new VmEvent { Kind = CoreEvent.OnBurialRite, PlayerId = playerId, Subject = EntityRef.From(follower), Amount = 1 });
+        }
+        return true;
     }
 
     public void RemoveEntity(RuntimeEntity e) => _all.Remove(e);
@@ -2443,9 +2953,11 @@ public sealed class BattleState : IVmWorld
                 var (aAtk, aLife) = AuraStatBonus(e);
                 if (aAtk != e.AppliedAuraAtk || aLife != e.AppliedAuraLife)
                 {
+                    int oldLife = e.Life;
                     e.Attack = Math.Max(0, e.Attack - e.AppliedAuraAtk + aAtk);
                     e.Life = Math.Max(0, e.Life - e.AppliedAuraLife + aLife);
                     e.MaxLife = Math.Max(0, e.MaxLife - e.AppliedAuraLife + aLife);
+                    if (oldLife > 0 && e.Life <= 0) e.LifeBeforeDestruction = oldLife;
                     e.AppliedAuraAtk = aAtk;
                     e.AppliedAuraLife = aLife;
                 }
@@ -2483,13 +2995,14 @@ public sealed class BattleState : IVmWorld
         // 「离场时改为放逐」在**生命归 0 这条路径**上同样生效。
         // 之前这条替代只写在 DestroyEntity（能力破坏）里，于是 Ghost 战死时
         // 照样进墓地、shadow +1、还进了 DestroyedThisMatch —— 与它自己的卡面相反。
-        if (ShouldBanishOnLeave(e))
+        if (ShouldBanishOnLeave(e) && !IsImmuneToEffectFrom(e))
         {
-            BanishEntity(e);
-            if (e.Zone != ZoneRef.Board) return;
+            BanishResolved(e, allowDestroyReplacement: false);
+            return;
         }
 
         int owner = e.PlayerId;
+        if (e.Life > 0) e.LifeBeforeDestruction = e.Life;
         var snap = e.TakeSnapshot();
 
         // 必须**在移到墓地之前**拍 EntityRef：
@@ -2504,7 +3017,9 @@ public sealed class BattleState : IVmWorld
         PlaceInZone(e, ZoneRef.Cemetery, owner);
 
         Players[owner].DestroyedThisMatch.Add(snap);
+        Players[owner].LeftThisMatch.Add(snap);
         Players[owner].DestroyedThisTurn.Add(snap);
+        if (ActivePlayer == 1 - owner) Players[owner].DestroyedDuringOpponentTurn.Add(snap);
 
         var shadow = Schema.Counter("shadow");
         WriteCounter(owner, shadow, ReadCounter(owner, shadow) + 1);
@@ -2538,11 +3053,16 @@ public sealed class BattleState : IVmWorld
             // ProcessStateBasedActions(bySuperEvolved) -> DestroyByState。
             KnockedBackBySuperEvolve = bySuperEvolved,
         });
+        ReleasePilot(TakePilot(e));
     }
 
     // ---------- 生成 / 变形 / 授予 ----------
 
     public RuntimeEntity SpawnCard(int cardId, ZoneRef toZone, int toPlayerId)
+        => SpawnCard(cardId, toZone, toPlayerId, null);
+
+    internal RuntimeEntity SpawnCard(int cardId, ZoneRef toZone, int toPlayerId,
+        ICollection<RuntimeEntity> extraCards, bool allowDuplicate = true)
     {
         // 效果召唤应当命中真实卡定义。命中不了就会造出 Def == null 的空壳，
         // 后续一切按 Kind / Name / Abilities 的判定全部静默失效 ——
@@ -2555,23 +3075,69 @@ public sealed class BattleState : IVmWorld
         // 明明总表里有完整定义，只是还没登记进本局。
         if (CardDefOf(cardId) == null) UnresolvedSpawnCount++;
 
-        var e = CreateEntity(cardId, toZone, toPlayerId);
-        // 凭空生成进手牌的卡（召唤 / 复制 / 发现 / 加入手牌）也要发 OnAddToHand：
-        // 否则「每当卡牌加入你的手牌时」这类监听对衍生卡 100% 失明（174 号文档 三.7）。
-        if (toZone == ZoneRef.Hand && e != null && e.Zone == ZoneRef.Hand)
-            EmitEvent(new VmEvent { Kind = CoreEvent.OnAddToHand, Subject = EntityRef.From(e), PlayerId = toPlayerId });
-        // 召唤进场的随从同样要发「进入战场时」并加连携。
-        // 早期只在 TurnRunner.PlayCard 里手写发事件，于是 Summon / Reanimate /
-        // Invoke / 复制这几条路径造出来的实体对「进入战场时」完全失明。
-        NotifySummoned(e);
-        return e;
+        bool trackDeck = toZone == ZoneRef.Deck;
+        if (trackDeck) BeginDeckBatch(toPlayerId);
+        try
+        {
+            var e = CreateEntity(cardId, toZone, toPlayerId);
+            // 凭空生成进手牌的卡（召唤 / 复制 / 发现 / 加入手牌）也要发 OnAddToHand：
+            // 否则「每当卡牌加入你的手牌时」这类监听对衍生卡 100% 失明（174 号文档 三.7）。
+            if (toZone == ZoneRef.Hand)
+                NotifyHandAddition(e, toPlayerId, extraCards, allowDuplicate
+                    ? () => SpawnCard(cardId, ZoneRef.Hand, toPlayerId, null, false) : null);
+            if (toZone == ZoneRef.Deck && e != null && e.Zone == ZoneRef.Deck && TurnNumber > 0)
+                NotifyAddedToDeck(e, toPlayerId);
+            // 召唤进场的随从同样要发「进入战场时」并加连携。
+            // 早期只在 TurnRunner.PlayCard 里手写发事件，于是 Summon / Reanimate /
+            // Invoke / 复制这几条路径造出来的实体对「进入战场时」完全失明。
+            NotifySummoned(e);
+            return e;
+        }
+        finally
+        {
+            if (trackDeck) EndDeckBatch(toPlayerId);
+        }
+    }
+
+    private void NotifyHandAddition(RuntimeEntity entity, int playerId, ICollection<RuntimeEntity> extraCards,
+        Func<RuntimeEntity> createExtra)
+    {
+        if (entity == null) return;
+        if (entity.Zone == ZoneRef.Hand)
+            EmitEvent(new VmEvent { Kind = CoreEvent.OnAddToHand, Subject = EntityRef.From(entity),
+                PlayerId = playerId, Amount = Players[playerId].Hand.Count });
+        if (createExtra == null || entity.Def == null || !ShouldDuplicateHandAddition(entity.Def.CardId, playerId)) return;
+        var extra = createExtra();
+        if (extra?.Zone == ZoneRef.Hand) extraCards?.Add(extra);
+    }
+
+    private bool ShouldDuplicateHandAddition(int cardId, int playerId)
+    {
+        var eval = new VmEval(this);
+        bool Matches(RuntimeEntity host, AbilityDef ability)
+        {
+            if (host.IsSilenced || ability?.Trigger?.Event != CoreEvent.PassiveAura || ability.Body == null) return false;
+            if (ability.Trigger.DuringTurn == TurnOwnerScope.Self && ActivePlayer != host.PlayerId) return false;
+            if (ability.Trigger.DuringTurn == TurnOwnerScope.Opponent && ActivePlayer == host.PlayerId) return false;
+            var scope = new VmScope { Owner = ZoneScope.Self, Controller = host.PlayerId, Source = EntityRef.From(host) };
+            return eval.EvalBool(ability.Condition, scope)
+                && ExpandAuraNodes(ability.Body, eval, scope).OfType<DuplicateHandAdditionsNode>()
+                    .Any(node => node.CardId == cardId && scope.ResolvePlayer(node.Owner) == playerId);
+        }
+
+        foreach (var player in Players)
+        foreach (var host in player.Board.Concat(player.CrestArea))
+            if (host.Def?.Abilities?.Any(ability => Matches(host, ability)) == true) return true;
+        return ActiveGrants().Any(g => g.e != null && g.e.Zone is ZoneRef.Board or ZoneRef.CrestArea && Matches(g.e, g.ab));
     }
 
     /// <summary>
     /// 通知「一个实体刚刚进入战场」：连携 +1（仅随从），再发 OnEnterField / OnSummon。
     /// 幂等：e 不在战场时直接返回，所以可以在多条进场路径上重复调用。
     /// </summary>
-    public void NotifySummoned(RuntimeEntity e)
+    public void NotifySummoned(RuntimeEntity e) => NotifySummoned(e, played: false);
+
+    private void NotifySummoned(RuntimeEntity e, bool played)
     {
         if (e == null || e.Zone != ZoneRef.Board) return;
         if (e.Def?.Kind == Ast.CardKind.Follower)
@@ -2585,7 +3151,7 @@ public sealed class BattleState : IVmWorld
             }
         }
         EmitEvent(new VmEvent { Kind = CoreEvent.OnEnterField, Subject = EntityRef.From(e) });
-        EmitEvent(new VmEvent { Kind = CoreEvent.OnSummon, Subject = EntityRef.From(e) });
+        EmitEvent(new VmEvent { Kind = CoreEvent.OnSummon, Subject = EntityRef.From(e), SecondaryAmount = played ? 0 : 1 });
     }
 
     /// <summary>本回合被「打出」的随从 —— 它们的协作计数推迟到入场曲之后。</summary>
@@ -2629,10 +3195,24 @@ public sealed class BattleState : IVmWorld
     public void ReplaceDeck(int playerId, string deckName, IReadOnlyList<int> cardIds)
     {
         var p = Players[playerId];
-        // 旧牌库直接离场：既不进 Banished 也不进 Cemetery，
-        // 否则 BanishedCount / CemeteryCount 会被一次性打爆。
-        p.Deck.Clear();
-        foreach (var id in cardIds) CreateEntity(id, ZoneRef.Deck, playerId);
+        BeginDeckBatch(playerId);
+        try
+        {
+            // 旧牌库直接离场：既不进 Banished 也不进 Cemetery，
+            // 否则 BanishedCount / CemeteryCount 会被一次性打爆。
+            p.Deck.Clear();
+            p.ReplacedDeckName = string.IsNullOrWhiteSpace(deckName) ? "replaced" : deckName;
+            p.ReplacedDeckMinEntityId = _nextEntityId;
+            p.ReplacedDeckEpoch++;
+            p.ReplacedDeckBaseCardIds.Clear();
+            if (cardIds != null)
+                p.ReplacedDeckBaseCardIds.AddRange(cardIds.OrderBy(x => x));
+            foreach (var id in cardIds ?? Array.Empty<int>()) CreateEntity(id, ZoneRef.Deck, playerId);
+        }
+        finally
+        {
+            EndDeckBatch(playerId);
+        }
     }
 
     /// <summary>IVmWorld 接口实现：默认完整复制。</summary>
@@ -2688,6 +3268,10 @@ public sealed class BattleState : IVmWorld
 
     public RuntimeEntity SpawnCopy(EntityRef source, ZoneRef toZone, int toPlayerId,
                                    bool exact = true, bool addDepartedTrait = false)
+        => SpawnCopy(source, toZone, toPlayerId, exact, addDepartedTrait, null);
+
+    internal RuntimeEntity SpawnCopy(EntityRef source, ZoneRef toZone, int toPlayerId,
+        bool exact, bool addDepartedTrait, ICollection<RuntimeEntity> extraCards, bool allowDuplicate = true)
     {
         var s = source.Snapshot;
         if (s == null) return null;
@@ -2695,86 +3279,125 @@ public sealed class BattleState : IVmWorld
         // 白板复制：只用卡号生成，CreateEntity 按卡面印刷值装配。
         if (!exact)
         {
-            var plain = CreateEntity(s.CardId, toZone, toPlayerId);
-            if (plain != null && addDepartedTrait) TagDeparted(plain);
-            if (toZone == ZoneRef.Hand && plain != null && plain.Zone == ZoneRef.Hand)
-                EmitEvent(new VmEvent { Kind = CoreEvent.OnAddToHand, Subject = EntityRef.From(plain), PlayerId = toPlayerId });
-            if (plain != null) NotifySummoned(plain);
-            return plain;
+            bool trackPlainDeck = toZone == ZoneRef.Deck;
+            if (trackPlainDeck) BeginDeckBatch(toPlayerId);
+            try
+            {
+                var plain = CreateEntity(s.CardId, toZone, toPlayerId);
+                if (plain != null && addDepartedTrait) TagDeparted(plain);
+                if (toZone == ZoneRef.Hand)
+                    NotifyHandAddition(plain, toPlayerId, extraCards, allowDuplicate
+                        ? () => SpawnCopy(source, toZone, toPlayerId, exact, addDepartedTrait, null, false) : null);
+                if (toZone == ZoneRef.Deck && plain != null && plain.Zone == ZoneRef.Deck && TurnNumber > 0)
+                    NotifyAddedToDeck(plain, toPlayerId);
+                if (plain != null) NotifySummoned(plain);
+                return plain;
+            }
+            finally
+            {
+                if (trackPlainDeck) EndDeckBatch(toPlayerId);
+            }
         }
 
-        var e = CreateEntity(s.CardId, toZone, toPlayerId);
-        if (e == null) return null;
-
-        // 状态必须**逐字段覆盖**，不能借 CreateEntity 的 atk/life/cost 形参：
-        // 那里 0 表示「用印刷值」，一个 0 攻随从会被复制成它的印刷攻击力。
-        e.Attack = s.Attack;
-        e.Life = s.Life;
-        // 上限单独搬 —— 之前只搬了 Life，CreateEntity 把 MaxLife 写成 Life，
-        // 于是 7/6（上限 9）的复制体上限也变成 6，治疗量被永久吃掉。
-        e.MaxLife = s.MaxLife;
-        e.Cost = s.Cost;
-        e.IsEvolved = s.IsEvolved;
-        e.IsSuperEvolved = s.IsSuperEvolved;
-
-        // 关键词与特性：CreateEntity 装的是**卡面印的**，exact 要的是**现在有的**。
-        e.Keywords.Clear();
-        foreach (var k in s.Keywords) e.Keywords.Add(k);
-        e.Traits.Clear();
-        foreach (var t in s.Traits) e.Traits.Add(t);
-
-        // 带参关键词的数值：max_attacks_per_turn 的次数、damage_cap 的上限
-        // 全在这张表里，只拷 Keywords 等于「有这个关键词但值是 0」。
-        if (s.KeywordValues != null)
+        bool trackExactDeck = toZone == ZoneRef.Deck;
+        if (trackExactDeck) BeginDeckBatch(toPlayerId);
+        try
         {
-            e.KeywordValues.Clear();
-            foreach (var kv in s.KeywordValues) e.KeywordValues[kv.Key] = kv.Value;
-        }
+            var e = CreateEntity(s.CardId, toZone, toPlayerId);
+            if (e == null) return null;
 
-        // 单卡计数器（吟唱 / 魔力增幅 / 自定义）
-        if (s.Counters != null)
+            // 状态必须**逐字段覆盖**，不能借 CreateEntity 的 atk/life/cost 形参：
+            // 那里 0 表示「用印刷值」，一个 0 攻随从会被复制成它的印刷攻击力。
+            e.Attack = s.Attack;
+            e.Life = s.Life;
+            // 上限单独搬 —— 之前只搬了 Life，CreateEntity 把 MaxLife 写成 Life，
+            // 于是 7/6（上限 9）的复制体上限也变成 6，治疗量被永久吃掉。
+            e.MaxLife = s.MaxLife;
+            e.Cost = s.Cost;
+            e.IsEvolved = s.IsEvolved;
+            e.IsSuperEvolved = s.IsSuperEvolved;
+            e.ClanOverride = s.ClanOverride;
+            e.LastWordsRemoved = s.LastWordsRemoved;
+            e.LostAbilities.UnionWith(s.LostAbilities);
+            e.IsSilenced = s.IsSilenced;
+            e.HasAbilityBuff = s.IsBuffed;
+
+            // 关键词与特性：CreateEntity 装的是**卡面印的**，exact 要的是**现在有的**。
+            e.Keywords.Clear();
+            foreach (var k in s.Keywords) e.Keywords.Add(k);
+            e.Traits.Clear();
+            foreach (var t in s.Traits) e.Traits.Add(t);
+
+            // 带参关键词的数值：max_attacks_per_turn 的次数、damage_cap 的上限
+            // 全在这张表里，只拷 Keywords 等于「有这个关键词但值是 0」。
+            if (s.KeywordValues != null)
+            {
+                e.KeywordValues.Clear();
+                foreach (var kv in s.KeywordValues) e.KeywordValues[kv.Key] = kv.Value;
+            }
+
+            // 单卡计数器（吟唱 / 魔力增幅 / 自定义）
+            if (s.Counters != null)
+            {
+                e.Counters.Clear();
+                foreach (var kv in s.Counters) e.Counters[kv.Key] = kv.Value;
+            }
+
+            // 限时修正：exact copy 要的是此刻的实际状态
+            if (s.TempModifiers != null)
+            {
+                e.TempModifiers.Clear();
+                foreach (var tm in s.TempModifiers) e.TempModifiers.Add(tm);
+            }
+
+            // 能力影响历史：复制体继承它，溯源面板才能说清「这个复制品被谁改过」。
+            if (s.EffectHistory != null)
+            {
+                e.EffectHistory.Clear();
+                foreach (var eh in s.EffectHistory) e.EffectHistory.Add(eh);
+            }
+
+            // 授予能力不写在 CardDef 里（GrantAbility 单独记账），必须按实体逐条搬。
+            //
+            // 这里必须用 CloneIsolatingMutableState()，不能用 NewGrantedInstance()：
+            //   · NewGrantedInstance() 会清空 GrantOrigin 并给出全新身份，那是「首次授予」的语义；
+            //   · exact 复制是对同一份已授予能力的再实体化，换掉身份会让
+            //     CardVm._triggerCounts（按 AbilityDef 引用记账，承载 grant_ability max=1 额度）
+            //     与 LostAbilities（按身份记账）查不到这条能力，
+            //     导致复制体的每回合限次额度被重置、已失去的能力被复活。
+            //   · CloneIsolatingMutableState() 保留身份、只克隆 DamageChargesRemaining
+            //     这类可变运行时字段，正是为「同一能力在别处再实体化」设计的；
+            //     BattleState.Clone.cs 的 CloneGrantedAbility 用的就是它。
+            foreach (var (ge, gab, gdur, gcaster) in _granted.ToList())
+                if (ge != null && ge.EntityId == s.EntityId) _granted.Add((e, gab.CloneIsolatingMutableState(), gdur, gcaster));
+
+            // 「本回合已攻击 / 已启动」显式清掉：新实体即使默认值正确，
+            // 也不该依赖默认值来表达一条规则。
+            e.AttackedThisTurn = false;
+            e.AttacksThisTurn = 0;
+            e.EngagedThisTurn = false;
+
+            // 亡者召还：贴上「亡者」兵种，保留原兵种，构成多兵种。
+            // PlaceInZone 在 CreateEntity 内部就拍了 EnteredThisMatch 快照，
+            // 那时还没有亡者，由 TagDeparted 内部回头补正那一份。
+            if (addDepartedTrait) TagDeparted(e);
+
+            if (toZone == ZoneRef.Hand)
+                NotifyHandAddition(e, toPlayerId, extraCards, allowDuplicate
+                    ? () => SpawnCopy(source, toZone, toPlayerId, exact, addDepartedTrait, null, false) : null);
+            if (toZone == ZoneRef.Deck && e.Zone == ZoneRef.Deck && TurnNumber > 0)
+                NotifyAddedToDeck(e, toPlayerId);
+
+            // 仅当目标区域是战场时才触发进入战场通知，防止手牌复制误触入场（178 号文档 9.3）
+            if (toZone == ZoneRef.Board)
+                NotifySummoned(e);
+
+            return e;
+        }
+        finally
         {
-            e.Counters.Clear();
-            foreach (var kv in s.Counters) e.Counters[kv.Key] = kv.Value;
+            if (trackExactDeck) EndDeckBatch(toPlayerId);
         }
-
-        // 限时修正：exact copy 要的是此刻的实际状态
-        if (s.TempModifiers != null)
-        {
-            e.TempModifiers.Clear();
-            foreach (var tm in s.TempModifiers) e.TempModifiers.Add(tm);
-        }
-
-        // 能力影响历史：复制体继承它，溯源面板才能说清「这个复制品被谁改过」。
-        if (s.EffectHistory != null)
-        {
-            e.EffectHistory.Clear();
-            foreach (var eh in s.EffectHistory) e.EffectHistory.Add(eh);
-        }
-
-        // 授予能力不写在 CardDef 里（GrantAbility 单独记账），必须按实体逐条搬。
-        foreach (var (ge, gab, gdur, gcaster) in _granted.ToList())
-            if (ge != null && ge.EntityId == s.EntityId) _granted.Add((e, gab, gdur, gcaster));
-
-        // 「本回合已攻击 / 已启动」显式清掉：新实体即使默认值正确，
-        // 也不该依赖默认值来表达一条规则。
-        e.AttackedThisTurn = false;
-        e.AttacksThisTurn = 0;
-        e.EngagedThisTurn = false;
-
-        // 亡者召还：贴上「亡者」兵种，保留原兵种，构成多兵种。
-        // PlaceInZone 在 CreateEntity 内部就拍了 EnteredThisMatch 快照，
-        // 那时还没有亡者，由 TagDeparted 内部回头补正那一份。
-        if (addDepartedTrait) TagDeparted(e);
-
-        if (toZone == ZoneRef.Hand && e.Zone == ZoneRef.Hand)
-            EmitEvent(new VmEvent { Kind = CoreEvent.OnAddToHand, Subject = EntityRef.From(e), PlayerId = toPlayerId });
-
-        // 仅当目标区域是战场时才触发进入战场通知，防止手牌复制误触入场（178 号文档 9.3）
-        if (toZone == ZoneRef.Board)
-            NotifySummoned(e);
-
-        return e;
     }
 
     /// <summary>
@@ -2794,6 +3417,16 @@ public sealed class BattleState : IVmWorld
         if (IsImmuneToEffectFrom(e)) return;
         var d = CardDefOf(intoCardId);
         if (d == null) return;
+
+        ApplyCardDefinition(e, d);
+
+        // 变身不触发进出场，只发布变身事件。
+        EmitEvent(new VmEvent { Kind = CoreEvent.OnTransform, Subject = EntityRef.From(e) });
+    }
+
+    internal void ApplyCardDefinition(RuntimeEntity e, CardDef d)
+    {
+        CancelManeuver(e);
 
         e.Def = d;
         e.Attack = d.BaseAttack;
@@ -2819,11 +3452,14 @@ public sealed class BattleState : IVmWorld
         // 会按旧值倒扣，变身后的随从面板被多减一次（175 号第二部分 3-2）。
         e.AppliedAuraAtk = 0;
         e.AppliedAuraLife = 0;
+        e.LifeBeforeDestruction = 0;
+        e.HasAbilityBuff = false;
 
         // 变身清空一切已获得的授予能力与「谢幕曲已移除」标记（76-c 第 5 章）。
         // 只清 Keywords 不清 _granted，会让授予的 Ward 在变身之后依然生效。
         ClearGrantedAbilities(e);
         e.LastWordsRemoved = false;
+        e.LostAbilities.Clear();
 
         // 融合记录归零：变身后这是**一张新卡**，
         // 旧卡吃过的材料种类不该算到新卡头上（否则 fuse_kinds 会虚高）。
@@ -2835,10 +3471,6 @@ public sealed class BattleState : IVmWorld
         // 都是一张纯白板（实测 Gear of Ambition → Striker Artifact 丢了 Rush）。
         MountInnateProperties(e);
 
-        // 变身事件。「Whenever a follower transforms」类监听靠它。
-        // 变身**不**触发进出场：官方规定它是「同一个实体换了张脸」，
-        // 所以这里既不发 OnLeaveField 也不发 OnEnterField。
-        EmitEvent(new VmEvent { Kind = CoreEvent.OnTransform, Subject = EntityRef.From(e) });
     }
 
     public void GrantAbility(RuntimeEntity e, AbilityDef ability,
@@ -2848,7 +3480,13 @@ public sealed class BattleState : IVmWorld
     /// <summary>带施法者的授予：UntilEndOfOpponentTurn 的「对手」要相对施法者算。</summary>
     public void GrantAbility(RuntimeEntity e, AbilityDef ability,
                              DurationKind duration, int casterPid)
-        => _granted.Add((e, ability, duration, casterPid));
+    {
+        if (e == null || ability == null) return;
+        var instance = ability.NewGrantedInstance();
+        if (duration is DurationKind.UntilEndOfNextOwnTurn or DurationKind.NextOwnTurnOnly)
+            instance.ExpiresAtOwnTurn = NextOwnTurn(casterPid is 0 or 1 ? casterPid : e.PlayerId);
+        _granted.Add((e, instance, duration, casterPid));
+    }
 
     /// <summary>IVmWorld 的两参版本：永久。</summary>
     void IVmWorld.GrantAbility(RuntimeEntity e, AbilityDef ability)
@@ -2867,8 +3505,28 @@ public sealed class BattleState : IVmWorld
         _granted.RemoveAll(x => x.e != null && x.e.EntityId == e.EntityId);
     }
 
+    internal void RemoveLastWords(RuntimeEntity entity)
+    {
+        entity.LastWordsRemoved = true;
+        _granted.RemoveAll(g => g.e == entity && g.ab?.Trigger?.Event == CoreEvent.OnDestroy);
+    }
+
     public IReadOnlyList<(RuntimeEntity e, AbilityDef ab)> GrantedAbilities
-        => _granted.Select(x => (x.e, x.ab)).ToList();
+        => ActiveGrants().Select(x => (x.e, x.ab)).ToList();
+
+    internal bool HasGrantKey(RuntimeEntity entity, string key)
+        => _granted.Any(g => g.e == entity && string.Equals(g.ab?.GrantKey, key, StringComparison.OrdinalIgnoreCase)
+            && !entity.IsAbilityLost(g.ab));
+
+    private bool InGrantWindow(RuntimeEntity entity, AbilityDef ability, DurationKind duration, int casterPid)
+    {
+        if (duration != DurationKind.NextOwnTurnOnly) return true;
+        int player = casterPid is 0 or 1 ? casterPid : entity.PlayerId;
+        return ActivePlayer == player && Players[player].OwnTurnsStarted == ability.ExpiresAtOwnTurn;
+    }
+
+    private IEnumerable<(RuntimeEntity e, AbilityDef ab, DurationKind dur, int casterPid)> ActiveGrants()
+        => _granted.Where(g => InGrantWindow(g.e, g.ab, g.dur, g.casterPid));
 
     /// <summary>
     /// 消耗掉「授予型」的一次性关键词（屏障用）。
@@ -2884,7 +3542,8 @@ public sealed class BattleState : IVmWorld
         bool removed = false;
         for (int i = _granted.Count - 1; i >= 0; i--)
         {
-            var (ge, gab, _, _) = _granted[i];
+            var (ge, gab, duration, caster) = _granted[i];
+            if (!InGrantWindow(ge, gab, duration, caster)) continue;
             if (ge == null || ge.EntityId != target.EntityId) continue;
             if (gab?.Body == null) continue;
             bool grantsIt = false;
@@ -2916,7 +3575,21 @@ public sealed class BattleState : IVmWorld
     }
 
     public void GrantCounterAbility(int playerId, SymbolId<CounterTag> counter, AbilityDef ability)
-        => _grantedCounters.Add((playerId, counter, ability));
+        => _grantedCounters.Add((playerId, counter, ability?.NewGrantedInstance()));
+
+    internal void GrantPoolCounterRule(int playerId, SymbolId<CounterTag> counter, AbilityDef ability)
+    {
+        var rule = ability.NewGrantedInstance();
+        var trigger = rule.Trigger;
+        rule.IsImmediatePoolCounterRule = trigger is { ActiveZone: ActiveZoneScope.Board }
+            && trigger.Event is not (CoreEvent.PassiveAura or CoreEvent.OnCounterChange)
+            && trigger.SecondaryEvent is not CoreEvent.OnCounterChange
+            && rule.Costs is not { Count: > 0 } && rule.Body is { Count: > 0 }
+            && rule.Body.All(node => node is ModifyCounterNode { Target: null, Op: CounterOp.Add or CounterOp.Set or CounterOp.Fill } m
+                && !GameSchema.BuiltinCounterDefs.Any(d => string.Equals(d.name, m.Counter.Name, StringComparison.OrdinalIgnoreCase))
+                && PoolCounterDefs?.Any(d => d != null && !d.IsBuiltin && string.Equals(d.Name, m.Counter.Name, StringComparison.OrdinalIgnoreCase)) == true);
+        _grantedCounters.Add((playerId, counter, rule));
+    }
 
     public IReadOnlyList<(int playerId, SymbolId<CounterTag> ctr, AbilityDef ab)> GrantedCounterAbilities => _grantedCounters;
 
@@ -2948,50 +3621,58 @@ public sealed class BattleState : IVmWorld
     public void DrawCards(int playerId, int count)
     {
         var p = Players[playerId];
-        for (int i = 0; i < count; i++)
+        BeginDeckBatch(playerId);
+        try
         {
-            if (p.Deck.Count == 0)
+            for (int i = 0; i < count; i++)
             {
-                if (p.HasVictoryCard)
-                    p.WonByVictoryCard = true;
-                else
-                    p.LostByDeckOut = true;
-                EmitEvent(new VmEvent { Kind = CoreEvent.OnDeckOut });
-                return;
-            }
+                if (p.Deck.Count == 0)
+                {
+                    if (p.HasVictoryCard)
+                        p.WonByVictoryCard = true;
+                    else
+                        p.LostByDeckOut = true;
+                    EmitEvent(new VmEvent { Kind = CoreEvent.OnDeckOut });
+                    return;
+                }
 
-            // 爆牌判定必须在移动之前取：手牌已满 9 张时，
-            // MoveEntity 会把这张牌按容量铁律直接送进墓地 + shadow+1。
-            bool handFull = p.Hand.Count >= Rules.MaxHandSize;
-            var card = p.Deck[0];
-            // 烧牌事件必须在移动之前发：MoveEntity 之后这张牌的 Zone 已经变墓地，
-            // 日志里就分不清「被烧掉的」和「正常进墓地的」了。
-            if (handFull)
+                // 爆牌判定必须在移动之前取：手牌已满 9 张时，
+                // MoveEntity 会把这张牌按容量铁律直接送进墓地 + shadow+1。
+                bool handFull = p.Hand.Count >= Rules.MaxHandSize;
+                var card = p.Deck[0];
+                // 烧牌事件必须在移动之前发：MoveEntity 之后这张牌的 Zone 已经变墓地，
+                // 日志里就分不清「被烧掉的」和「正常进墓地的」了。
+                if (handFull)
+                    EmitEvent(new VmEvent
+                    {
+                        Kind = CoreEvent.OnCardBurned,
+                        Subject = EntityRef.From(card),
+                        PlayerId = playerId,
+                    });
+                MoveEntity(card, ZoneRef.Hand, playerId);
+
+                // 官方规则：爆掉的那张**不是抽到的牌** —— 它没进手牌，
+                // 所以不发 OnDraw（也不发 OnDiscard / 谢幕曲，那两条由 PlaceInZone 的
+                // 手牌溢出分支天然保证：它只 MoveEntity，不产生任何事件）。
+                // 之前这里无条件发 OnDraw，「每当抽牌时」会被一张爆掉的牌骗到。
+                if (handFull) continue;
+
+                // PlayerId 必须带上：它**不参与触发判定**（OnDraw 的触发判据是
+                // 「抽到的这张牌就是本卡」，见 CardVm 的 SubjectFilter == null 分支），
+                // 但前端要靠它区分这是我方还是敌方抽牌。
+                // 早先不带 PlayerId，UI 只能按「永远是我方」播动画 ——
+                // 对手每抽一张，玩家都会看到自己右下角飞出去一张牌。
                 EmitEvent(new VmEvent
                 {
-                    Kind = CoreEvent.OnCardBurned,
+                    Kind = CoreEvent.OnDraw,
                     Subject = EntityRef.From(card),
                     PlayerId = playerId,
                 });
-            MoveEntity(card, ZoneRef.Hand, playerId);
-
-            // 官方规则：爆掉的那张**不是抽到的牌** —— 它没进手牌，
-            // 所以不发 OnDraw（也不发 OnDiscard / 谢幕曲，那两条由 PlaceInZone 的
-            // 手牌溢出分支天然保证：它只 MoveEntity，不产生任何事件）。
-            // 之前这里无条件发 OnDraw，「每当抽牌时」会被一张爆掉的牌骗到。
-            if (handFull) continue;
-
-            // PlayerId 必须带上：它**不参与触发判定**（OnDraw 的触发判据是
-            // 「抽到的这张牌就是本卡」，见 CardVm 的 SubjectFilter == null 分支），
-            // 但前端要靠它区分这是我方还是敌方抽牌。
-            // 早先不带 PlayerId，UI 只能按「永远是我方」播动画 ——
-            // 对手每抽一张，玩家都会看到自己右下角飞出去一张牌。
-            EmitEvent(new VmEvent
-            {
-                Kind = CoreEvent.OnDraw,
-                Subject = EntityRef.From(card),
-                PlayerId = playerId,
-            });
+            }
+        }
+        finally
+        {
+            EndDeckBatch(playerId);
         }
     }
 
@@ -3003,17 +3684,21 @@ public sealed class BattleState : IVmWorld
     ///
     /// 之前 Duration 只写进 AST, 运行时从不处理, 所有限时效果都永久生效。
     /// </summary>
-    public int ExpireTemporaryModifiers(int endingPlayer)
+    public int ExpireTemporaryModifiers(int endingPlayer) => ExpireTemporaryModifiers(endingPlayer, atTurnStart: false);
+
+    internal int ExpireTemporaryModifiers(int playerId, bool atTurnStart)
     {
         int n = 0;
+        foreach (var pending in _maneuvers.Values)
+            if (pending.PreserveState) n += ExpireOn(pending.Pilot, playerId, atTurnStart);
         foreach (var p in Players)
         {
             // 主战者是独立字段，不在那 4 个列表里 —— 漏掉它会让贴在
             // 主战者身上的所有限时效果（如 damage_cap）永久生效（174 号文档 BUG3）。
-            if (p.Leader != null) n += ExpireOn(p.Leader, endingPlayer);
+            if (p.Leader != null) n += ExpireOn(p.Leader, playerId, atTurnStart);
             foreach (var list in new[] { p.Board, p.Hand, p.CrestArea, p.ExArea })
             {
-                foreach (var e in list) n += ExpireOn(e, endingPlayer);
+                foreach (var e in list) n += ExpireOn(e, playerId, atTurnStart);
             }
             // 撤销限时属性可能把主战者扣到 0 以下 —— 当场锁存致死（174 号文档 BUG5 第 3 条）。
             if (p.Leader != null && p.Leader.Life <= 0) p.LostByLifeOut = true;
@@ -3025,18 +3710,22 @@ public sealed class BattleState : IVmWorld
         {
             if (g.e == null) return true;
             int gRef = g.casterPid >= 0 ? g.casterPid : g.e.PlayerId;
-            return g.dur switch
-            {
-                DurationKind.ThisTurn => true,
-                DurationKind.UntilEndOfOpponentTurn => endingPlayer != gRef,
-                _ => false,
-            };
+            return IsDurationDue(g.dur, gRef, playerId, atTurnStart, g.ab?.ExpiresAtOwnTurn ?? 0);
         });
 
         return n;
     }
 
-    private static int ExpireOn(RuntimeEntity e, int endingPlayer)
+    internal int NextOwnTurn(int playerId) => Players[playerId].OwnTurnsStarted + 1;
+
+    private bool IsDurationDue(DurationKind duration, int caster, int playerId, bool atTurnStart, int expiresAtOwnTurn)
+        => atTurnStart
+            ? duration == DurationKind.UntilStartOfOwnTurn && caster == playerId
+            : duration == DurationKind.ThisTurn || (duration == DurationKind.UntilEndOfOpponentTurn && caster != playerId)
+                || ((duration is DurationKind.UntilEndOfNextOwnTurn or DurationKind.NextOwnTurnOnly) && caster == playerId
+                    && expiresAtOwnTurn > 0 && Players[playerId].OwnTurnsStarted >= expiresAtOwnTurn);
+
+    private int ExpireOn(RuntimeEntity e, int playerId, bool atTurnStart)
     {
         int n = 0;
         for (int i = e.TempModifiers.Count - 1; i >= 0; i--)
@@ -3045,14 +3734,7 @@ public sealed class BattleState : IVmWorld
             // 「对手回合结束」是相对**施法者**而言的。贴在敌方随从身上的 debuff
             // 若按目标自己的 PlayerId 判，会在我方回合结束时被立刻消掉（174 号文档 BUG3）。
             int refOwner = m.CasterPlayerId >= 0 ? m.CasterPlayerId : e.PlayerId;
-            bool due = m.Duration switch
-            {
-                DurationKind.ThisTurn => true,
-                DurationKind.UntilEndOfOpponentTurn => endingPlayer != refOwner,
-                DurationKind.ThisMatch => false,
-                _ => false,
-            };
-            if (!due) continue;
+            if (!IsDurationDue(m.Duration, refOwner, playerId, atTurnStart, m.ExpiresAtOwnTurn)) continue;
 
             if (m.IsKeywordGrant)
             {
@@ -3087,10 +3769,7 @@ public sealed class BattleState : IVmWorld
             {
                 if (m.IsStatSet)
                 {
-                    // Set 型：还原改之前的原值（只还原被改过的那一项）。
-                    // 早先把 Set 的 Attack/Life 记成 0，这里减 0 —— 限时 Set 永久生效。
-                    if (m.SetAttack) e.Attack = m.Attack;
-                    if (m.SetLife) { e.Life = m.Life; e.MaxLife = m.PrevMaxLife; }
+                    e.RestoreTemporaryStatSet(m, Rules);
                 }
                 else
                 {
@@ -3104,8 +3783,7 @@ public sealed class BattleState : IVmWorld
                     if (m.Life != 0) e.MaxLife = Math.Max(e.Life, e.MaxLife - m.Life);
                 }
 
-                // 撤销时把主战者扣到 0 以下的情况由调用方统一补锁存 ——
-                // ExpireOn 是静态方法，拿不到 Players（见 ExpireTemporaryModifiers）。
+                // 撤销修正后，主战者的致死状态由 ExpireTemporaryModifiers 统一锁存。
             }
 
             e.TempModifiers.RemoveAt(i);

@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Text.RegularExpressions;
 using Godot;
 
@@ -328,7 +329,7 @@ public static class SvWbTheme
             sb.Append("\n[color=#38BDF8][b]").Append(head).Append("[/b][/color]\n")
               .Append(FormatRichCardText(printer.PrintCard(sub)));
         }
-        AppendSub("激奏", def.AccelerateDef, true);
+        foreach (var tier in def.AccelerateDefs.OrderBy(a => a.BaseCost)) AppendSub("激奏", tier, true);
         AppendSub("结晶", def.CrystallizeDef, true);
         AppendSub("关联纹章", def.CrestDef, false);
         AppendSub("关联信仰", def.FaithDef, false);
@@ -752,13 +753,60 @@ void fragment() {
                     // 颜色差（亮金白->琥珀金）已足够区分关键词与普通描述。
                     sb.Append(WrapSentenceGradient(tk, lightKeyword, mainKeyword, bold: false));
                 else if (tk.StartsWith("《") && tk.EndsWith("》"))
-                    sb.Append(WrapSentenceGradient(tk, lightCard, mainCard, bold: true));
+                {
+                    string innerName = tk.Substring(1, tk.Length - 2);
+                    sb.Append("[url=card:").Append(innerName).Append("]")
+                      .Append(WrapSentenceGradient(tk, lightCard, mainCard, bold: false))
+                      .Append("[/url]");
+                }
                 else
                     sb.Append(WrapSentenceGradient(tk, GradGold.Light, GradGold.Main));
             }
             outLines.Add(sb.ToString());
         }
         return string.Join(((char)10).ToString(), outLines);
+    }
+
+    /// <summary>
+    /// 为渲染卡牌效果的 RichTextLabel 绑定《卡名》点击事件：
+    /// 点击任意蓝色《卡名》后，在窗口顶层弹出该卡的 CardInspectorModal 详情窗（支持链式连续点击）。
+    /// </summary>
+    public static void EnableCardRefLinks(RichTextLabel rtl, ShadowverseFan.Ui.Bridge.GameSessionStore store = null)
+    {
+        if (rtl == null) return;
+        rtl.BbcodeEnabled = true;
+        rtl.MetaUnderlined = false;
+        rtl.MouseFilter = Control.MouseFilterEnum.Stop;
+        rtl.MetaClicked += meta =>
+        {
+            string s = meta.AsString();
+            if (string.IsNullOrEmpty(s) || !s.StartsWith("card:", StringComparison.Ordinal)) return;
+            string name = s.Substring(5).Trim();
+            if (string.IsNullOrEmpty(name)) return;
+
+            var st = store ?? ShadowverseFan.Ui.Bridge.GameSessionStore.Latest;
+            if (st?.Catalog == null) return;
+
+            ShadowverseFan.KernelV3.Ast.CardDef found = null;
+            foreach (var c in st.Catalog.AllCards.Values)
+            {
+                if (string.Equals(c.NameChs, name, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase))
+                {
+                    found = c;
+                    break;
+                }
+            }
+            if (found == null) return;
+
+            string packLabel = string.IsNullOrEmpty(found.PackId)
+                ? null
+                : ShadowverseFan.Ui.Bridge.CardGalleryQuery.FormatPackLabel(st, found.PackId);
+            var modal = ShadowverseFan.Ui.Widgets.CardInspectorModal.Create(found, st.CardPrinter, packLabel);
+            modal.ZIndex = 200;
+            var root = rtl.GetTree()?.Root;
+            if (root != null) root.AddChild(modal);
+        };
     }
 
     /// <summary>

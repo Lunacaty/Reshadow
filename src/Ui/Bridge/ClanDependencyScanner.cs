@@ -57,7 +57,7 @@ public static class ClanDependencyScanner
         }
 
         return AnyAbilities(card.Abilities)
-            || AnyAbilities(card.AccelerateDef?.Abilities)
+            || card.AccelerateDefs.Any(tier => AnyAbilities(tier.Abilities))
             || AnyAbilities(card.CrystallizeDef?.Abilities)
             || AnyAbilities(card.CrestDef?.Abilities)
             || AnyAbilities(card.FaithDef?.Abilities);

@@ -123,10 +123,10 @@ public partial class CardVisualWidget : Control
         catch { return en; }
     }
 
-    public void Rebind(CardDef def, ShadowverseFan.KernelV3.Vm.RuntimeEntity rt, ChineseCardPrinter printer)
+    public void Rebind(CardDef def, ShadowverseFan.KernelV3.Vm.RuntimeEntity rt, ChineseCardPrinter printer, bool showCopyPips = false)
     {
         if (def == null) return;
-        Setup(def, printer, _inDeckCount, _maxCopyLimit, _showCopyPips);
+        Setup(def, printer, _inDeckCount, _maxCopyLimit, showCopyPips);
         BindRuntimeEntity(rt);
     }
 
@@ -143,15 +143,15 @@ public partial class CardVisualWidget : Control
         // 基准尺寸只是默认值。要缩略显示必须调 SetCardSize ——
         // 只改 Size 不写 CustomMinimumSize 的话，容器会把控件重新撑回 192x254，
         // 手牌叠放的计算就全错了（右侧溢出屏幕就是这么来的）。
-        CustomMinimumSize = new Vector2(192, showCopyPips ? 276 : 254);
+        CustomMinimumSize = new Vector2(192, showCopyPips ? 252 : 230);
         MouseFilter = MouseFilterEnum.Stop;
         MouseDefaultCursorShape = CursorShape.PointingHand;
 
         foreach (var child in GetChildren()) child.QueueFree();
 
-        // 立绘是热加载内容：从 exe 旁边的 assets/cards/ 读松散 png。
-        // 玩家换一张图、重启即生效，不需要重新导出。
-        _artTexture = CardArtLoader.Load(def.CardId);
+        // 立绘是热加载内容：优先按 ArtCardId + PackId 从所属卡包 cards/ 读取，避免跨包串图。
+        int artId = def.ArtCardId > 0 ? def.ArtCardId : def.CardId;
+        _artTexture = CardArtLoader.Load(artId, def.PackId);
 
         // 悬停订阅放在 _Ready 里只做一次。
         // Setup 可能在同一实例上被反复调用（手牌控件复用），
@@ -164,6 +164,15 @@ public partial class CardVisualWidget : Control
     /// 显式设定显示尺寸（缩略手牌、牌组托盘都用它）。
     /// 必须同时改 CustomMinimumSize 与 Size，否则容器会把控件撑回基准尺寸。
     /// </summary>
+    /// <summary>仅刷新本卡的立绘纹理（切换异画时局部刷新，免去整张图鉴网格重建）。</summary>
+    public void RefreshArt()
+    {
+        if (Card == null) return;
+        int artId = Card.ArtCardId > 0 ? Card.ArtCardId : Card.CardId;
+        _artTexture = CardArtLoader.Load(artId, Card.PackId);
+        QueueRedraw();
+    }
+
     public void SetCardSize(float w, float h)
     {
         // Control 进普通父节点时，Size 会被父级布局覆盖。
@@ -226,7 +235,7 @@ public partial class CardVisualWidget : Control
         DrawCardShadowAndGlow(frameL, frameT, frameW, frameH, clanCol);
         DrawOrnateOuterFrame(frameL, frameT, frameW, frameH, clanCol);
 
-        Rect2 artRect = new(frameL + 7f, frameT + 18f, frameW - 14f, frameH - 30f);
+        Rect2 artRect = new(frameL + 7f, frameT + 18f, frameW - 14f, frameH - 22f);
         DrawFullBleedArtwork(artRect, clanCol, font);
 
         DrawTopNameBanner(frameL, frameT, frameW, font);
@@ -698,12 +707,12 @@ public partial class CardVisualWidget : Control
     private void DrawMechanicBadges(float frameR, float frameT, Font font)
     {
         bool hasMod = Card.DeckModifiers != null && Card.DeckModifiers.Count > 0;
-        if (!hasMod && !Card.HasFuse && Card.AccelerateDef == null && Card.CrystallizeDef == null)
+        if (!hasMod && !Card.HasFuse && Card.AccelerateDefs.Count == 0 && Card.CrystallizeDef == null)
             return;
 
         string tag = hasMod ? "★构筑规则"
                    : Card.HasFuse ? "◆融合"
-                   : Card.AccelerateDef != null ? "⚡激奏" : "❖结晶";
+                   : Card.AccelerateDefs.Count > 0 ? "⚡激奏" : "❖结晶";
         Color tagBg = hasMod ? new Color("7E22CE") : new Color("0369A1");
 
         int fs = 10;

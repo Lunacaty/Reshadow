@@ -80,11 +80,20 @@ public static class AstCanonicalPrinter
         {
             attrs.Add("atk=" + card.BaseAttack);
             attrs.Add("life=" + card.BaseLife);
+            AddEvolution("evolved", card.EvolvedStats);
+            AddEvolution("super_evolved", card.SuperEvolvedStats);
         }
         if (card.IsToken) attrs.Add("token");
         // 稀有度不打印的话往返后归 0（青铜框），而卡面图一模一样，
         // 只有组牌界面才会发现框色变了。
         if (card.Rarity > 0) attrs.Add("rarity=" + card.Rarity);
+
+        void AddEvolution(string prefix, EvolutionStats? stats)
+        {
+            if (stats is not { } value) return;
+            attrs.Add(prefix + "_attack=" + value.Attack);
+            attrs.Add(prefix + "_life=" + value.Life);
+        }
 
         sb.Append("card ").Append(card.CardId).Append(" \"").Append(card.Name).Append("\" (")
           .Append(string.Join(", ", attrs)).Append("):");
@@ -99,10 +108,21 @@ public static class AstCanonicalPrinter
         if (kws.Count > 0)
             sb.Append('\n').Append(Pad(1)).Append("keywords: [").Append(string.Join(", ", kws)).Append(']');
 
+        if (card.TreatedAsCardIds is { Count: > 0 })
+        {
+            foreach (int tid in card.TreatedAsCardIds)
+                sb.Append('\n').Append(Pad(1)).Append("treated_as: #").Append(tid);
+        }
         if (card.HasFuse)
         {
             sb.Append('\n').Append(Pad(1)).Append("fuse: ");
             sb.Append(card.FuseMaterialFilter == null ? "any" : PrintT(card.FuseMaterialFilter));
+        }
+
+        foreach (var variant in card.PlayVariants)
+        {
+            sb.Append('\n').Append(Pad(1)).Append("play_variant: ").Append(FormatCardRef(variant.CardId, variant.CardName));
+            if (variant.Condition != null) sb.Append(" if ").Append(PrintB(variant.Condition));
         }
 
 
@@ -145,7 +165,7 @@ public static class AstCanonicalPrinter
         {
             AppendSub(sb, "crest", card.CrestDef);
             AppendSub(sb, "faith", card.FaithDef);
-            AppendSub(sb, "accelerate", card.AccelerateDef);
+            foreach (var tier in card.AccelerateDefs) AppendSub(sb, "accelerate", tier);
             AppendSub(sb, "crystallize", card.CrystallizeDef);
         }
 
@@ -160,6 +180,11 @@ public static class AstCanonicalPrinter
     {
         if (card == null) return "";
         var sb = new StringBuilder();
+        if (card.TreatedAsCardIds is { Count: > 0 })
+            foreach (int tid in card.TreatedAsCardIds)
+                sb.Append("treated_as: #").Append(tid).Append('\n');
+        if (card.HasFuse)
+            sb.Append("fuse: ").Append(card.FuseMaterialFilter == null ? "any" : PrintT(card.FuseMaterialFilter)).Append('\n');
         if (card.Abilities is { Count: > 0 })
             sb.Append(PrintAbilities(card.Abilities, 0));
 
@@ -167,7 +192,7 @@ public static class AstCanonicalPrinter
         // 若沿用 Pad(1)，crest 会缩进在 fanfare: 内部，被当成动作指令报「未知动作：crest」（175 号回归 2）。
         AppendSub(sb, "crest", card.CrestDef, 0);
         AppendSub(sb, "faith", card.FaithDef, 0);
-        AppendSub(sb, "accelerate", card.AccelerateDef, 0);
+        foreach (var tier in card.AccelerateDefs) AppendSub(sb, "accelerate", tier, 0);
         AppendSub(sb, "crystallize", card.CrystallizeDef, 0);
         return sb.ToString().TrimStart('\n');
     }
@@ -183,12 +208,27 @@ public static class AstCanonicalPrinter
         sb.Append('\n').Append('\n').Append(Pad(indent)).Append(label).Append(' ');
         if (sub.CardId > 0) sb.Append("#").Append(sub.CardId);
         else sb.Append('"').Append(sub.Name ?? "").Append('"');
-        sb.Append(" (cost=").Append(sub.BaseCost).Append("):");
+        sb.Append(" (cost=").Append(sub.BaseCost).Append(')');
+        if (sub.AlternatePlayCondition != null) sb.Append(" if ").Append(PrintB(sub.AlternatePlayCondition));
+        sb.Append(':');
+        int bodyStart = sb.Length;
+        if (label == "crystallize")
+        {
+            if (sub.Traits is { Count: > 0 })
+                sb.Append('\n').Append(Pad(indent + 1)).Append("traits: [")
+                    .Append(string.Join(", ", sub.Traits.Select(t => t.Name))).Append(']');
+            if (sub.InnateKeywords is { Count: > 0 })
+                sb.Append('\n').Append(Pad(indent + 1)).Append("keywords: [")
+                    .Append(string.Join(", ", sub.InnateKeywords.Select(k => k.Name))).Append(']');
+            foreach (var (counter, amount) in (sub.InnateCounters ?? new Dictionary<SymbolId<CounterTag>, int>())
+                         .OrderBy(pair => pair.Key.Name, StringComparer.Ordinal))
+                sb.Append('\n').Append(Pad(indent + 1)).Append("innate_counter: ").Append(counter.Name).Append(' ').Append(amount);
+        }
         if (sub.Abilities != null && sub.Abilities.Count > 0)
         {
             sb.Append('\n').Append(PrintAbilities(sub.Abilities, indent + 1));
         }
-        else
+        else if (sb.Length == bodyStart)
         {
             sb.Append('\n').Append(Pad(indent + 1)).Append("pass");
         }
@@ -300,16 +340,44 @@ public static class AstCanonicalPrinter
             (CoreEvent.OnLeaveField, _, _) => "on_leave",
             (CoreEvent.OnSummon, _, _) => "on_summon",
             (CoreEvent.OnDraw, _, _) => "on_draw",
+            (CoreEvent.OnAddToHand, _, _) => "on_add_to_hand",
+            (CoreEvent.OnReturnToHand, _, _) => "on_return_to_hand",
             (CoreEvent.OnDiscard, _, _) => "on_discard",
             (CoreEvent.OnDamaged, _, _) => "on_damaged",
             (CoreEvent.OnHealed, _, _) => "on_healed",
+            (CoreEvent.OnBuff, _, _) => "on_buff",
+            (CoreEvent.OnStatsModified, _, _) => "on_stats_modified",
             (CoreEvent.OnBanish, _, _) => "on_banish",
             (CoreEvent.OnFuse, _, _) => "on_fuse",
             (CoreEvent.OnSelectMode, _, _) => "on_select_mode",
             (CoreEvent.OnEarthRite, _, _) => "on_earth_rite",
+            (CoreEvent.OnBurialRite, _, _) => "on_burial_rite",
+            (CoreEvent.OnNecromancy, _, _) => "on_necromancy",
+            (CoreEvent.OnSpendPp, _, _) => "on_spend_pp",
+            (CoreEvent.OnSpendEp, _, _) => "on_spend_ep",
+            (CoreEvent.OnAccelerate, _, _) => "on_accelerate",
+            (CoreEvent.OnCrystallize, _, _) => "on_crystallize",
+            (CoreEvent.OnEnhance, _, _) => "on_enhance",
+            (CoreEvent.OnDeckToHand, _, _) => "on_deck_to_hand",
+            (CoreEvent.OnAddToDeck, _, _) => "on_add_to_deck",
+            (CoreEvent.OnCountdownChange, _, _) => "on_countdown_change",
+            (CoreEvent.OnReanimate, _, _) => "on_reanimate",
+            (CoreEvent.OnAttacked, _, _) => "on_attacked",
+            (CoreEvent.OnAttackDestroy, _, _) => "on_attack_destroy",
+            (CoreEvent.OnAttackDamage, _, _) => "on_attack_damage",
+            (CoreEvent.OnAfterAttack, _, _) => "on_after_attack",
+            (CoreEvent.OnKeywordModified, _, _) => "on_keyword_modified",
+            (CoreEvent.OnDiscardAbility, _, _) => "on_discard_ability",
+            (CoreEvent.OnFusedMaterial, _, _) => "on_fused_material",
+            (CoreEvent.OnHealGroup, _, _) => "on_heal_group",
+            (CoreEvent.OnResonance, _, _) => "on_resonance",
+            (CoreEvent.OnManeuver, _, _) => "on_maneuver",
+            (CoreEvent.OnDismount, _, _) => "on_dismount",
+            (CoreEvent.OnBoardMerge, _, _) => "on_board_merge",
             (CoreEvent.OnDeckOut, _, _) => "on_deck_out",
             (CoreEvent.OnCountdownExpire, _, _) => "on_countdown_expire",
             (CoreEvent.OnCounterChange, _, _) => "on_counter_change",
+            (CoreEvent.OnInvoke, _, _) => "on_invoke",
             _ => "on_" + t.Event.ToString().Replace("On", "").ToLowerInvariant(),
         };
         sb.Append(evName);
@@ -370,9 +438,18 @@ public static class AstCanonicalPrinter
         if (cn.Then == null || cn.Then.Count < 2) return false;
         if (cn.Condition is not CompareExpr cmp || cmp.Op != CompareOp.Ge) return false;
         if (cmp.Left is not NumExpr { Op: NumOp.Counter } l) return false;
-        if (cmp.Right is not NumExpr { Op: NumOp.Const } n) return false;
         if (cn.Then[0] is not ModifyCounterNode ctr) return false;
-        if (ctr.Op != CounterOp.Add || ctr.Target != null) return false;
+        if (ctr.Target != null || ctr.Owner != ZoneScope.Self || l.Of != null || ctr.Counter != l.Counter) return false;
+        if ((ctr.Op, l.Counter.Name) is (CounterOp.SpendNecromancy, "shadow") or (CounterOp.SpendPlayPoints, "pp")
+                or (CounterOp.SpendEvolutionPoints, "ep") or (CounterOp.SpendEarthRite, "earth_sigil")
+            && PrintN(ctr.Delta) == PrintN(cmp.Right))
+        {
+            sb.Append(Pad(indent)).Append("pay ").Append(l.Counter.Name).Append('(').Append(PrintN(cmp.Right)).Append("):");
+            PrintBlockBody(cn.Then.Skip(1).ToList(), sb, indent + 1);
+            return true;
+        }
+        if (ctr.Op != CounterOp.Add || l.Counter.Name is "shadow" or "pp" or "ep" or "earth_sigil"
+            || cmp.Right is not { Op: NumOp.Const } n) return false;
         // Delta 有两种合法表示：Const(-N) 与 Arith(0 - N)。
         // 编译器产的是后者，解析端补的是前者 —— 只认一种会让 pay 在第一遍打不出来。
         int negMag;
@@ -460,7 +537,8 @@ public static class AstCanonicalPrinter
                 break;
 
             case DealDamageNode d:
-                sb.Append(p).Append("deal ").Append(PrintN(d.Amount))
+                sb.Append(p).Append("deal ")
+                  .Append(d.OrderedAmounts != null ? "[" + string.Join(", ", d.OrderedAmounts) + "]" : PrintN(d.Amount))
                   .Append(" damage to ").Append(PrintT(d.Target));
                 if (d.IsSplit) sb.Append(" split");
                 if (!d.IsAbility) sb.Append(" combat");
@@ -472,6 +550,14 @@ public static class AstCanonicalPrinter
                     : "restore " + PrintN(r.Amount) + " life to " + PrintT(r.Target));
                 break;
 
+            case AdjustLifeNode a:
+                sb.Append(p).Append("adjust_life ").Append(PrintT(a.Target)).Append(" to ").Append(PrintN(a.Value));
+                break;
+
+            case ResetAttackNode reset:
+                sb.Append(p).Append("reset_attack ").Append(PrintT(reset.Target));
+                break;
+
             case ModifyStatsNode m:
             {
                 string atk = m.Attack == null ? "_" : FormatSignedNum(m.Attack, m.Op == StatModOp.Add);
@@ -479,8 +565,10 @@ public static class AstCanonicalPrinter
                 string statCmd = m.Op switch
                 {
                     StatModOp.Swap => "swap_stats " + PrintT(m.Target),
+            StatModOp.Add when m.MaxLifeOnly => "adjust_max_life " + PrintT(m.Target) + " by " + PrintN(m.Life),
                     StatModOp.Set => "set_stats " + PrintT(m.Target) + " to " + atk + "/" + life,
-                    _ => "buff " + PrintT(m.Target) + " " + atk + "/" + life,
+                    StatModOp.Multiply => "multiply_stats " + PrintT(m.Target) + " by " + atk + "/" + life,
+                    _ => "buff " + PrintT(m.Target) + (m.Target?.Where == null ? " " : " by ") + atk + "/" + life,
                 };
                 sb.Append(p).Append(statCmd).Append(DurSuffix(m.Duration));
                 break;
@@ -506,7 +594,10 @@ public static class AstCanonicalPrinter
 
             case GrantAbilityNode g:
                 sb.Append(p).Append("grant_ability to ").Append(PrintT(g.Target))
-                  .Append(DurSuffix(g.Duration)).Append(':');
+                  .Append(DurSuffix(g.Duration));
+                if (!string.IsNullOrWhiteSpace(g.UniqueKey))
+                    sb.Append(" unique=\"").Append(g.UniqueKey.Replace("\"", "\\\"")).Append('"');
+                sb.Append(':');
                 // 冒号后必须换行：否则子能力的触发头紧贴冒号同一行，
                 // 解析端拿不到 Indent，整块被当成无缩进的单行。
                 if (g.Granted == null) sb.Append('\n').Append(Pad(indent + 1)).Append("pass");
@@ -575,14 +666,18 @@ public static class AstCanonicalPrinter
                 break;
 
             case InvokeAbilityNode ia:
-                sb.Append(p).Append("invoke_ability ").Append(ia.Event).Append(" on ")
-                  .Append(PrintT(ia.Target));
+                sb.Append(p);
+                if (ia.Event == CoreEvent.OnDestroy) sb.Append("trigger_last_words ");
+                else sb.Append("invoke_ability ").Append(ia.Event).Append(" on ");
+                sb.Append(PrintT(ia.Target));
                 break;
 
             case DamageModifierNode dm:
                 sb.Append(p).Append("damage_modifier ").Append(dm.Kind)
-                  .Append(" amount=").Append(PrintN(dm.Amount))
-                  .Append(" mask=").Append(dm.SourceMask)
+                  .Append(" amount=").Append(PrintN(dm.Amount));
+                if (dm.MaxIncoming != null) sb.Append(" max_incoming=").Append(PrintN(dm.MaxIncoming));
+                if (dm.Charges > 0) sb.Append(" charges=").Append(dm.Charges);
+                sb.Append(" mask=").Append(dm.SourceMask)
                   .Append(dm.IsReduction ? " reduce" : " increase")
                   .Append(" on ").Append(PrintT(dm.Target))
                   .Append(DurSuffix(dm.Duration));
@@ -599,6 +694,63 @@ public static class AstCanonicalPrinter
 
             case MarkVictoryCardNode mvc:
                 sb.Append(p).Append("mark_victory_card owner=").Append(mvc.Owner);
+                break;
+
+            case GrantExtraTurnNode extra:
+                sb.Append(p).Append("extra_turn ").Append(PrintN(extra.Count)).Append(" owner=").Append(extra.Owner);
+                break;
+
+            case WinMatchNode win:
+                sb.Append(p).Append("win_match owner=").Append(win.Owner);
+                break;
+
+            case LoseThisAbilityNode:
+                sb.Append(p).Append("lose_this_ability");
+                break;
+
+            case BurialRiteNode burial:
+                sb.Append(p).Append("burial_rite ").Append(PrintN(burial.Count)).Append(" -> ").Append(burial.OutSlot);
+                break;
+
+            case MountPilotNode mount:
+                sb.Append(p).Append("mount_pilot ").Append(PrintT(mount.Pilot));
+                if (mount.PreserveState) sb.Append(" preserve");
+                break;
+
+            case ChangeAffiliationNode affiliation:
+                if (!affiliation.Clan.IsValid && !affiliation.ReplaceTraits && affiliation.Trait.IsValid)
+                {
+                    if (affiliation.FromTrait.IsValid)
+                        sb.Append(p).Append("replace_trait ").Append(FormatAffiliationName(affiliation.FromTrait.Name))
+                            .Append(" with ").Append(FormatAffiliationName(affiliation.Trait.Name)).Append(" on ");
+                    else
+                        sb.Append(p).Append("grant_trait ").Append(FormatAffiliationName(affiliation.Trait.Name)).Append(" to ");
+                    sb.Append(PrintT(affiliation.Target));
+                    break;
+                }
+                sb.Append(p).Append("affiliation");
+                if (affiliation.Clan.IsValid) sb.Append(" clan=").Append(FormatAffiliationName(affiliation.Clan.Name));
+                if (affiliation.Trait.IsValid) sb.Append(" trait=").Append(FormatAffiliationName(affiliation.Trait.Name));
+                if (affiliation.FromTrait.IsValid) sb.Append(" from_trait=").Append(FormatAffiliationName(affiliation.FromTrait.Name));
+                if (affiliation.ReplaceTraits) sb.Append(" replace_traits");
+                sb.Append(" on ").Append(PrintT(affiliation.Target));
+                break;
+
+            case CopyTriggeredAbilitiesNode copyAbilities:
+                sb.Append(p).Append(copyAbilities.Steal ? "steal_last_words" : "copy_abilities " + copyAbilities.Event)
+                    .Append(" from ").Append(PrintT(copyAbilities.Donor));
+                break;
+
+            case DuplicateHandAdditionsNode duplicate:
+                sb.Append(p).Append("duplicate_hand_additions ").Append(FormatCardRef(duplicate.CardId, duplicate.CardName))
+                    .Append(" owner=").Append(duplicate.Owner);
+                break;
+
+            case MergeBoardNode merge:
+                sb.Append(p).Append(merge.UseSelectedMaterials ? "merge_board materials " : "merge_board ")
+                    .Append(PrintT(merge.Partner)).Append(" into ")
+                    .Append(FormatCardRef(merge.ResultCardId, merge.ResultCardName))
+                    .Append(" consume=").Append(merge.Removal).Append(" -> ").Append(merge.OutSlot);
                 break;
 
             case MacroNode mac:
@@ -632,13 +784,15 @@ public static class AstCanonicalPrinter
 
         if (t == null) return "move <null> to " + mv.ToZone + slotSuffix;
 
-        // 1. 普通抽牌
+        // 1. 普通抽牌 / 抽至 N 张（draw_to N）
         if (mv.ToZone == ZoneRef.Hand
             && t.SourceKind == TargetSourceKind.Zone && t.Zone == ZoneRef.Deck && t.Mode == SelectMode.First
             && (t.Where == null || t.Where is ConstBoolExpr { Value: true })
             && t.CardId == 0 && string.IsNullOrEmpty(t.CardName))
         {
             string owner = t.Owner == ZoneScope.Opponent ? " [owner=Opponent]" : "";
+            if (TryExtractDrawToTarget(mv, out var targetHand))
+                return "draw_to " + PrintN(targetHand) + owner + slotSuffix;
             string cnt = t.Count != null ? PrintN(t.Count) : "1";
             return "draw " + cnt + owner + slotSuffix;
         }
@@ -670,6 +824,24 @@ public static class AstCanonicalPrinter
              + (mv.IsDestroy ? " destroy" : "") + slotSuffix;
     }
 
+    internal static bool TryExtractDrawToTarget(MoveZoneNode mv, out NumExpr targetHand)
+    {
+        targetHand = null;
+        if (mv?.Target?.Count is not { Op: NumOp.Arith, Arith: ArithOp.Sub, Args.Count: 2 } sub)
+            return false;
+        if (sub.Args[1] is not { Op: NumOp.Count, Of: { SourceKind: TargetSourceKind.Zone, Zone: ZoneRef.Hand, Mode: SelectMode.All } handSpec })
+            return false;
+        if (handSpec.Owner != mv.Target.Owner) return false;
+        if (handSpec.History != HistoryScope.None || handSpec.DistinctByName || handSpec.DuplicatesOnly
+            || handSpec.Sort != SortKey.None || handSpec.TopN != 0 || handSpec.CardId != 0
+            || !string.IsNullOrEmpty(handSpec.CardName))
+            return false;
+        if (handSpec.Where != null && !(handSpec.Where is ConstBoolExpr { Value: true }))
+            return false;
+        targetHand = sub.Args[0];
+        return targetHand != null;
+    }
+
     /// <summary>SpawnCard 语义升级：reanimate / gain_crest / discover / chaos_discover / summon / add_to_hand / spawn_copy。</summary>
 
     /// <summary>
@@ -681,6 +853,13 @@ public static class AstCanonicalPrinter
     private static string FormatCardRef(int cardId, string cardName)
         => cardId > 0 ? "#" + cardId : "\"" + (cardName ?? "") + "\"";
 
+    private static string FormatAffiliationName(string name)
+    {
+        if (string.IsNullOrEmpty(name) || ((char.IsLetter(name[0]) || name[0] == '_')
+            && name.All(c => char.IsLetterOrDigit(c) || c == '_'))) return name;
+        return "\"" + name.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+    }
+
     private static string FormatSpawnCard(SpawnCardNode sp)
     {
         string slotSuffix = !string.IsNullOrEmpty(sp.OutSlot) && sp.OutSlot != TargetSpec.SlotCreated
@@ -688,11 +867,12 @@ public static class AstCanonicalPrinter
         string ownerSuffix = sp.ToOwner != ZoneScope.Self ? " [owner=" + sp.ToOwner + "]" : "";
 
         // 1. 亡者召还
-        if (Diy.ReanimateHelper.IsReanimate(sp) && Diy.ReanimateHelper.TryExtractCostCap(sp, out var cap)
-            && sp.ToZone == ZoneRef.Board && sp.ToOwner == ZoneScope.Self)
+        if (Diy.ReanimateHelper.TryExtractCostCap(sp, out var cap))
         {
             string dep = sp.AddDepartedTrait ? " +departed" : "";
-            return "reanimate(" + PrintN(cap) + ")" + dep + slotSuffix;
+            var extra = Diy.ReanimateHelper.AdditionalFilter(sp);
+            string filter = extra == null ? "" : " where (" + PrintB(extra) + ")";
+            return "reanimate(" + PrintN(cap) + ")" + dep + ownerSuffix + filter + slotSuffix;
         }
 
         // 2. 获得纹章
@@ -717,7 +897,10 @@ public static class AstCanonicalPrinter
             bool choose = sp.CopyFrom.Mode == SelectMode.Choose;
             // chaos 只影响 target 里记的 Zone，不影响动词 —— 运行时两者行为相同。
             string verb = choose ? "discover" : "pool_spawn";
-            string offer = choose && sp.OfferCount != 3 ? " offer=" + sp.OfferCount : "";
+            string offer = choose
+                ? (sp.OfferCountExpr != null ? " offer=" + PrintN(sp.OfferCountExpr)
+                    : (sp.OfferCount != 3 ? " offer=" + sp.OfferCount : ""))
+                : "";
             string toZone = sp.ToZone != ZoneRef.Hand ? " to=" + sp.ToZone : "";
 
             // 动词已经决定了卡池（discover=当前卡池 / chaos_discover=全宇宙），
@@ -776,6 +959,9 @@ public static class AstCanonicalPrinter
     /// <summary>计数器语义升级：spellboost / advance_countdown / delay_countdown / counter。</summary>
     private static string FormatModifyCounter(ModifyCounterNode ctr)
     {
+        if (ctr.Op == CounterOp.SpendNecromancy) return "spend_necromancy " + PrintN(ctr.Delta);
+        if (ctr.Op == CounterOp.SpendPlayPoints) return "pay_pp " + PrintN(ctr.Delta);
+        if (ctr.Op == CounterOp.SpendEvolutionPoints) return "pay_ep " + PrintN(ctr.Delta);
         string name = ctr.Counter.Name ?? "";
         string opWord = ctr.Op switch
         {
@@ -866,7 +1052,6 @@ public static class AstCanonicalPrinter
         // 人类因此既不用写 ($item) 也不用写 ($self)，语义由上下文唯一确定。
         string defaultSlot = _inWherePrint ? TargetSpec.SlotItem : TargetSpec.SlotSelf;
         if (of.SourceKind == TargetSourceKind.Slot && of.Slot == defaultSlot) return "";
-        if (of.SourceKind == TargetSourceKind.Slot && of.Slot == TargetSpec.SlotItem) return "";
         return "(" + PrintT(of) + ")";
     }
 
@@ -905,7 +1090,7 @@ public static class AstCanonicalPrinter
             if (!isOther && it is NotSameEntityExpr nse
                 && (nse.ExcludeSlot == TargetSpec.SlotExcludeTriggerOrSelf
                     || nse.ExcludeSlot == TargetSpec.SlotSelf)
-                && (nse.Of == null || nse.Of.SourceKind != TargetSourceKind.Zone))
+                && nse.Of is null or { SourceKind: TargetSourceKind.Slot, Slot: TargetSpec.SlotItem })
             {
                 isOther = true;
                 continue;
@@ -924,11 +1109,7 @@ public static class AstCanonicalPrinter
         // 槽位引用就是 $self / $selected / $created 本身，
         // 再套一层 slot: 前缀、再拖一句 All n=1，纯属噪音。
         if (t.SourceKind == TargetSourceKind.Slot)
-        {
-            var s = new StringBuilder(t.Slot ?? TargetSpec.SlotSelf);
-            if (t.Where != null && t.Where is not ConstBoolExpr) s.Append(" where " + PrintB(t.Where));
-            return s.ToString();
-        }
+            return (t.Slot ?? TargetSpec.SlotSelf) + PrintTargetWhere(t.Where);
 
         // 先尝试把 <Kind> 与 other 从 Where 里提权出来
         var remWhere = ExtractInlineTargetModifiers(t.Where,
@@ -987,16 +1168,18 @@ public static class AstCanonicalPrinter
         else
             sb.Append(' ').Append(t.Mode).Append('(').Append(PrintN(t.Count ?? NumExpr.Const(1))).Append(')');
 
-        if (remWhere != null && remWhere is not ConstBoolExpr)
-        {
-            bool prev = _inWherePrint;
-            _inWherePrint = true;
-            try { sb.Append(" where " + PrintB(remWhere)); }
-            finally { _inWherePrint = prev; }
-        }
+        sb.Append(PrintTargetWhere(remWhere));
         return sb.ToString();
     }
 
+    private static string PrintTargetWhere(BoolExpr where)
+    {
+        if (where == null || where is ConstBoolExpr) return "";
+        bool prev = _inWherePrint;
+        _inWherePrint = true;
+        try { return " where " + PrintB(where); }
+        finally { _inWherePrint = prev; }
+    }
 
     private static string PrintN(NumExpr e)
     {
@@ -1004,6 +1187,7 @@ public static class AstCanonicalPrinter
         return e.Op switch
         {
             NumOp.Const => e.Value.ToString(),
+            NumOp.EventAmount => "event_amount",
             // 锁定随机数必须打出上下界与变量槽，否则两边读回来的
             // rand(2,10,X) 全变成同一个 "randomrange"，往返对不上。
             NumOp.RandomRange => "rand(" + e.Value + ","
@@ -1013,16 +1197,20 @@ public static class AstCanonicalPrinter
             // （"both players have N max play points"）打印成完全相同的两半，
             // 验收时看不出它到底只判了一侧还是判了两侧。
             NumOp.Counter => "ctr:" + e.Counter.Name + CounterOwnerSuffix(e),
+            NumOp.EventSecondaryAmount => "event_secondary_amount",
             NumOp.Property => "prop:" + e.Stat + OfSuffix(e.Of),
             NumOp.Count => "count(" + PrintT(e.Of) + ")",
             // 必须打印 Stat，否则 sum(攻击) 与 sum(防御) 看起来完全一样。
             NumOp.Sum => "sum:" + e.Stat + "(" + PrintT(e.Of) + ")",
+            NumOp.ExtremeOf => (e.TakeMax ? "maxof:" : "minof:") + e.Stat + "(" + PrintT(e.Of) + ")",
             NumOp.Arith => PrintArith(e),
             NumOp.Cond => "(if " + PrintB(e.Cond) + " then " + PrintN(e.Then) + " else " + PrintN(e.Else) + ")",
             NumOp.Clamp => "clamp(" + PrintN(e.Args[0]) + "," + PrintN(e.Args[1]) + "," + PrintN(e.Args[2]) + ")",
             NumOp.Extreme => (e.TakeMax ? "max(" : "min(") + string.Join(",", e.Args.Select(PrintN)) + ")",
-            NumOp.SplitOf => "split:" + e.Counter.Name + "#" + e.Value,
-            NumOp.DistinctCount => "distinct(" + PrintT(e.Of) + ")",
+            NumOp.SplitOf => "split:" + e.Counter.Name + (e.SplitCount == 3 ? "" : "(" + e.SplitCount + ")") + "#" + e.Value,
+            NumOp.DistinctCount => e.Stat != StatKey.None
+                ? "distinct:" + e.Stat + "(" + PrintT(e.Of) + ")"
+                : "distinct(" + PrintT(e.Of) + ")",
             NumOp.MaxGroupSize => "maxgroup(" + PrintT(e.Of) + ")",
             _ => e.Op.ToString().ToLowerInvariant(),
         };
@@ -1090,9 +1278,7 @@ public static class AstCanonicalPrinter
     /// <summary>
     /// 把「计数器比较」翻译成游戏术语。
     ///
-    /// 人类不该被要求记住 Overflow 是 ctr:max_pp >= 7、
-    /// 奥义是 ctr:skybound_gauge >= 10 这种编译器内部约定。
-    /// 只在阈值精确匹配时才翻译，其余情况原样保留 —— 名词化不能改变语义。
+    /// 只将阈值固定的计数器比较翻译为术语。觉醒阈值由卡池提供，保留显式数值。
     /// </summary>
     private static string TermForCompare(CompareExpr cmp)
     {
@@ -1102,13 +1288,16 @@ public static class AstCanonicalPrinter
         string n = l.Counter.Name ?? "";
         return (n, r.Value) switch
         {
-            ("max_pp", 7) => "overflow",
-            ("wrath", 7) => "wrath",
+            ("union_burst_gauge", > 0) when l.Of == null => "union_burst(" + r.Value + ")",
             ("skybound_gauge", 10) => "skybound_art",
             ("skybound_gauge", 15) => "super_skybound_art",
             _ => null,
         };
     }
+
+    private static bool IsSelfLeader(TargetSpec target) => target is
+        { SourceKind: TargetSourceKind.Zone, Zone: ZoneRef.Leader, Owner: ZoneScope.Self, Mode: SelectMode.All,
+            Where: null or ConstBoolExpr { Value: true } };
 
     private static string PrintB(BoolExpr e)
     {
@@ -1120,14 +1309,23 @@ public static class AstCanonicalPrinter
             // Of 必须打出来：能力级条件判的是 $self，where 里判的是 $item。
             // 不打它，「本卡是否已进化」与「被筛的那张是否已进化」打印完全一样，
             // 而前者在触发时作用域里只有 $self，写成 $item 会恒为 false。
+            HasStateExpr { State: UnitState.Wrath } hs when IsSelfLeader(hs.Of) => "wrath",
+            HasStateExpr { State: UnitState.Avarice } hs when IsSelfLeader(hs.Of) => "avarice",
+            HasStateExpr { State: UnitState.EvolveUnlocked } hs when IsSelfLeader(hs.Of) => "evolve_unlocked",
+            HasStateExpr { State: UnitState.SuperEvolveUnlocked } hs when IsSelfLeader(hs.Of) => "super_evolve_unlocked",
+            HasStateExpr { State: UnitState.HasCrystallize } hs => "has crystallize" + OfSuffix(hs.Of),
             HasStateExpr hs => "is " + hs.State + OfSuffix(hs.Of),
             HasKindExpr hk => "is " + hk.Kind + OfSuffix(hk.Of),
             // Of 必须打出来：能力级条件判的是 $self，where 里判的是 $item。
             // 不打它，「本卡是否有 ward」与「被筛的那张是否有 ward」打印完全一样，
             // 而前者在触发时作用域里只有 $self，写成 $item 会恒为 false。
             HasKeywordExpr hk => "has " + hk.Keyword.Name + OfSuffix(hk.Of),
-            HasTraitExpr ht => "has trait " + ht.Trait.Name + OfSuffix(ht.Of),
+            HasAccelerateExpr ha => "has accelerate" + OfSuffix(ha.Of),
+            GainedKeywordExpr g => "keyword_gained(\"" + (g.Keyword.Name ?? "").Replace("\"", "\\\"") + "\")",
+            HasFanfareExpr hf => "has fanfare" + OfSuffix(hf.Of),
+            HasTraitExpr ht => "has trait " + FormatAffiliationName(ht.Trait.Name) + OfSuffix(ht.Of),
             HasPackExpr hp => "in pack " + hp.PackId,
+            SharesTraitExpr st => "same trait as " + PrintT(st.Reference ?? TargetSpec.Previous),
             // CardId 与 CardName 都为空时，Of 是「参照槽位」——
             //   "Banish all enemy copies of it" 要印成 same name as $selected，
             //   而不是空洞的 "named "。
@@ -1143,21 +1341,20 @@ public static class AstCanonicalPrinter
             HasCardNameExpr hcn => (hcn.CardId == 0 && string.IsNullOrEmpty(hcn.CardName) && hcn.Of != null)
                 ? "same name as " + PrintT(hcn.Of)
                 : "named " + FormatCardRef(hcn.CardId, hcn.CardName) + OfSuffix(hcn.Of),
-            HasClanExpr hc => hc.IsSelfClan
+            HasClanExpr hc => (hc.IsSelfClan
                 ? "has clan $self"
                 : (hc.Clans != null && hc.Clans.Count > 0
                     ? "has clan " + string.Join("|", hc.Clans.Select(x => x.Name))
-                    : "has clan " + hc.Clan.Name),
+                    : "has clan " + hc.Clan.Name)) + OfSuffix(hc.Of),
             // 排除的是「某槽位里的那个实体」，不是本卡自己。
             // 一律印 other than itself 会让 "other than it"（排除被使用的那张卡）
             // 在 AST 上与 "other than this follower" 完全无法区分。
-            NotSameEntityExpr nse => nse.ExcludeSlot == TargetSpec.SlotTrigger
-                ? "other than $trigger"
-                : nse.ExcludeSlot == TargetSpec.SlotOpposing
-                    ? "other than $opposing"
-                    : TargetSpec.TryParseChooseSlotIndex(nse.ExcludeSlot, out _)
-                        ? "other than " + nse.ExcludeSlot
-                        : "other than itself",
+            NotSameEntityExpr nse => (!string.IsNullOrEmpty(nse.ExcludeSlot)
+                && nse.ExcludeSlot != TargetSpec.SlotExcludeTriggerOrSelf
+                && nse.ExcludeSlot != TargetSpec.SlotSelf
+                ? "other than " + nse.ExcludeSlot
+                : "other than itself") + OfSuffix(nse.Of),
+            SameEntityExpr same => "same as " + same.Slot + OfSuffix(same.Of),
             IsPreviousExpr ip => "is selected",
             // 牌库规则条件。缺这条会落进默认分支，打印成裸的 "deckruleexpr" ——
             // Rule 与 Owner 两个字段全部丢失，审计时只能靠反射挖对象值才能判断
@@ -1183,12 +1380,6 @@ public static class AstCanonicalPrinter
 
     private static string PrintExists(ExistsExpr ex)
     {
-        var t = ex.Target;
-        if (t == null) return "exists";
-        string who = t.SourceKind == TargetSourceKind.Slot && t.Slot == TargetSpec.SlotSelected
-            ? "$selected" : PrintT(t);
-        string cond = (t.Where != null && t.Where is not ConstBoolExpr)
-            ? " where " + PrintB(t.Where) : "";
-        return "exists(" + who + cond + ")";
+        return ex.Target == null ? "exists" : "exists(" + PrintT(ex.Target) + ")";
     }
 }

@@ -132,16 +132,71 @@ public partial class CardGalleryView : Control
     }
 
 
-    // ---------------- 多维筛选器（126 专题六） ----------------
+    // ---------------- 多维筛选器（126 专题六 + 卡池/卡包联动筛选） ----------------
 
+    private OptionButton _poolPicker;
+    private OptionButton _packPicker;
     private OptionButton _clanPicker;
     private OptionButton _costPicker;
     private OptionButton _rarityPicker;
-    private OptionButton _packPicker;
     private OptionButton _traitPicker;
     private OptionButton _keywordPicker;
     private CheckBox _altOnlyCheck;
     private CheckBox _tokenCheck;
+    private readonly List<string> _poolIds = new();
+    private readonly List<string> _packIds = new();
+
+    private string SelectedPoolId =>
+        _poolPicker != null && _poolPicker.Selected > 0 && _poolPicker.Selected - 1 < _poolIds.Count
+            ? _poolIds[_poolPicker.Selected - 1]
+            : null;
+
+    private string SelectedPackId =>
+        _packPicker != null && _packPicker.Selected > 0 && _packPicker.Selected - 1 < _packIds.Count
+            ? _packIds[_packPicker.Selected - 1]
+            : null;
+
+    private void RebuildPackPicker(string preservePackId = null)
+    {
+        if (_packPicker == null) return;
+        _packPicker.Clear();
+        _packIds.Clear();
+        _packPicker.AddItem("全部卡包", 0);
+
+        var packs = CardGalleryQuery.GetPackOptions(_store, SelectedPoolId);
+        int restoreIdx = 0;
+        for (int i = 0; i < packs.Count; i++)
+        {
+            _packIds.Add(packs[i].PackId);
+            _packPicker.AddItem(packs[i].Label, i + 1);
+            if (!string.IsNullOrEmpty(preservePackId)
+                && string.Equals(packs[i].PackId, preservePackId, StringComparison.OrdinalIgnoreCase))
+            {
+                restoreIdx = i + 1;
+            }
+        }
+        _packPicker.Selected = restoreIdx;
+    }
+
+    private void RebuildClanPicker(string preserveClan = null)
+    {
+        if (_clanPicker == null) return;
+        _clanPicker.Clear();
+        _clanPicker.AddItem("全部职业", 0);
+
+        var clans = CardGalleryQuery.GetClanOptions(_store, SelectedPoolId);
+        int restoreIdx = 0;
+        for (int i = 0; i < clans.Count; i++)
+        {
+            _clanPicker.AddItem(clans[i], i + 1);
+            if (!string.IsNullOrEmpty(preserveClan)
+                && string.Equals(clans[i], preserveClan, StringComparison.OrdinalIgnoreCase))
+            {
+                restoreIdx = i + 1;
+            }
+        }
+        _clanPicker.Selected = restoreIdx;
+    }
 
     private Control BuildFilterBar()
     {
@@ -149,14 +204,41 @@ public partial class CardGalleryView : Control
         flow.AddThemeConstantOverride("h_separation", 6);
         flow.AddThemeConstantOverride("v_separation", 4);
 
-        // 职业
+        // 卡池
+        _poolPicker = new OptionButton { CustomMinimumSize = new Vector2(140, 28) };
+        SvWbTheme.StyleButton(_poolPicker); SvWbTheme.StyleOptionPopup(_poolPicker);
+        _poolPicker.AddItem("全部卡池", 0);
+        _poolIds.Clear();
+        var pools = CardGalleryQuery.GetPoolOptions(_store);
+        for (int i = 0; i < pools.Count; i++)
+        {
+            _poolIds.Add(pools[i].PoolId);
+            _poolPicker.AddItem(pools[i].Label, i + 1);
+        }
+        _poolPicker.ItemSelected += _ =>
+        {
+            string prevPack = SelectedPackId;
+            string prevClan = _clanPicker != null && _clanPicker.Selected > 0
+                ? _clanPicker.GetItemText(_clanPicker.Selected)
+                : null;
+            RebuildPackPicker(prevPack);
+            RebuildClanPicker(prevClan);
+            _currentPage = 0;
+            RefreshGrid();
+        };
+        flow.AddChild(_poolPicker);
+
+        // 卡包（随卡池联动过滤，并显示中文卡包名）
+        _packPicker = new OptionButton { CustomMinimumSize = new Vector2(180, 28) };
+        SvWbTheme.StyleButton(_packPicker); SvWbTheme.StyleOptionPopup(_packPicker);
+        RebuildPackPicker();
+        _packPicker.ItemSelected += _ => { _currentPage = 0; RefreshGrid(); };
+        flow.AddChild(_packPicker);
+
+        // 职业（随卡池联动过滤）
         _clanPicker = new OptionButton { CustomMinimumSize = new Vector2(110, 28) };
         SvWbTheme.StyleButton(_clanPicker); SvWbTheme.StyleOptionPopup(_clanPicker);
-        _clanPicker.AddItem("全部职业", 0);
-        var clans = (_store.Catalog.AllCards.Values
-            .Select(c => c.Clan.IsValid ? c.Clan.Name : "中立")
-            .Distinct().OrderBy(x => x, StringComparer.Ordinal)).ToList();
-        for (int i = 0; i < clans.Count; i++) _clanPicker.AddItem(clans[i], i + 1);
+        RebuildClanPicker();
         _clanPicker.ItemSelected += _ => { _currentPage = 0; RefreshGrid(); };
         flow.AddChild(_clanPicker);
 
@@ -176,16 +258,6 @@ public partial class CardGalleryView : Control
         _rarityPicker.AddItem("黄金", 3); _rarityPicker.AddItem("虹彩", 4);
         _rarityPicker.ItemSelected += _ => { _currentPage = 0; RefreshGrid(); };
         flow.AddChild(_rarityPicker);
-
-        // 卡包
-        _packPicker = new OptionButton { CustomMinimumSize = new Vector2(120, 28) };
-        SvWbTheme.StyleButton(_packPicker); SvWbTheme.StyleOptionPopup(_packPicker);
-        _packPicker.AddItem("全部卡包", 0);
-        var packs = (_store.Catalog.Packs?.Keys ?? Enumerable.Empty<string>())
-            .OrderBy(x => x, StringComparer.Ordinal).ToList();
-        for (int i = 0; i < packs.Count; i++) _packPicker.AddItem(packs[i], i + 1);
-        _packPicker.ItemSelected += _ => { _currentPage = 0; RefreshGrid(); };
-        flow.AddChild(_packPicker);
 
         // 兵种
         _traitPicker = new OptionButton { CustomMinimumSize = new Vector2(120, 28) };
@@ -213,28 +285,31 @@ public partial class CardGalleryView : Control
         flow.AddChild(_altOnlyCheck);
 
         _tokenCheck = new CheckBox { Text = "含衍生 Token" };
-        _tokenCheck.Toggled += _ => RefreshGrid();
+        _tokenCheck.Toggled += _ => { _currentPage = 0; RefreshGrid(); };
         flow.AddChild(_tokenCheck);
 
-        return flow;
-    }
-
-
-    /// <summary>卡牌是否持有某关键词（含带参关键词，它们存在 PassiveAura 里）。</summary>
-    private static bool GalleryHasKeyword(CardDef c, string keyword)
-    {
-        if (c.InnateKeywords != null &&
-            c.InnateKeywords.Any(k => string.Equals(k.Name, keyword, StringComparison.OrdinalIgnoreCase)))
-            return true;
-        foreach (var ab in c.Abilities ?? new List<AbilityDef>())
+        // 重置筛选
+        var resetBtn = new Button { Text = "重置筛选", CustomMinimumSize = new Vector2(80, 28) };
+        SvWbTheme.StyleButton(resetBtn);
+        resetBtn.Pressed += () =>
         {
-            if (ab?.Body == null) continue;
-            foreach (var n in ab.Body)
-                if (n is ModifyKeywordNode mk &&
-                    string.Equals(mk.Keyword.Name, keyword, StringComparison.OrdinalIgnoreCase))
-                    return true;
-        }
-        return false;
+            if (_search != null) _search.Text = "";
+            if (_kindPicker != null) _kindPicker.Selected = 0;
+            if (_poolPicker != null) _poolPicker.Selected = 0;
+            RebuildPackPicker();
+            RebuildClanPicker();
+            if (_costPicker != null) _costPicker.Selected = 0;
+            if (_rarityPicker != null) _rarityPicker.Selected = 0;
+            if (_traitPicker != null) _traitPicker.Selected = 0;
+            if (_keywordPicker != null) _keywordPicker.Selected = 0;
+            if (_altOnlyCheck != null) _altOnlyCheck.ButtonPressed = false;
+            if (_tokenCheck != null) _tokenCheck.ButtonPressed = false;
+            _currentPage = 0;
+            RefreshGrid();
+        };
+        flow.AddChild(resetBtn);
+
+        return flow;
     }
 
     private void RefreshGrid()
@@ -243,78 +318,33 @@ public partial class CardGalleryView : Control
         _shown.Clear();
         if (_store?.Catalog == null) return;
 
-        string q = (_search?.Text ?? "").Trim();
-        int kindSel = _kindPicker?.Selected ?? 0;
-
-        // 逐维叠加：任何一种筛选都是「再加一层 where」，互不覆盖。
-        IEnumerable<CardDef> query = _store.Catalog.AllCards.Values;
-
-        if (_tokenCheck?.ButtonPressed != true) query = query.Where(c => !c.IsToken);
-        if (kindSel != 0) query = query.Where(c => (int)c.Kind == kindSel);
-
-        // 职业
-        if (_clanPicker != null && _clanPicker.Selected > 0)
+        var criteria = new CardGalleryFilterCriteria
         {
-            string want = _clanPicker.GetItemText(_clanPicker.Selected);
-            query = query.Where(c =>
-                string.Equals(c.Clan.IsValid ? c.Clan.Name : "中立", want, StringComparison.OrdinalIgnoreCase));
-        }
+            PoolId = SelectedPoolId,
+            PackId = SelectedPackId,
+            Kind = _kindPicker?.Selected ?? 0,
+            Clan = _clanPicker != null && _clanPicker.Selected > 0
+                ? _clanPicker.GetItemText(_clanPicker.Selected)
+                : null,
+            CostBucket = _costPicker != null && _costPicker.Selected > 0
+                ? _costPicker.Selected - 1
+                : null,
+            Rarity = _rarityPicker?.Selected ?? 0,
+            Trait = _traitPicker != null && _traitPicker.Selected > 0
+                ? _traitPicker.GetItemText(_traitPicker.Selected)
+                : null,
+            Keyword = _keywordPicker != null && _keywordPicker.Selected > 0 && _keywordPicker.Selected <= DiyZh.Keywords.Length
+                ? DiyZh.Keywords[_keywordPicker.Selected - 1].Key
+                : null,
+            IncludeTokens = _tokenCheck?.ButtonPressed == true,
+            SearchQuery = _search?.Text ?? "",
+        };
 
-        // 费用（下标 1..9 对应 0..8，8 是 8+）
-        if (_costPicker != null && _costPicker.Selected > 0)
-        {
-            int costSel = _costPicker.Selected - 1;
-            query = costSel >= 8
-                ? query.Where(c => c.BaseCost >= 8)
-                : query.Where(c => c.BaseCost == costSel);
-        }
+        Func<CardDef, bool> altPred = _altOnlyCheck?.ButtonPressed == true
+            ? c => CardArtLoader.GetAvailableVariants(c.ArtCardId > 0 ? c.ArtCardId : c.CardId, c.PackId).Count > 1
+            : null;
 
-        // 稀有度
-        if (_rarityPicker != null && _rarityPicker.Selected > 0)
-        {
-            int rar = _rarityPicker.Selected;
-            query = query.Where(c => c.Rarity == rar);
-        }
-
-        // 卡包
-        if (_packPicker != null && _packPicker.Selected > 0)
-        {
-            string pack = _packPicker.GetItemText(_packPicker.Selected);
-            query = query.Where(c => string.Equals(c.PackId, pack, StringComparison.OrdinalIgnoreCase));
-        }
-
-        // 兵种
-        if (_traitPicker != null && _traitPicker.Selected > 0)
-        {
-            string trait = _traitPicker.GetItemText(_traitPicker.Selected);
-            query = query.Where(c => c.Traits != null &&
-                c.Traits.Any(t => string.Equals(t.Name, trait, StringComparison.OrdinalIgnoreCase)));
-        }
-
-        // 关键词
-        //
-        // 下拉框里显示的是中文（守护），而卡牌内部存的是内码（ward）。
-        // 直接拿 GetItemText 去比对，选任何关键词都筛不出卡 ——
-        // 与「兵种」那里的处理一样，必须回到 Key。
-        if (_keywordPicker != null && _keywordPicker.Selected > 0 &&
-            _keywordPicker.Selected <= DiyZh.Keywords.Length)
-        {
-            string kw = DiyZh.Keywords[_keywordPicker.Selected - 1].Key;
-            query = query.Where(c => GalleryHasKeyword(c, kw));
-        }
-
-        // 仅看含异画
-        if (_altOnlyCheck?.ButtonPressed == true)
-            query = query.Where(c => CardArtLoader.GetAvailableVariants(c.CardId).Count > 1);
-
-        // 搜索
-        if (q.Length > 0)
-            query = query.Where(c =>
-                (c.Name ?? "").Contains(q, StringComparison.OrdinalIgnoreCase)
-                || (c.NameChs ?? "").Contains(q)
-                || _store.CardPrinter.PrintCard(c).Contains(q));
-
-        var all = query.OrderBy(c => c.CardId).ToList();
+        var all = CardGalleryQuery.Filter(_store, criteria, altPred);
         _lastFilteredCount = all.Count;
 
         _totalPages = Math.Max(1, (all.Count + PageSize - 1) / PageSize);
@@ -332,7 +362,7 @@ public partial class CardGalleryView : Control
             int idx = _shown.Count - 1;
             var w = new Widgets.CardVisualWidget();
             w.Setup(def, _store.CardPrinter, 0, 3, showCopyPips: false);
-            w.SetCardSize(150f, 197f);
+            w.SetCardSize(150f, 180f);
             w.OnLeftClick += _ => ShowDetail(_shown[idx]);
             _grid.AddChild(w);
         }
@@ -345,6 +375,17 @@ public partial class CardGalleryView : Control
     /// 落盘到该卡所属卡包的 cards/ 目录（自包含），命名 <ArtCardId>_3.png；
     /// 保存后清缓存并把该卡的偏好切到异画，网格与详情立刻刷新。
     /// </summary>
+    /// <summary>只刷新网格中指定卡号的那一张立绘，避免切换异画时整网销毁重建导致严重卡顿。</summary>
+    private void RefreshSingleCardInGrid(int cardId)
+    {
+        if (_grid == null || !IsInstanceValid(_grid)) return;
+        foreach (Node ch in _grid.GetChildren())
+        {
+            if (ch is Widgets.CardVisualWidget w && IsInstanceValid(w) && w.Card != null && w.Card.CardId == cardId)
+                w.RefreshArt();
+        }
+    }
+
     private void OpenImportAltArt(CardDef def)
     {
         if (def == null) return;
@@ -374,11 +415,11 @@ public partial class CardGalleryView : Control
                 string dst = System.IO.Path.Combine(dir, artId + "_3.png");
                 img.SavePng(dst);
 
-                CardArtLoader.ClearCache();
-                CardArtLoader.SetPreferredVariant(def.CardId, 3);
+                CardArtLoader.InvalidateCard(artId);
+                CardArtLoader.SetPreferredVariant(artId, 3);
 
                 ShowDetail(def);
-                RefreshGrid();
+                RefreshSingleCardInGrid(def.CardId);
             }
             catch { }
             dlg.QueueFree();
@@ -399,9 +440,12 @@ public partial class CardGalleryView : Control
         title.AddThemeColorOverride("font_color", new Color("FEF08A"));
         _detail.AddChild(title);
 
+        string packLabel = string.IsNullOrEmpty(def.PackId) ? "" : CardGalleryQuery.FormatPackLabel(_store, def.PackId);
         var sub = new Label
         {
-            Text = $"{def.CardId}　{(def.Name ?? "")}　{(def.Clan.IsValid ? def.Clan.Name : "")}　{(def.IsToken ? "Token" : "")}",
+            Text = $"{def.CardId}　{(def.Name ?? "")}　{(def.Clan.IsValid ? def.Clan.Name : "")}"
+                 + (string.IsNullOrEmpty(packLabel) ? "" : $"　[{packLabel}]")
+                 + (def.IsToken ? "　Token" : ""),
             AutowrapMode = TextServer.AutowrapMode.WordSmart,
         };
         sub.AddThemeFontSizeOverride("font_size", 11);
@@ -421,18 +465,22 @@ public partial class CardGalleryView : Control
         formRow.AddChild(f1);
         _detail.AddChild(formRow);
 
-        // 大图预览（当前形态 + 当前变体）。
+        // 大图预览（5:6 原作比例，当前形态 + 当前变体）。
+        var artWrap = new CenterContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         var art = new TextureRect
         {
             ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
-            StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
-            CustomMinimumSize = new Vector2(0, 320),
+            StretchMode = TextureRect.StretchModeEnum.KeepAspectCovered,
+            CustomMinimumSize = new Vector2(240, 288),
+            ClipContents = true,
         };
+        int artId = def.ArtCardId > 0 ? def.ArtCardId : def.CardId;
         var tex = _showEvolved
-            ? CardArtLoader.LoadEvolved(def.CardId) ?? CardArtLoader.Load(def.CardId)
-            : CardArtLoader.Load(def.CardId);
+            ? CardArtLoader.LoadEvolved(artId, def.PackId) ?? CardArtLoader.Load(artId, def.PackId)
+            : CardArtLoader.Load(artId, def.PackId);
         if (tex != null) art.Texture = tex;
-        _detail.AddChild(art);
+        artWrap.AddChild(art);
+        _detail.AddChild(artWrap);
 
         // 立绘版本切换台（原画 ⇄ 异画）+
         // ★ 无论有没有现成异画文件都要显示 —— 早先整个区块包在
@@ -443,7 +491,7 @@ public partial class CardGalleryView : Control
             vHead.AddThemeColorOverride("font_color", new Color("FDE68A"));
             _detail.AddChild(vHead);
 
-            var variants = CardArtLoader.GetAvailableVariants(def.CardId);
+            var variants = CardArtLoader.GetAvailableVariants(artId, def.PackId);
             var vRow = new HFlowContainer();
             vRow.AddThemeConstantOverride("h_separation", 6);
             int cur = CardArtLoader.GetPreferredVariant(def.CardId);
@@ -454,9 +502,9 @@ public partial class CardGalleryView : Control
                 int captured = code;
                 b.Pressed += () =>
                 {
-                    CardArtLoader.SetPreferredVariant(def.CardId, captured);
-                    ShowDetail(def);   // 详情大图跟着换
-                    RefreshGrid();     // 网格立绘也换（文档 Bug 6 点名的第二点）
+                    CardArtLoader.SetPreferredVariant(artId, captured);
+                    ShowDetail(def);                       // 详情大图跟着换
+                    RefreshSingleCardInGrid(def.CardId);   // 只刷新网格里这一张卡，不再重建数百个控件！
                 };
                 vRow.AddChild(b);
             }
@@ -470,17 +518,25 @@ public partial class CardGalleryView : Control
             _detail.AddChild(vRow);
         }
 
-        // 完整效果文本。
+        // 完整效果文本（隐形滚动条，长文本可滚轮上下滚动）。
+        var bodyScroll = new ScrollContainer
+        {
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            SizeFlagsVertical = SizeFlags.ExpandFill,
+            HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled,
+            VerticalScrollMode = ScrollContainer.ScrollMode.ShowNever,
+        };
         var body = new RichTextLabel
         {
             BbcodeEnabled = true,
-            // 图鉴同样要带子卡（179 号文档 D4）。
             Text = SvWbTheme.FormatFullCardText(def, _store.CardPrinter),
             FitContent = true,
             ScrollActive = false,
-            SizeFlagsVertical = SizeFlags.ExpandFill,
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
         };
         body.AddThemeFontSizeOverride("normal_font_size", 12);
-        _detail.AddChild(body);
+        SvWbTheme.EnableCardRefLinks(body, _store);
+        bodyScroll.AddChild(body);
+        _detail.AddChild(bodyScroll);
     }
 }

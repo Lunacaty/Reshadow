@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using ShadowverseFan.KernelV3.Ast;
+using ShadowverseFan.KernelV3.Battle;
 using ShadowverseFan.KernelV3.Core;
 using ShadowverseFan.KernelV3.Lang;
 using ShadowverseFan.KernelV3.Packs;
@@ -298,11 +299,11 @@ public static partial class Regress
             // 而打印出来仍是 prop:Countdown，文本看不出问题。
             (string dsl, StatKey want)[] statCases =
             {
-                ("aura: if prop:Countdown >= 2: draw 1", StatKey.Countdown),
-                ("aura: if prop:Cost >= 3: draw 1", StatKey.Cost),
-                ("aura: if prop:Attack >= 3: draw 1", StatKey.Attack),
-                ("aura: if prop:Life >= 3: draw 1", StatKey.Life),
-                ("aura: if prop:MaxLife >= 3: draw 1", StatKey.MaxLife),
+                ("on_play: if prop:Countdown >= 2: draw 1", StatKey.Countdown),
+                ("on_play: if prop:Cost >= 3: draw 1", StatKey.Cost),
+                ("on_play: if prop:Attack >= 3: draw 1", StatKey.Attack),
+                ("on_play: if prop:Life >= 3: draw 1", StatKey.Life),
+                ("on_play: if prop:MaxLife >= 3: draw 1", StatKey.MaxLife),
             };
             var statBad = new List<string>();
             foreach (var (dsl, want) in statCases)
@@ -323,9 +324,9 @@ public static partial class Regress
             // 解析端若不消费这个括号，它会残留在行尾报错。
             (string dsl, string must)[] suffixCases =
             {
-                ("aura: if has ward($trigger): draw 1", "has ward($trigger)"),
-                ("aura: if has trait Artifact($trigger): draw 1", "has trait Artifact($trigger)"),
-                ("aura: if is Evolved($trigger): draw 1", "is Evolved($trigger)"),
+                ("on_play: if has ward($trigger): draw 1", "has ward($trigger)"),
+                ("on_play: if has trait Artifact($trigger): draw 1", "has trait Artifact($trigger)"),
+                ("on_play: if is Evolved($trigger): draw 1", "is Evolved($trigger)"),
             };
             var suffixBad = new List<string>();
             foreach (var (dsl, must) in suffixCases)
@@ -347,7 +348,7 @@ public static partial class Regress
                 => t != null && t.SourceKind == TargetSourceKind.Slot && t.Slot == slot;
 
             semParser.Errors.Clear();
-            var topAbs = semParser.ParseAbilities("aura: if is Evolved: draw 1");
+            var topAbs = semParser.ParseAbilities("on_play: if is Evolved: draw 1");
             var topState = topAbs?.SelectMany(a => a.Body ?? Array.Empty<EffectNode>())
                 .OfType<ConditionalNode>().FirstOrDefault()?.Condition as HasStateExpr;
             bool topOk = topState != null && IsSlot(topState.Of, TargetSpec.SlotSelf);
@@ -392,7 +393,8 @@ public static partial class Regress
             }
             Check("pyast-11 中文卡面质量：无空书名号 / 无英文内码外泄 / 无重复修饰词",
                   faceBad.Count == 0,
-                  faceBad.Count == 0 ? "1021 张全部通过" : string.Join(" ;; ", faceBad.Take(5)));
+                  faceBad.Count == 0 ? catalog.AllCards.Count + " 张全部通过" : string.Join(" ;; ", faceBad.Take(5)));
+        }
 
         // pyast-12：带参关键词的次数必须活过整条链路。
         //
@@ -438,9 +440,252 @@ public static partial class Regress
                   $"innate={innate12} value={valued12} round={round12} zh={zh12}");
         }
 
+        var ariaResult = CheckAriaCrestRendering(catalog);
+        Check("pyast-13 阿丽雅纹章自然语言往返保留触发主语与实战过滤", ariaResult.ok, ariaResult.detail);
+
+        var invalid = new[] { "on_play if 42:\n    draw 1", "on_play if is Evolvd:\n    draw 1", "aura:\n    draw 1" };
+        var accepted = invalid.Where(source =>
+        {
+            parser.ParseAbilities(source);
+            return parser.Errors.Count == 0;
+        }).ToList();
+        Check("pyast-14 错写的条件与一次性光环动作必须被拒绝", accepted.Count == 0, string.Join(" | ", accepted));
+
+        var costs = new[] { 0, 4 }.Select(CheckExpressionCost).ToArray();
+        Check("pyast-15 表达式唤灵按结算值检查和扣费",
+            costs[0] == (true, 0, 0) && costs[1] == (true, 1, 0), string.Join(" / ", costs));
+
+        var aura = CheckConditionalKeywordAura();
+        Check("pyast-16 条件光环随条件变化授予与撤销守护", aura == (false, true, false), aura.ToString());
+
+        var blocks = CheckDiyPreservedEffects();
+        Check("pyast-17 积木局部编辑保留移区与事件目标过滤", blocks.ok, blocks.detail);
+
+        var decks = CheckPerMatchDecks();
+        Check("pyast-18 两局同名牌组独立结算", decks == (990018, 990019), decks.ToString());
+
+        var newActions = CheckDiyTerminalActions();
+        Check("pyast-19 额外回合与条件胜利的积木往返", newActions.ok, newActions.detail);
+
+        var mechanisms = CheckRuntimeMechanismsRoundTrip();
+        Check("pyast-20 新机制的完整卡面、AST 与积木往返", mechanisms.ok, mechanisms.detail);
+
+        var evolution = CheckEvolutionStatsRoundTrip();
+        Check("pyast-21 可选进化身材在脚本、表单、积木和卡包间保留", evolution.ok, evolution.detail);
+
         log.AppendLine();
         log.AppendLine("=== PyAST 门禁 " + pass + "/" + total + " ===");
         return DeprecatedGates.Filter(log.ToString());
     }
-}
+
+    private static (bool ok, string detail) CheckAriaCrestRendering(GlobalCatalog catalog)
+    {
+        const int ariaId = 10114110;
+        if (!catalog.AllCards.TryGetValue(ariaId, out var aria) || aria.CrestDef == null)
+            return (false, "官方卡包里缺少阿丽雅纹章");
+
+        var zh = new ChineseCardPrinter(catalog.Glossary).PrintCard(aria);
+        var english = new NaturalPrinter(catalog.Glossary, RenderLang.English).PrintCard(aria.CrestDef.Abilities);
+        var round = new EnglishCompiler(catalog.Lexicon).Compile(english);
+        if (!round.Ok) return (false, english + " | " + string.Join(" | ", round.Errors));
+
+        var state = new BattleState(catalog.Schema, seed: 7);
+        var vm = new CardVm(state);
+        const int fairyId = 90011110;
+        state.RegisterCard(catalog.AllCards[fairyId]);
+        state.RegisterCard(aria);
+        var crest = new CardDef { CardId = ariaId, Kind = CardKind.Crest, Name = aria.Name, Abilities = round.Abilities };
+        state.GainCrest(ariaId, aria.Name, 0, crest);
+        var alliedFairy = state.SpawnCard(fairyId, ZoneRef.Board, 0);
+        var enemyFairy = state.SpawnCard(fairyId, ZoneRef.Board, 1);
+        var nonPixie = state.SpawnCard(ariaId, ZoneRef.Board, 0);
+        var status = vm.StepUntilBlocked();
+        var storm = state.Schema.Keyword("storm");
+        bool allied = state.HasEffectiveKeyword(alliedFairy, storm);
+        bool enemy = state.HasEffectiveKeyword(enemyFairy, storm);
+        bool other = state.HasEffectiveKeyword(nonPixie, storm);
+        bool textMatches = zh.Contains("我方妖精兵种的随从进入战场时")
+            && english.StartsWith("Whenever an allied Pixie follower enters the field,", StringComparison.Ordinal);
+        return (textMatches && status == VmStatus.Completed && allied && !enemy && !other,
+            $"{english} 我方妖精={allied} 敌方妖精={enemy} 其他随从={other}");
+    }
+
+    private static (bool played, int drawn, int shadow) CheckExpressionCost(int amount)
+    {
+        var state = new BattleState(seed: 7);
+        var parser = new AstCanonicalParser(state.Schema);
+        var abilities = parser.ParseAbilities("on_play [necromancy(2 + 2)]:\n    draw 1");
+        if (parser.Errors.Count != 0) return (false, 0, amount);
+        var card = new CardDef { CardId = 990015, Name = "唤灵探针", Kind = CardKind.Follower, BaseLife = 2, Abilities = abilities };
+        state.RegisterCard(card);
+        var hand = state.CreateEntity(card.CardId, ZoneRef.Hand, 0);
+        state.CreateEntity(card.CardId, ZoneRef.Deck, 0);
+        var shadow = state.Schema.Counter("shadow");
+        state.WriteCounter(0, shadow, amount);
+        var vm = new CardVm(state);
+        bool played = new TurnRunner(state).PlayCard(0, hand, vm);
+        return (played, state.Players[0].Hand.Count, state.ReadCounter(0, shadow));
+    }
+
+    private static (bool before, bool during, bool after) CheckConditionalKeywordAura()
+    {
+        var state = new BattleState(seed: 7);
+        var parser = new AstCanonicalParser(state.Schema);
+        var abilities = parser.ParseAbilities("aura if ctr:shadow >= 1:\n    grant_keyword ward to $self");
+        if (parser.Errors.Count != 0) return (true, false, true);
+        var card = new CardDef { CardId = 990016, Name = "光环探针", Kind = CardKind.Follower, BaseLife = 2, Abilities = abilities };
+        state.RegisterCard(card);
+        var owner = state.SpawnCard(card.CardId, ZoneRef.Board, 0);
+        var ward = state.Schema.Keyword("ward");
+        var shadow = state.Schema.Counter("shadow");
+        bool before = state.HasEffectiveKeyword(owner, ward);
+        state.WriteCounter(0, shadow, 1);
+        bool during = state.HasEffectiveKeyword(owner, ward);
+        state.WriteCounter(0, shadow, 0);
+        return (before, during, state.HasEffectiveKeyword(owner, ward));
+    }
+
+    private static (bool ok, string detail) CheckDiyPreservedEffects()
+    {
+        var schema = GameSchema.CreateDefault();
+        var parser = new AstCanonicalParser(schema);
+        var abilities = parser.ParseAbilities("strike vs(opponent:leader All):\n    deal 2 damage to opponent:leader All\n    move $self to ExArea");
+        if (parser.Errors.Count != 0) return (false, string.Join(" / ", parser.Errors));
+        var card = new CardDef { CardId = 990017, Name = "积木探针", Kind = CardKind.Follower, BaseLife = 2, Abilities = abilities };
+        var blocks = new Diy.DiyBlockDecompiler(schema).Decompile(card);
+        blocks.Hats[0].Stacks[0].Number.IntA = 3;
+        var result = new Diy.DiyBlockCompiler(schema).Compile(blocks);
+        if (!result.Ok) return (false, string.Join(" / ", result.Errors));
+        var ability = result.Def.Abilities[0];
+        bool ok = ability.Trigger.SecondaryFilter is { Owner: ZoneScope.Opponent, Zone: ZoneRef.Leader }
+            && ability.Body.Count == 2 && ability.Body[0] is DealDamageNode { Amount.Value: 3 }
+            && ability.Body[1] is MoveZoneNode { ToZone: ZoneRef.ExArea };
+        return (ok, AstCanonicalPrinter.PrintAbilityDef(ability));
+    }
+
+    private static (bool ok, string detail) CheckDiyTerminalActions()
+    {
+        var schema = GameSchema.CreateDefault();
+        var card = new CardDef
+        {
+            CardId = 990020, Name = "回合积木探针", Kind = CardKind.Follower, BaseLife = 2,
+            Abilities = new[]
+            {
+                new AbilityDef
+                {
+                    Trigger = TriggerSpec.Of(CoreEvent.OnPlay),
+                    Body = new EffectNode[]
+                    {
+                        new GrantExtraTurnNode { Owner = ZoneScope.Opponent, Count = NumExpr.Const(2) },
+                        new WinMatchNode { Owner = ZoneScope.Self },
+                    },
+                },
+            },
+        };
+        var doc = new Diy.DiyBlockDecompiler(schema).Decompile(card);
+        var stack = doc.Hats.Single().Stacks;
+        stack[0].Number.IntA = 3;
+        stack[1].EnumA = "Opponent";
+        var result = new Diy.DiyBlockCompiler(schema).Compile(doc);
+        if (!result.Ok) return (false, string.Join(" / ", result.Errors));
+        var ability = result.Def.Abilities.Single();
+        bool ok = ability.Body[0] is GrantExtraTurnNode { Owner: ZoneScope.Opponent, Count.Value: 3 }
+            && ability.Body[1] is WinMatchNode { Owner: ZoneScope.Opponent };
+        return (ok, AstCanonicalPrinter.PrintAbilityDef(ability));
+    }
+
+    private static (bool ok, string detail) CheckRuntimeMechanismsRoundTrip()
+    {
+        var schema = GameSchema.CreateDefault();
+        var effects = new[]
+        {
+            new AbilityDef { Trigger = TriggerSpec.Of(CoreEvent.OnBoardMerge), Body = new EffectNode[]
+            {
+                new ChangeAffiliationNode { Target = TargetSpec.Trigger, Clan = schema.Clan("Neutral"),
+                    Trait = schema.Trait("Fixture"), ReplaceTraits = true },
+                new CopyTriggeredAbilitiesNode { Donor = TargetSpec.Trigger, Event = CoreEvent.OnAttack },
+            } },
+            new AbilityDef { Trigger = TriggerSpec.Of(CoreEvent.OnManeuver), Body = new EffectNode[]
+                { new BurialRiteNode { OutSlot = "$materials" } } },
+            new AbilityDef { Trigger = TriggerSpec.Of(CoreEvent.OnDismount), Body = new EffectNode[]
+                { new MountPilotNode { PreserveState = true } } },
+            new AbilityDef { Trigger = new TriggerSpec { Event = CoreEvent.PassiveAura, DuringTurn = TurnOwnerScope.Self },
+                Body = new EffectNode[] { new DuplicateHandAdditionsNode { CardId = 990022, Owner = ZoneScope.Opponent } } },
+        };
+        var card = new CardDef { CardId = 990021, Name = "通用机制探针", Kind = CardKind.Follower, BaseLife = 3, Abilities = effects };
+        var parser = new AstCanonicalParser(schema);
+        string script = AstCanonicalPrinter.PrintCard(card);
+        var parsed = parser.ParseCard(script);
+        if (parser.Errors.Count > 0) return (false, string.Join(" / ", parser.Errors));
+        var blocks = new Diy.DiyBlockDecompiler(schema).Decompile(parsed);
+        var built = new Diy.DiyBlockCompiler(schema).Compile(blocks);
+        if (!built.Ok) return (false, string.Join(" / ", built.Errors));
+        string rebuilt = AstCanonicalPrinter.PrintCard(built.Def);
+        string chinese = new ChineseCardPrinter().PrintCard(built.Def);
+        bool hasTiming = chinese.Contains("我方回合中") && chinese.Contains("敌方") && chinese.Contains("加入的数量翻倍");
+        return (rebuilt == script && hasTiming, rebuilt == script ? $"中文时点和归属={hasTiming}" : rebuilt);
+    }
+
+    private static (bool ok, string detail) CheckEvolutionStatsRoundTrip()
+    {
+        const int cardId = 990023;
+        var schema = GameSchema.CreateDefault();
+        var card = new CardDef { CardId = cardId, Name = "进化身材探针", Kind = CardKind.Follower, BaseAttack = 2, BaseLife = 3,
+            EvolvedStats = new EvolutionStats(0, 8), SuperEvolvedStats = new EvolutionStats(9, 11) };
+        var parser = new AstCanonicalParser(schema);
+        string code = AstCanonicalPrinter.PrintCard(card);
+        var parsed = parser.ParseCard(code);
+        if (parsed == null || parser.Errors.Count > 0) return (false, string.Join(" / ", parser.Errors));
+        var blockModel = new Diy.DiyBlockDecompiler(schema).Decompile(parsed);
+        var rebuilt = new Diy.DiyBlockCompiler(schema).Compile(blockModel);
+        var forms = new Diy.DiyFormCompiler(schema);
+        if (!forms.TryCardDefToForm(parsed, out var form, out var reason)) return (false, reason);
+        var fromForm = forms.FormToCardDef(form);
+        var fromPackScript = ReadEvolutionPackCard(code, setJsonStats: false);
+        var fromPackMetadata = ReadEvolutionPackCard("card 990023 \"进化身材探针\" (Follower, atk=2, life=3):", setJsonStats: true);
+        bool printed = new ChineseCardPrinter().PrintCard(parsed).Contains("进化后身材 0/8");
+        bool allMatch = rebuilt.Ok && new[] { parsed, rebuilt.Def, fromForm, fromPackScript, fromPackMetadata }.All(def => def != null
+            && def.EvolvedStats == card.EvolvedStats && def.SuperEvolvedStats == card.SuperEvolvedStats);
+        parser.ParseCard("card 990024 \"Invalid stats fixture\" (Follower, atk=1, life=1, evolved_attack=0):");
+        bool invalidPairRejected = parser.Errors.Count > 0;
+        return (allMatch && invalidPairRejected && printed,
+            $"roundTrip={allMatch} invalidPairRejected={invalidPairRejected} printed={printed}");
+    }
+
+    private static CardDef ReadEvolutionPackCard(string script, bool setJsonStats)
+    {
+        const string packId = "evolution-fixture";
+        var json = new
+        {
+            pack_id = packId, native_pool_id = packId, cards = new[]
+            {
+                new { card_id = 990023, name = "进化身材探针", kind = 1, attack = 2, life = 3,
+                    evolved_attack = setJsonStats ? (int?)0 : null, evolved_life = setJsonStats ? (int?)8 : null,
+                    super_evolved_attack = setJsonStats ? (int?)9 : null, super_evolved_life = setJsonStats ? (int?)11 : null,
+                    source_format = "py_ast", text = script },
+            },
+        };
+        var pack = CardPackLoader.Parse(System.Text.Json.JsonSerializer.SerializeToElement(json));
+        var build = CardPoolBuilder.Build(new CardPoolConfig { PoolId = packId, EnabledPackIds = new() { packId } },
+            new Dictionary<string, CardPackDef> { [packId] = pack });
+        return build.Pool?.AllCards.GetValueOrDefault(990023);
+    }
+
+    private static (int first, int second) CheckPerMatchDecks()
+    {
+        const string deckName = "隔离探针";
+        var first = new BattleState(seed: 7);
+        var vmFirst = new CardVm(first);
+        first.DeckDefs.Register(deckName, new[] { new DeckEntry(990018, 1) });
+        var second = new BattleState(seed: 8);
+        var vmSecond = new CardVm(second);
+        second.DeckDefs.Register(deckName, new[] { new DeckEntry(990019, 1) });
+        int Resolve(BattleState state, CardVm vm, int id)
+        {
+            state.RegisterCard(new CardDef { CardId = id, Name = deckName, Kind = CardKind.Spell });
+            vm.PushBody(new EffectNode[] { new ReplaceDeckNode { DeckName = deckName } }, new VmScope());
+            return vm.StepUntilBlocked() == VmStatus.Completed ? state.Players[0].Deck.FirstOrDefault()?.Def?.CardId ?? 0 : 0;
+        }
+        return (Resolve(first, vmFirst, 990018), Resolve(second, vmSecond, 990019));
+    }
 }

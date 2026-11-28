@@ -115,7 +115,18 @@ public static class CardPackLoader
                     }
                 }
 
-                int kindNum = Int(c, "kind", 1);
+                var kind = Int(c, "kind", 1) switch
+                {
+                    2 => CardKind.Amulet,
+                    3 => CardKind.Spell,
+                    4 => CardKind.Crest,
+                    5 => CardKind.Faith,
+                    _ => CardKind.Follower,
+                };
+                var evolved = ReadEvolutionStats(c, "evolved");
+                var superEvolved = ReadEvolutionStats(c, "super_evolved");
+                if (kind != CardKind.Follower && (evolved != null || superEvolved != null))
+                    throw new FormatException("卡牌 " + Int(c, "card_id", 0) + " 只有随从可以设置进化身材");
                 cards.Add(new CardRawEntry
                 {
                     LocalId = Str(c, "local_id"),
@@ -125,14 +136,7 @@ public static class CardPackLoader
                     // 这样新旧数据都能读，不需要两套加载器。
                     NameEng = PickName(c),
                     NameChs = Str(c, "name_chs"),
-                    Kind = kindNum switch
-                    {
-                        2 => CardKind.Amulet,
-                        3 => CardKind.Spell,
-                        4 => CardKind.Crest,
-                        5 => CardKind.Faith,
-                        _ => CardKind.Follower,
-                    },
+                    Kind = kind,
                     IsToken = Bool(c, "is_token", false),
                     ArtCardId = Int(c, "art_card_id", 0),
                     Clan = Str(c, "clan") is { Length: > 0 } cl ? cl : "中立",
@@ -143,6 +147,8 @@ public static class CardPackLoader
                     HasExplicitCost = c.TryGetProperty("cost", out _),
                     Attack = Int(c, "attack", 0),
                     Life = Int(c, "life", 0),
+                    EvolvedStats = evolved,
+                    SuperEvolvedStats = superEvolved,
                     SourceFormat = Str(c, "source_format") is { Length: > 0 } sf ? sf : "eng_cnl",
                     Text = Str(c, "text"),
                     Keywords = ParseStringList(c, "keywords"),
@@ -214,6 +220,17 @@ public static class CardPackLoader
         n = Str(c, "name_chs");
         if (!string.IsNullOrWhiteSpace(n)) return n;
         return Str(c, "name_eng");
+    }
+
+    private static EvolutionStats? ReadEvolutionStats(JsonElement card, string prefix)
+    {
+        bool hasAttack = card.TryGetProperty(prefix + "_attack", out var attack) && attack.ValueKind != JsonValueKind.Null;
+        bool hasLife = card.TryGetProperty(prefix + "_life", out var life) && life.ValueKind != JsonValueKind.Null;
+        if (!hasAttack && !hasLife) return null;
+        if (hasAttack && hasLife && attack.ValueKind == JsonValueKind.Number && life.ValueKind == JsonValueKind.Number
+            && attack.TryGetInt32(out int a) && a >= 0 && life.TryGetInt32(out int l) && l >= 1)
+            return new EvolutionStats(a, l);
+        throw new FormatException("卡牌 " + Int(card, "card_id", 0) + " 的 " + prefix + "_attack 与 " + prefix + "_life 必须为有效的成对数值");
     }
 
     private static string Str(JsonElement e, string name)

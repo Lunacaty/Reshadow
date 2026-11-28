@@ -2,11 +2,22 @@
   "pool_id": "custom-high-mana",
   "name": "高费自定义卡池",
   "enabled_packs": [
-    "official-sv",
+    "sv2-10",
+    "sv2-basic",
+    "sv2-01",
+    "sv2-02",
+    "sv2-03",
+    "sv2-04",
+    "sv2-05",
+    "sv2-06",
+    "sv2-07",
+    "sv2-08",
+    "sv2-09",
     "testset-v2"
   ],
   "rules": {
     "leader_initial_life": 30,
+    "leader_max_life": 30,
     "max_pp_cap": 12,
     "pp_gain_per_turn": 2,
     "starting_hand_size": 5,

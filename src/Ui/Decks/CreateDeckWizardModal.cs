@@ -225,15 +225,17 @@ public partial class CreateDeckWizardModal : Control
         }
         catch (Exception) { }
 
-        // 无论如何都并上总表里的职业：卡池配置只声明自定义项，
-        // 标准八大职业来自卡包数据，缺了它向导就选不到正常职业。
-        try
+        // 仅当当前卡池未声明任何职业时，才回退到全局总表；否则严格只展示当前卡池的职业。
+        if (list.Count == 0)
         {
-            foreach (var c in store.Catalog.Schema.Clans.All)
-                if (!string.IsNullOrWhiteSpace(c.Name) && !list.Contains(c.Name))
-                    list.Add(c.Name);
+            try
+            {
+                foreach (var c in store.Catalog.Schema.Clans.All)
+                    if (!string.IsNullOrWhiteSpace(c.Name) && !list.Contains(c.Name))
+                        list.Add(c.Name);
+            }
+            catch (Exception) { }
         }
-        catch (Exception) { }
 
         // 「中立」不是主战者职业：无论哪个卡池、它在不在配置里，都不该出现在选择项里。
         return list

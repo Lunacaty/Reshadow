@@ -45,6 +45,8 @@ public sealed class CardRawEntry
     public int Cost { get; init; }
     public int Attack { get; init; }
     public int Life { get; init; }
+    public EvolutionStats? EvolvedStats { get; init; }
+    public EvolutionStats? SuperEvolvedStats { get; init; }
 
     /// <summary>
     /// 卡包里是否显式声明了 cost。

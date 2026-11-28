@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using ShadowverseFan.KernelV3.Ast;
 using ShadowverseFan.KernelV3.Core;
 
@@ -26,7 +27,8 @@ public static class ReanimateHelper
     /// 口径必须是 BaseCost 而不是 Cost：被减费过的随从，当前费用与基础费用不同，
     /// 按当前费用筛会把本该召回的卡挡在门外。
     /// </summary>
-    public static SpawnCardNode Build(NumExpr costCap)
+    public static SpawnCardNode Build(NumExpr costCap, ZoneScope owner = ZoneScope.Self,
+        BoolExpr extraFilter = null, string outSlot = TargetSpec.SlotCreated)
     {
         var cap = costCap ?? NumExpr.Const(0);
         return new SpawnCardNode
@@ -36,7 +38,7 @@ public static class ReanimateHelper
             {
                 SourceKind = TargetSourceKind.Zone,
                 Zone = ZoneRef.Cemetery,
-                Owner = ZoneScope.Self,
+                Owner = owner,
                 Mode = SelectMode.Random,
                 Count = NumExpr.Const(1),
                 History = HistoryScope.DestroyedThisMatch,
@@ -49,18 +51,37 @@ public static class ReanimateHelper
                         Op = CompareOp.Le,
                         Right = cap,
                     },
-                    new HasKindExpr { Kind = CardKind.Follower, Of = TargetSpec.Item }),
+                    new HasKindExpr { Kind = CardKind.Follower, Of = TargetSpec.Item },
+                    extraFilter ?? BoolExpr.True),
             },
             ToZone = ZoneRef.Board,
-            ToOwner = ZoneScope.Self,
+            ToOwner = owner,
             Count = NumExpr.Const(1),
             AddDepartedTrait = true,
+            OutSlot = outSlot,
         };
     }
 
     /// <summary>判断这是不是一个标准的 Reanimate 节点。</summary>
     public static bool IsReanimate(SpawnCardNode sp)
-        => sp != null && sp.AddDepartedTrait && sp.SourceKind == CardSourceKind.CopyOfTarget;
+        => sp is { AddDepartedTrait: true, SourceKind: CardSourceKind.CopyOfTarget,
+            IsExactCopy: false, ToZone: ZoneRef.Board, ToOwner: ZoneScope.Self or ZoneScope.Opponent,
+            Count: { Op: NumOp.Const, Value: 1 },
+            CopyFrom: { SourceKind: TargetSourceKind.Zone, Zone: ZoneRef.Cemetery,
+                History: HistoryScope.DestroyedThisMatch, Sort: SortKey.BaseCost, SortDescending: true,
+                Mode: SelectMode.Random, Count: { Op: NumOp.Const, Value: 1 } } }
+            && sp.CopyFrom.Owner == sp.ToOwner;
+
+    public static BoolExpr AdditionalFilter(SpawnCardNode node)
+    {
+        if (!TryExtractCostCap(node, out var cap)) return null;
+        var items = node.CopyFrom.Where is AndExpr a ? a.Items : new[] { node.CopyFrom.Where };
+        var capCheck = items.First(x => x is CompareExpr c && c.Left is { Stat: StatKey.BaseCost }
+            && c.Op == CompareOp.Le && ReferenceEquals(c.Right, cap));
+        var extra = items.Where(x => !ReferenceEquals(x, capCheck)
+            && x is not (HasKindExpr { Kind: CardKind.Follower } or ConstBoolExpr { Value: true })).ToArray();
+        return extra.Length == 0 ? null : BoolExpr.And(extra);
+    }
 
     /// <summary>
     /// 从 Reanimate 节点里取出费用上限 N。

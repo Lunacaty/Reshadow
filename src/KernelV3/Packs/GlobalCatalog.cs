@@ -18,7 +18,7 @@ namespace ShadowverseFan.KernelV3.Packs;
 // ============================================================================
 
 /// <summary>全量宇宙总表：启动时一次性加载 packs/ 下的全部卡包。</summary>
-/// <summary>一次编译失败的记录（卡包 / 卡号 / 卡名 / 阶段 / 详情）。</summary>
+/// <summary>一次编译诊断的记录（卡包 / 卡号 / 卡名 / 阶段 / 详情）。</summary>
 public readonly record struct CardAuditIssue(
     string PackId, int CardId, string NameEng, string NameChs,
     string Stage, string Detail);
@@ -48,6 +48,9 @@ public sealed class GlobalCatalog
 
     /// <summary>编译失败的卡片清单（结构化，供审计器与门禁读取）。</summary>
     public List<CardAuditIssue> CompileFailures { get; } = new();
+
+    /// <summary>每条编译警告单独记录，供校验器汇总。</summary>
+    public List<CardAuditIssue> CompileWarnings { get; } = new();
 
     public GlobalCatalog() { Lexicon = new Lexicon(Schema); }
 
@@ -202,6 +205,7 @@ public sealed class GlobalCatalog
                 CardId = cardId, Name = c.NameEng, NameChs = c.NameChs, Kind = c.Kind,
                 DeckModifiers = c.DeckModifiers ?? new List<DeckBuildModifier>(),
                 BaseCost = c.Cost, BaseAttack = c.Attack, BaseLife = c.Life,
+                EvolvedStats = c.EvolvedStats, SuperEvolvedStats = c.SuperEvolvedStats,
                 Traits = traits, Clan = clan,
                 InnateKeywords = (c.Keywords ?? new List<string>()).Select(k => Schema.Keyword(k)).ToList(),
                 PackId = pack.PackId, IsToken = c.IsToken, SourceText = "",
@@ -220,18 +224,30 @@ public sealed class GlobalCatalog
         if (string.Equals(c.SourceFormat, "py_ast", StringComparison.OrdinalIgnoreCase))
         {
             var pyParser = new Lang.AstCanonicalParser(Schema, Lexicon);
+            string label = $"卡包 [{pack.PackId}] 的卡 {cardId}《{c.NameEng}》PyAST";
+            CardAuditIssue Issue(string detail) => new(pack.PackId, cardId, c.NameEng, c.NameChs, "PyAST", detail);
             CardDef pyDef = null;
             try { pyDef = pyParser.ParseCard(c.Text); }
             catch (Exception ex)
             {
-                Notices.Add("卡 " + c.CardId + "《" + c.NameEng + "》PyAST 解析失败：" + ex.Message);
+                Notices.Add(label + " 解析失败：" + ex.Message);
+                CompileFailures.Add(Issue(ex.Message));
                 return null;
             }
-            foreach (var e in pyParser.Errors)
-                Notices.Add("卡 " + c.CardId + "《" + c.NameEng + "》PyAST：" + e);
+            foreach (var warning in pyParser.Warnings)
+            {
+                CompileWarnings.Add(Issue(warning));
+                Notices.Add("[警告] " + label + "：" + warning);
+            }
+            if (pyParser.Errors.Count > 0)
+            {
+                foreach (var error in pyParser.Errors) Notices.Add(label + "：" + error);
+                CompileFailures.Add(Issue(string.Join(" | ", pyParser.Errors)));
+            }
             if (pyDef == null)
             {
-                Notices.Add("卡 " + c.CardId + "《" + c.NameEng + "》PyAST 解析为空");
+                Notices.Add(label + " 解析为空");
+                if (pyParser.Errors.Count == 0) CompileFailures.Add(Issue("解析为空"));
                 return null;
             }
 
@@ -243,6 +259,8 @@ public sealed class GlobalCatalog
                 BaseCost = c.HasExplicitCost ? c.Cost : pyDef.BaseCost,
                 BaseAttack = c.Attack > 0 ? c.Attack : pyDef.BaseAttack,
                 BaseLife = c.Life > 0 ? c.Life : pyDef.BaseLife,
+                EvolvedStats = c.EvolvedStats ?? pyDef.EvolvedStats,
+                SuperEvolvedStats = c.SuperEvolvedStats ?? pyDef.SuperEvolvedStats,
                 Abilities = pyDef.Abilities,
                 Traits = traits.Count > 0 ? traits : pyDef.Traits,
                 Clan = clan.IsValid ? clan : pyDef.Clan,
@@ -251,8 +269,9 @@ public sealed class GlobalCatalog
                     .Distinct().ToList(),
                 DeckModifiers = c.DeckModifiers ?? new List<DeckBuildModifier>(),
                 HasFuse = pyDef.HasFuse, FuseMaterialFilter = pyDef.FuseMaterialFilter,
+                PlayVariants = pyDef.PlayVariants,
                 CrestDef = pyDef.CrestDef, FaithDef = pyDef.FaithDef,
-                AccelerateDef = pyDef.AccelerateDef, CrystallizeDef = pyDef.CrystallizeDef,
+                AccelerateDefs = pyDef.AccelerateDefs, CrystallizeDef = pyDef.CrystallizeDef,
                 PackId = pack.PackId, IsToken = c.IsToken, SourceText = c.Text, Rarity = c.Rarity,
                 // 立绘来源：卡包写的 art_card_id 优先，否则用卡号本身。
                 ArtCardId = c.ArtCardId > 0 ? c.ArtCardId : cardId,
@@ -280,6 +299,7 @@ public sealed class GlobalCatalog
             // 立绘来源：与另外两个分支同口径。
             ArtCardId = c.ArtCardId > 0 ? c.ArtCardId : cardId,
             BaseCost = c.Cost, BaseAttack = c.Attack, BaseLife = c.Life,
+            EvolvedStats = c.EvolvedStats, SuperEvolvedStats = c.SuperEvolvedStats,
             Abilities = r.Abilities, Traits = traits, Clan = clan,
             // 卡包 JSON 的 keywords 与卡面原文解析出的裸关键词必须合并，
             // 与 CardPool.CompileCard 同口径：只取前者会让原文有关键词、
@@ -289,7 +309,7 @@ public sealed class GlobalCatalog
                 .Distinct().ToList(),
             HasFuse = r.HasFuse, FuseMaterialFilter = r.FuseMaterialFilter,
             CrestDef = r.CrestDef, FaithDef = r.FaithDef,
-            AccelerateDef = r.AccelerateDef, CrystallizeDef = r.CrystallizeDef,
+            AccelerateDefs = r.AccelerateDefs, CrystallizeDef = r.CrystallizeDef,
             PackId = pack.PackId, IsToken = c.IsToken, SourceText = c.Text, Rarity = c.Rarity,
         };
     }
@@ -322,6 +342,7 @@ public sealed class CardPool
     public Battle.BattleState CreateBattleState(int seed = 0)
     {
         var state = new Battle.BattleState(Catalog?.Schema, seed, BaseRules);
+        if (Catalog?.DeckDefs.Count > 0) state.DeckDefs = Catalog.DeckDefs;
         if (Catalog != null)
             foreach (var c in Catalog.AllCards.Values) state.RegisterCard(c);
         state.Pool = this;

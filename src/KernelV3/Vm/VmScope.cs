@@ -176,22 +176,36 @@ public sealed class VmScope
     /// </summary>
     public Queue<IReadOnlyList<int>> PreCommittedChoices { get; set; }
 
+    /// <summary>重发的两次指定均等待玩家确认，即使只有一个合法目标。</summary>
+    internal bool PromptForSingleTarget { get; set; }
+
+    /// <summary>是否允许从本卡以前的能力结算中读取目标和序数槽位。</summary>
+    internal bool AllowSelectionHistoryFallback { get; set; } = true;
+
     /// <summary>
     /// 本次能力结算所对应的那条 AbilityDef。
     /// 用于给 RuntimeEntity.EffectHistory 记「是哪一段能力造成的」，
     /// 左上角弹窗据此在来源卡的完整卡面里精准高亮那一段。
     /// </summary>
     public Ast.AbilityDef SourceAbility { get; set; }
+    internal AuraGrantSource? SourceAura { get; set; }
 
     /// <summary>父作用域。子帧绑定非 $item 槽位时同步向上传播。</summary>
     public VmScope Parent { get; set; }
 
-    public VmScope Derive()
+    private Dictionary<(int Counter, int Count), int[]> _splitResults;
+
+    internal Dictionary<(int Counter, int Count), int[]> SplitResults
+        => Parent != null && Controller == Parent.Controller && Source?.EntityId == Parent.Source?.EntityId
+            && ReferenceEquals(SourceAbility, Parent.SourceAbility)
+            ? Parent.SplitResults : _splitResults ??= new();
+
+    public VmScope Derive(int? controller = null)
     {
         var s = new VmScope
         {
             Owner = Owner,
-            Controller = Controller,
+            Controller = controller ?? Controller,
             Source = Source,
             Trigger = Trigger,
             Event = Event,
@@ -199,7 +213,10 @@ public sealed class VmScope
             LoopDepth = LoopDepth + 1,
             // 关键：子帧共享同一个队列引用，而不是复制一份。
             PreCommittedChoices = PreCommittedChoices,
+            PromptForSingleTarget = PromptForSingleTarget,
+            AllowSelectionHistoryFallback = AllowSelectionHistoryFallback,
             SourceAbility = SourceAbility,
+            SourceAura = SourceAura,
             // 序数槽位编号必须跟着子帧走：
             //   loop / 分支里的 Select 若把计数归零，第二次迭代会重新写 $choose1，
             //   把上一轮选中的目标覆盖掉。
@@ -218,17 +235,22 @@ public sealed class VmScope
 public sealed class VmEvent
 {
     public CoreEvent Kind { get; init; }
+    /// <summary>能力主动发动的上下文，只用于该能力的结算。</summary>
+    internal bool IsDirectInvocation { get; init; }
     /// <summary>事件主体。</summary>
     public EntityRef? Subject { get; init; }
     /// <summary>事件副体（攻击目标 / 被弃的牌…）。</summary>
     public EntityRef? Object { get; init; }
-    /// <summary>事件携带的数值（伤害量 / 抽牌数…）。</summary>
+    public IReadOnlyList<EntityRef> RelatedCards { get; init; }
+    /// <summary>事件携带的数值。OnAddToHand 使用该张牌入手时的手牌张数。</summary>
     public int Amount { get; init; }
 
     /// <summary>
     /// 事件携带的第二个数值。
     /// 身材变化时 Amount 放攻击分量、这里放生命分量 ——
     /// 少了它，UI 只能显示 +2 却显示不出 +2/+2。
+    /// OnSummon 用 1 表示由能力进入战场，用 0 表示从手牌正常或结晶打出。
+    /// OnKeywordModified 用 1 表示本次实际获得该关键词。OnBanish 保存来源区域的 ZoneRef。
     /// </summary>
     public int SecondaryAmount { get; init; }
 
@@ -295,10 +317,11 @@ public sealed class VmEvent
 
         // 20：场上出现时 / 离场与破坏 / 受伤回复
         CoreEvent.OnEnterField or CoreEvent.OnLeaveField or CoreEvent.OnDestroy
-            or CoreEvent.OnDamaged or CoreEvent.OnHealed or CoreEvent.OnSummon => 20,
+            or CoreEvent.OnDamaged or CoreEvent.OnHealed or CoreEvent.OnSummon or CoreEvent.OnInvoke => 20,
 
         // 30/40：攻撃时 / 交戦时
         CoreEvent.OnAttack => 30,
+        CoreEvent.OnAttacked => 35,
         CoreEvent.OnClash => 40,
 
         // 90：直接召唤

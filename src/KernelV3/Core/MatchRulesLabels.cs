@@ -26,6 +26,8 @@ public static class MatchRulesLabels
         ["ExtraPpEarlyPhaseLastTurn"] = "额外能量点前半段截止回合",
         ["StartingHandSize"] = "起手抽牌数",
         ["CardsDrawnPerTurn"] = "每回合抽牌数",
+        ["FirstTurnDrawCountFirstPlayer"] = "先手首回合抽牌数（-1 沿用常规）",
+        ["FirstTurnDrawCountSecondPlayer"] = "后手首回合抽牌数（-1 沿用常规）",
         ["FirstPlayerDrawsOnTurn1"] = "先手第1回合抽牌",
         ["EvolveUnlockTurnFirstPlayer"] = "先手进化解锁回合",
         ["EvolveUnlockTurnSecondPlayer"] = "后手进化解锁回合",
@@ -43,12 +45,17 @@ public static class MatchRulesLabels
         ["MaxEpCap"] = "进化点上限",
         ["InitialSepFirstPlayer"] = "先手初始超进化点",
         ["InitialSepSecondPlayer"] = "后手初始超进化点",
-        ["MaxSepCap"] = "超进化点上限",
+        ["MaxSepCap"] = "超进化点上限（0 关闭超进化）",
         ["MinDeckSize"] = "构筑张数下限",
         ["MaxDeckSize"] = "构筑张数上限",
         ["MaxCopiesPerCard"] = "同名卡张数上限",
         ["AllowCrossCraft"] = "允许跨职业",
         ["AllowTokensInConstructedDeck"] = "允许衍生卡进构筑",
+        ["ReanimateGrantsDepartedTrait"] = "亡者召还赋予亡者兵种",
+        ["EarthSigilStackBanishes"] = "土之印合并时消失旧护符",
+        ["ResetCardsReturnedToDeck"] = "卡牌返回牌库时重置状态",
+        ["AllowZeroDamageAttacks"] = "允许战斗伤害为零的随从攻击",
+        ["ResolveZeroDamageEvents"] = "结算零点伤害事件",
     };
 
     /// <summary>英文字段名 → 简中；未登记的返回原名（不静默丢信息）。</summary>

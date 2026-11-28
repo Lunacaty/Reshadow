@@ -26,8 +26,8 @@ public sealed partial class CardVm
     private readonly List<VmFrame> _frames = new();
     // 待机列（R-3.3）：同一时机触发的多个能力必须按固定优先级排序，
     // 而不是简单先进先出。否则「入场曲」和「场上出现时」会按无关顺序结算。
-    // 已入列的条目即锁定，之后剥夺能力不影响它。
-    private readonly List<VmEvent> _triggerQueue = new();
+    // 入列会记住合格监听者；轮到发动时还会确认能力仍然有效。
+    private readonly List<(VmEvent Event, HashSet<(int EntityId, int EntrySerial, Ast.AbilityDef Ability, AuraGrantSource? Aura)> HandListeners)> _triggerQueue = new();
 
     /// <summary>
     /// 宿主续体队列：TurnRunner / CombatResolver 的「收尾动作」。
@@ -61,20 +61,13 @@ public sealed partial class CardVm
         DeckDefs = fromPacks;
     }
 
-    /// <summary>符号表。代价执行需要它取 pp / shadow 的真实 Id。</summary>
+    /// <summary>旧测试入口保留的符号表。运行时使用 IVmWorld.Schema。</summary>
     public static GameSchema Schema { get; set; } = GameSchema.CreateDefault();
 
     public CardVm(IVmWorld world)
     {
         _world = world ?? throw new ArgumentNullException(nameof(world));
         _eval = new VmEval(world);
-
-        // 符号表必须与世界对齐：SymbolId 的 Id 由 GameSchema 分配，
-        // 而 BattleState.ReadCounter 按整数 Id 索引字典。
-        // 若虚拟机与对局各持一个 CreateDefault() 实例，运行时动态注册的符号
-        // （mode_activated_mask / cards_returned_to_hand / fuse_kinds …）
-        // 会在两个实例里拿到不同 Id —— 读计数器直接串槽。
-        if (world is Battle.BattleState bs0 && bs0.Schema != null) Schema = bs0.Schema;
 
         // 世界发出的事件必须进得了触发队列，否则「每当抽牌时」这类能力
         // 只对显式 EnqueueEvent 的几处（入场曲 / 攻撃时 / 回合头）有效。
@@ -86,7 +79,7 @@ public sealed partial class CardVm
     /// <summary>
     /// 世界事件的转发落点。
     ///
-    /// 只入队，不推进，也不写 EventLog（世界已经写过了）。
+    /// 将事件排入能力队列，并同步更新纯计数器规则。能力推进仍由 StepUntilBlocked 独占。
     /// 转发只发生在世界的 EmitEvent 里，而 EnqueueEvent 的显式调用点
     /// （入场曲 / 攻撃时 / 回合头 / 进化）走的是另一条路，两者没有交集，
     /// 所以同一条事件不会被既转发又入队两次。
@@ -94,7 +87,28 @@ public sealed partial class CardVm
     /// 递归由 StepUntilBlocked 的步数上限兜住：事件触发出的能力再发事件时
     /// 仍然排进同一个队列，由同一层主循环取用，不会增加调用栈深度。
     /// </summary>
-    private void OnWorldEvent(VmEvent ev) => EnqueueEvent(ev);
+    private void OnWorldEvent(VmEvent ev)
+    {
+        EnqueueEvent(ev);
+        // 规则脚本的纯计数步骤在原事件发生时落账。抽牌或破坏本身可能在一条能力的中间。
+        if (ev.Kind == CoreEvent.OnCounterChange) return;
+        var rules = _world.GrantedCounterAbilities;
+        for (int i = 0; i < rules.Count; i++)
+        {
+            var (pid, _, ability) = rules[i];
+            if (ability?.IsImmediatePoolCounterRule != true) continue;
+            var trigger = ability.Trigger;
+            if (trigger.Event != ev.Kind && trigger.SecondaryEvent != ev.Kind) continue;
+            var leader = _world.EnumerateZone(ZoneRef.Leader, pid).FirstOrDefault();
+            if (leader == null || !MatchesTrigger(trigger, ev, leader, ability)) continue;
+            var scope = TriggerScope(ev, leader, ability, null);
+            if (!_eval.EvalBool(ability.Condition, scope)) continue;
+            ConsumeTriggerQuota(leader, ability);
+            var frame = new VmFrame { Scope = scope, Ability = ability };
+            foreach (ModifyCounterNode counter in ability.Body)
+                if (_eval.EvalBool(counter.If, scope)) DoModifyCounter(counter, frame);
+        }
+    }
 
     public VmStatus Status { get; private set; } = VmStatus.Idle;
     public PendingChoice Pending { get; private set; }
@@ -119,9 +133,10 @@ public sealed partial class CardVm
     public void PushAbility(AbilityDef ability, VmScope scope)
     {
         if (ability?.Body == null || ability.Body.Count == 0) return;
+        scope ??= new VmScope { Owner = ZoneScope.Self };
         _frames.Add(new VmFrame
         {
-            Scope = scope ?? new VmScope { Owner = ZoneScope.Self },
+            Scope = scope,
             Code = ability.Body,
             Ability = ability,
         });
@@ -130,7 +145,7 @@ public sealed partial class CardVm
     /// <summary>压入一段动作序列（用于替代同步递归）。</summary>
     public void PushBody(IReadOnlyList<EffectNode> body, VmScope scope,
                           RuntimeEntity owner = null, AbilityDef ability = null,
-                          bool pendingActivation = false)
+                          bool pendingActivation = false, bool requiresGrantedAbility = false, AuraGrantSource? auraSource = null)
     {
         if (body == null || body.Count == 0) return;
         _frames.Add(new VmFrame
@@ -140,6 +155,8 @@ public sealed partial class CardVm
             OwnerEntity = owner,
             Ability = ability,
             PendingActivation = pendingActivation,
+            RequiresGrantedAbility = requiresGrantedAbility,
+            AuraSource = auraSource,
         });
     }
 
@@ -147,32 +164,39 @@ public sealed partial class CardVm
     /// <summary>新回合开始：清空每回合触发计数。</summary>
     public void ResetTriggerCounts() => _triggerCounts.Clear();
 
+    /// <summary>
+    /// 仅在 VM 完全空闲（无挂起帧、无触发队列、无宿主闭包续体）时复制回合内触发限次表。
+    /// </summary>
+    public void CopyIdleStateFrom(CardVm other)
+    {
+        if (other == null) return;
+        if (other.Pending != null || other._frames.Count != 0 || other._triggerQueue.Count != 0 || other._hostContinuations.Count != 0)
+            throw new InvalidOperationException("禁止从非空闲态 CardVm 复制状态（存在闭包续体或挂起帧）。");
+        _triggerCounts.Clear();
+        foreach (var kv in other._triggerCounts)
+            _triggerCounts[kv.Key] = kv.Value;
+        _currentTurnOwner = other._currentTurnOwner;
+        _nextChoiceId = other._nextChoiceId;
+    }
+
     public void EnqueueEvent(VmEvent ev)
     {
         if (ev == null) return;
 
+        // 只让事件发生时已经持有监听能力的对象响应。
+        var listeners = ev.Kind is CoreEvent.OnAddToHand or CoreEvent.OnDeckToHand or CoreEvent.OnAddToDeck
+            or CoreEvent.OnBuff or CoreEvent.OnResonance or CoreEvent.OnKeywordModified
+            ? CollectTriggerCandidates(ev).Values.SelectMany(abilities => abilities)
+                .Where(x => !x.e.IsSilenced && x.ab.Trigger != null
+                    && (x.ab.Trigger.Event == ev.Kind || x.ab.Trigger.SecondaryEvent == ev.Kind)
+                    && MatchesTrigger(x.ab.Trigger, ev, x.e, x.ab))
+                .Select(x => (x.e.EntityId, x.e.EntrySerial, x.ab, x.auraSource)).ToHashSet()
+            : null;
+
         // 按优先级有序插入（稳定：同优先级保持入列顺序）
         int i = _triggerQueue.Count;
-        while (i > 0 && _triggerQueue[i - 1].EffectivePriority > ev.EffectivePriority) i--;
-        _triggerQueue.Insert(i, ev);
-    }
-
-    /// <summary>
-    /// 终局判定：一方主战者生命归 0、牌组抽空判负、或持有胜利卡牌。
-    /// 三条来源与 TurnRunner 的胜负判定保持一致。
-    /// </summary>
-    private static bool IsGameOver(Battle.BattleState bs)
-    {
-        for (int i = 0; i < 2; i++)
-        {
-            var p = bs.Players[i];
-            if (p == null) continue;
-            if (p.LostByLifeOut) return true;
-            if (p.Leader != null && p.Leader.Life <= 0) return true;
-            if (p.LostByDeckOut) return true;
-            if (p.WonByVictoryCard) return true;
-        }
-        return false;
+        while (i > 0 && _triggerQueue[i - 1].Event.EffectivePriority > ev.EffectivePriority) i--;
+        _triggerQueue.Insert(i, (ev, listeners));
     }
 
     // ---------- 主循环 ----------
@@ -195,7 +219,7 @@ public sealed partial class CardVm
                 // 终局铁律：主战者生命归 0 之后，任何后续结算都必须停止。
                 // 少了这一步，主战者归 0 后仍会继续跑谢幕曲 ——
                 // 实测「击杀后谢幕曲把主战者奶回 2 点」，对局永远结束不了。
-                if (_world is Battle.BattleState bsNow && IsGameOver(bsNow))
+                if (_world is Battle.BattleState bsNow && bsNow.Winner() != -1)
                 {
                     _frames.Clear();
                     _triggerQueue.Clear();
@@ -253,26 +277,59 @@ public sealed partial class CardVm
                     frame.PendingActivation = false;
                     var owner = frame.OwnerEntity;
                     var ab = frame.Ability;
+                    if (frame.Scope.Event is { IsDirectInvocation: true } invocation
+                        && (owner == null || owner.IsSilenced || owner.Zone != ZoneRef.Board
+                            || owner.EntrySerial != frame.Scope.Source?.EntrySerial
+                            || !MatchesTrigger(ab.Trigger, invocation, owner, ab)
+                            || (frame.AuraSource == null && !frame.RequiresGrantedAbility && owner.LastWordsRemoved)))
+                    {
+                        _frames.RemoveAt(_frames.Count - 1);
+                        continue;
+                    }
+                    if (owner?.IsAbilityLost(ab, frame.AuraSource) == true)
+                    {
+                        _frames.RemoveAt(_frames.Count - 1);
+                        continue;
+                    }
                     if (owner != null && !IsStillInValidZone(ab?.Trigger, frame.Scope, owner))
+                    {
+                        _frames.RemoveAt(_frames.Count - 1);
+                        continue;
+                    }
+                    if (frame.RequiresGrantedAbility && (owner == null || owner.IsSilenced
+                        || !_world.GrantedAbilities.Any(g => g.e == owner && ReferenceEquals(g.ab, ab))))
+                    {
+                        _frames.RemoveAt(_frames.Count - 1);
+                        continue;
+                    }
+                    if (frame.AuraSource is { } auraSource && _world is Battle.BattleState battle
+                        && !battle.AuraGrantedAbilities(owner, frame.Scope.Event.Kind).Any(g => g.Source == auraSource && ReferenceEquals(g.Ability, ab)))
                     {
                         _frames.RemoveAt(_frames.Count - 1);
                         continue;
                     }
                     if (ab != null && owner != null)
                     {
+                        if (IsFanfareSuppressed(owner, ab))
+                        { _frames.RemoveAt(_frames.Count - 1); continue; }
                         if (_eval.EvalBool(ab.Condition, frame.Scope) == false)
                         { _frames.RemoveAt(_frames.Count - 1); continue; }
                         int pid = owner.PlayerId;
-                        var ppKey = Schema.Counter("pp");
-                        var shadowKey = Schema.Counter("shadow");
-                        var earthKey = Schema.Counter("earth_sigil");
-                        if (!CostExecutor.CanPay(_world, pid, owner, ab.Costs, ppKey, shadowKey, earthKey, ab.Body))
+                        var ppKey = _world.Schema.Counter("pp");
+                        var shadowKey = _world.Schema.Counter("shadow");
+                        var earthKey = _world.Schema.Counter("earth_sigil");
+                        Dictionary<CostSpec, int> resolvedCosts = null;
+                        foreach (var cost in ab.Costs ?? Array.Empty<CostSpec>())
+                            if (cost.Amount is { Op: not NumOp.Const })
+                                (resolvedCosts ??= new())[cost] = _eval.EvalNum(cost.Amount, frame.Scope);
+                        if (!CostExecutor.CanPay(_world, pid, owner, ab.Costs, ppKey, shadowKey, earthKey, ab.Body, resolvedCosts))
                         { _frames.RemoveAt(_frames.Count - 1); continue; }
                         // 必须把 ab.Body 传下去：Body 自带 ConditionalNode 时
                         // 条件判定与扣减都由体内负责，入口提前抢扣会吞掉墓场、
                         // 让唤灵效果判假（180 号文档 A2）。
-                        CostExecutor.Pay(_world, pid, owner, ab.Costs, ppKey, shadowKey, earthKey, ab.Body);
+                        CostExecutor.Pay(_world, pid, owner, ab.Costs, ppKey, shadowKey, earthKey, ab.Body, resolvedCosts);
                         if (owner != null) ConsumeTriggerQuota(owner, ab);
+                        QueueRepeatedLastWords(frame, owner, ab);
                         _world.EmitEvent(new VmEvent
                         {
                             Kind = CoreEvent.OnAbilityActivated,
@@ -281,6 +338,12 @@ public sealed partial class CardVm
                             ActivatedAbility = ab,
                         });
                     }
+                }
+
+                if (frame.Ability != null && frame.OwnerEntity == null)
+                {
+                    frame.Scope.SourceAbility = frame.Ability;
+                    frame.Scope.SourceAura = null;
                 }
 
                 var node = frame.Code[frame.Ip];
@@ -431,8 +494,6 @@ public sealed partial class CardVm
         // ---- 发现：候选是 CardId（不是实体 id），选完要真的把卡造出来 ----
         if (Pending.Kind == ChoiceKind.DiscoverCard)
         {
-            int chosenId = selectedEntityIds[0];
-
             // Prompt 里带着 "discover|<zone>|<owner>"。
             var zone = ZoneRef.Hand;
             int owner = frame.Scope.ResolvePlayer(frame.Scope.Owner);
@@ -445,14 +506,14 @@ public sealed partial class CardVm
 
             // 必须遍历**全部**选中的卡：X 选 Y 时 Y 可能 > 1，
             // 早先写死 selectedEntityIds[0]，第二个选择被整个丢掉。
-            var madeRefs = new List<EntityRef>();
+            var madeCards = new List<RuntimeEntity>();
             foreach (var cid in selectedEntityIds ?? Array.Empty<int>())
             {
-                var made = _world.SpawnCard(cid, zone, owner);
+                var made = SpawnAndCollect(cid, zone, owner, madeCards);
                 if (made == null) continue;
-                madeRefs.Add(EntityRef.From(made));
                 frame.Scope.LastSpawnedCardId = cid;
             }
+            var madeRefs = madeCards.Select(EntityRef.From).ToList();
             frame.Scope.BindRefs(Pending.Slot, madeRefs);
             frame.Scope.Chosen = madeRefs.Count > 0 ? madeRefs[0] : null;
 
@@ -576,8 +637,9 @@ public sealed partial class CardVm
     private void FlushNextTrigger()
     {
         if (_triggerQueue.Count == 0) return;
-        var ev = _triggerQueue[0];
+        var (ev, listeners) = _triggerQueue[0];
         _triggerQueue.RemoveAt(0);
+        if (listeners is { Count: 0 }) return;
 
         // 协作计数事件是引擎内部的「时点标记」，不对应任何卡面能力：
         // 轮到它出队时把延迟的 rally +1 落账即可（174 号文档 一.3）。
@@ -592,8 +654,183 @@ public sealed partial class CardVm
             return;
         }
 
+        var byEntity = CollectTriggerCandidates(ev);
+
+        // 待压栈的能力：必须先「按主客场+旧新顺序」正向判完条件与代价，
+        // 再倒序压进 LIFO 帧栈（倒序压栈才能正序执行）。
+        // 不能把外层循环直接倒过来 —— 那样排在后面的能力会先扣掉 necromancy 的墓场
+        // 与 earth rite 的土之印，前面的能力反而没资源可用。
+        // 分两个梯队收集，最后再拼接：
+        //   梯队 1（自身能力，优先级 10）—— 事件主体自己的 Fanfare: / Evolve: /
+        //           Engage: / Fuse: / 谢幕曲。规则要求它先于任何旁观监听结算。
+        //   梯队 2（旁观监听，优先级 20+）—— 场上的「每当有随从进化时」之类。
+        // 之前只有一个队列、按进场先后扫 Board，于是被动进化时后进场的随从
+        // 自己的 Evolve: 会排在老随从的监听之后，与优先级定义相反。
+        var selfTier = new List<(RuntimeEntity owner, AbilityDef ability, VmScope scope, bool granted, AuraGrantSource? auraSource)>();
+        var watchTier = new List<(RuntimeEntity owner, AbilityDef ability, VmScope scope, bool granted, AuraGrantSource? auraSource)>();
+
+        // 同一时机里同名卡只发动 1 张（76-c 6.2-8 瞬念召唤铁律）。
+        // 牌组里的两张同名 Invoke 卡都会收到 TurnStart，
+        // 各自的能力体都是「把自己移到战场」，不去重就会两张一起上场。
+        // 按 (CardId, 事件种类) 去重，键在本次入列内有效。
+        var firedOnce = new HashSet<(int CardId, Core.CoreEvent Ev)>();
+
+        foreach (var kv in byEntity)
+        {
+            var e = kv.Value[0].e;
+            // 沉默：被剥夺能力的实体不再响应任何印制能力或已授予能力。
+            if (e.IsSilenced) continue;
+            foreach (var (_, ab, granted, auraSource) in kv.Value)
+            {
+                if (ab.Trigger == null) continue;
+                if (listeners != null && !listeners.Contains((e.EntityId, e.EntrySerial, ab, auraSource))) continue;
+                // 并列事件："Whenever you play or Fuse a Loot card" 两个都要能触发。
+                if (ab.Trigger.Event != ev.Kind && ab.Trigger.SecondaryEvent != ev.Kind) continue;
+
+                // Evolve: / Super-Evolve: 冒号头只认玩家手动花费 EP/SEP 的进化。
+                // 能力效果自动进化（"Evolve this follower"）不触发这两类头，
+                // 只会触发 When/Whenever ... evolves 这类事件从句。
+                if (ab.Trigger.ManualEvolveOnly && !ev.IsManualEvolve) continue;
+
+                if (!MatchesTrigger(ab.Trigger, ev, e, ab)) continue;
+
+                // 条件与效果体必须共用同一个完整作用域。
+                // 条件里出现的「本卡」「被破坏的那个随从」全部落到 Source / Trigger 上：
+                //   <ev>: HasState(Evolved, Self)      → Source 未绑定时 Resolve 恒空，条件恒假
+                //   Skybound Art: ctr:skybound_gauge   → 计数器挂在手牌实体上，没有 Source 就读成 0
+                // 之前条件用的是只有 Controller 的空 scope，这些条件在判定阶段全部失明。
+                var scope = TriggerScope(ev, e, ab, auraSource);
+
+                // 条件 / 代价 / 触发额度 / 发动浮窗**全部不在**这里做：
+                // 同事件的多条能力是批量入队的，A 的能力可能把 B 炸死或改变场面，
+                // 提前判完会让已离场的 B 诈尸执行、或让 B 吃不到 A 产生的墓场（174 号文档 一.2）。
+                // 改由 StepUntilBlocked 在 frame.Ip == 0 时惰性激活。
+
+                // 只有「在自己卡上监听的牌库能力」(Invoke) 走同名去重。
+                // 场上两个同名随从的 Whenever 必须各触发一次，不能被这条吃掉。
+                if (ab.Trigger.ActiveZone == Core.ActiveZoneScope.Deck)
+                {
+                    // 满场时不触发牌组瞬念召唤（Invoke），避免白白消耗每回合1次的限额（178 号文档 1.2）
+                    int maxBoard = (_world as Battle.BattleState)?.Rules.MaxBoardSize ?? Battle.PlayerState.MaxBoard;
+                    if (_world.EnumerateZone(ZoneRef.Board, e.PlayerId).Count() >= maxBoard)
+                        continue;
+
+                    int cid = e.Def?.CardId ?? 0;
+                    if (cid != 0 && !firedOnce.Add((cid, ev.Kind))) continue;
+                }
+
+                // 判据只看「这一条能力属不属于事件主体自己」，与卡名、事件种类无关。
+                bool isSelfAbility = ev.Subject != null
+                                     && ev.Subject.Value.EntityId == e.EntityId;
+
+                // 只有「事件主体自身的主动能力」才挂载预选答案。
+                // 旁观卡（isSelfAbility == false）与初始化事件绝不触碰，
+                // 否则开场那批 TurnStart 会把答案提前吃光。
+                bool isPrimaryEvent = ev.Kind == CoreEvent.OnPlay
+                                   || ev.Kind == CoreEvent.OnEvolve
+                                   || ev.Kind == CoreEvent.OnSuperEvolve
+                                   || ev.Kind == CoreEvent.OnEngage;
+
+                if (isSelfAbility && isPrimaryEvent && e.PreCommittedChoices != null)
+                {
+                    scope.PreCommittedChoices = e.PreCommittedChoices;
+                }
+
+                (isSelfAbility ? selfTier : watchTier).Add((e, ab, scope, granted, auraSource));
+            }
+        }
+
+        // 先自身、后旁观。
+        var orderedToPush = new List<(RuntimeEntity owner, AbilityDef ability, VmScope scope, bool granted, AuraGrantSource? auraSource)>();
+        orderedToPush.AddRange(selfTier);
+        if (ev.Kind == CoreEvent.OnPlay && ev.Subject?.Snapshot?.Def?.Kind == CardKind.Follower)
+        {
+            var eligible = selfTier.Where(x => x.ability.Trigger is { Event: CoreEvent.OnPlay, IsFanfare: true }
+                && x.ability.Body is { Count: > 0 } && !IsFanfareSuppressed(x.owner, x.ability)).ToList();
+            if (eligible.Count > 0 && ConsumeLeaderKeyword(eligible[0].owner.PlayerId, _world.Schema.Keyword("double_fanfare_once")))
+                foreach (var (owner, ability, scope, granted, auraSource) in eligible)
+                {
+                    if (ability.Costs?.Any(c => c.Kind == CostKind.UsePp
+                        && string.Equals(c.Label, "enhance", StringComparison.OrdinalIgnoreCase)) == true) continue;
+
+                    scope.PromptForSingleTarget = true;
+                    var repeat = RepeatScope(scope);
+                    repeat.PromptForSingleTarget = true;
+                    repeat.AllowSelectionHistoryFallback = false;
+                    orderedToPush.Add((owner, ability, repeat, granted, auraSource));
+                }
+        }
+        orderedToPush.AddRange(watchTier);
+
+        // 倒序压栈 = 正序执行（_frames 是后进先出）。
+        // 正序压栈会让整批能力的执行顺序反转，违反 76-c 4.1 铁律 2。
+        for (int i = orderedToPush.Count - 1; i >= 0; i--)
+        {
+            var (owner, ability, scope, granted, auraSource) = orderedToPush[i];
+            PushBody(ability.Body, scope, owner, ability, pendingActivation: true, requiresGrantedAbility: granted, auraSource: auraSource);
+        }
+    }
+
+    private void QueueRepeatedLastWords(VmFrame frame, RuntimeEntity owner, AbilityDef ability)
+    {
+        var ev = frame.Scope.Event;
+        if (frame.IsRepeatedActivation || ev is not { Kind: CoreEvent.OnDestroy, IsDirectInvocation: false }
+            || !ability.IsOwnLastWords
+            || ev.Subject is not { } subject || subject.EntityId != owner.EntityId
+            || subject.Snapshot?.Def?.Kind != CardKind.Follower
+            || !ConsumeLeaderKeyword(owner.PlayerId, _world.Schema.Keyword("double_last_words_once"))) return;
+
+        // 留在本次破坏事件内。只重新结算能力，破坏及旁观触发仍只有一次。
+        _frames.Insert(_frames.Count - 1, new VmFrame
+        {
+            Scope = RepeatScope(frame.Scope),
+            Code = ability.Body,
+            OwnerEntity = owner,
+            Ability = ability,
+            PendingActivation = true,
+            RequiresGrantedAbility = frame.RequiresGrantedAbility,
+            AuraSource = frame.AuraSource,
+            IsRepeatedActivation = true,
+        });
+    }
+
+    private bool ConsumeLeaderKeyword(int player, SymbolId<KeywordTag> keyword)
+    {
+        var leader = _world.EnumerateZone(ZoneRef.Leader, player).FirstOrDefault();
+        if (leader == null || !leader.Keywords.Remove(keyword)) return false;
+        leader.KeywordValues.Remove(keyword);
+        leader.TempModifiers.RemoveAll(m => m.IsKeywordGrant && m.Keyword == keyword);
+        _world.EmitEvent(new VmEvent
+        {
+            Kind = CoreEvent.OnKeywordModified, Subject = EntityRef.From(leader),
+            Amount = -1, CounterName = keyword.Name, PlayerId = player,
+        });
+        return true;
+    }
+
+    private static VmScope RepeatScope(VmScope original)
+    {
+        var scope = new VmScope
+        {
+            Owner = original.Owner, Controller = original.Controller, Source = original.Source,
+            Trigger = original.Trigger, Event = original.Event, SourceAbility = original.SourceAbility,
+            SourceAura = original.SourceAura,
+        };
+        if (original.Event?.Object is { } other) scope.BindRefs(TargetSpec.SlotOpposing, new[] { other });
+        return scope;
+    }
+
+    private bool IsFanfareSuppressed(RuntimeEntity card, AbilityDef ability)
+        => ability?.Trigger is { Event: CoreEvent.OnPlay, IsFanfare: true }
+            && card?.Def != null
+            && (_world is Battle.BattleState battle
+                ? battle.IsFanfareSuppressed(card, card.Def.Kind)
+                : card.Def.Kind == CardKind.Follower && _world.HasEffectiveKeyword(card, _world.Schema.Keyword("suppress_fanfare")));
+
+    private Dictionary<int, List<(RuntimeEntity e, Ast.AbilityDef ab, bool granted, AuraGrantSource? auraSource)>> CollectTriggerCandidates(VmEvent ev)
+    {
         // 候选能力 = 印制在卡上的 + 运行时授予的
-        var byEntity = new Dictionary<int, List<(RuntimeEntity e, Ast.AbilityDef ab)>>();
+        var byEntity = new Dictionary<int, List<(RuntimeEntity e, Ast.AbilityDef ab, bool granted, AuraGrantSource? auraSource)>>();
 
         // 必须扫描所有「能力可能生效」的区域：
         //   场上、EX 区、手牌（魔力增幅）、牌库（瞬念召唤）、纹章区、墓地（部分谢幕曲）
@@ -638,7 +875,8 @@ public sealed partial class CardVm
         if (ev.Subject != null)
         {
             var subj = _world.GetLive(ev.Subject.Value.EntityId, ev.Subject.Value.EntrySerial);
-            if (subj != null && subj.Zone == ZoneRef.None && subj.Def?.Kind == CardKind.Crest
+            if (subj != null && ((subj.Zone == ZoneRef.None && subj.Def?.Kind == CardKind.Crest)
+                    || (ev.Kind == CoreEvent.OnFusedMaterial && subj.Zone == ZoneRef.FuseMaterial))
                 && !candidates.Contains(subj))
                 candidates.Add(subj);
         }
@@ -676,6 +914,7 @@ public sealed partial class CardVm
                 {
                     if (lastWordsRemoved && ab?.Trigger != null
                         && ab.Trigger.Event == CoreEvent.OnDestroy) continue;
+                    if (_world is Battle.BattleState && Battle.BattleState.IsLegacyBanishOnLeave(ab)) continue;
                     AddCandidate(byEntity, e, ab);
                 }
             }
@@ -684,12 +923,9 @@ public sealed partial class CardVm
             foreach (var (ge, gab) in _world.GrantedAbilities)
             {
                 if (ge == null || ge.EntityId != e.EntityId) continue;
-                // 后天授予的谢幕曲同样受「Remove Last Words」约束，
-                // 只跳过 CardDef 里的会漏掉这一类。
-                if (lastWordsRemoved && gab?.Trigger != null
-                    && gab.Trigger.Event == CoreEvent.OnDestroy) continue;
-                AddCandidate(byEntity, ge, gab);
+                AddCandidate(byEntity, ge, gab, granted: true);
             }
+            AddAuraCandidates(e);
 
             // 注意：**不要**在这里清空 LastFieldDef。
             // DestroyEntity 会先后发 OnLeaveField 与 OnDestroy 两条事件，
@@ -732,6 +968,9 @@ public sealed partial class CardVm
             if (pidL < 0) continue;
             var leader = _world.EnumerateZone(ZoneRef.Leader, pidL).FirstOrDefault();
             if (leader == null) continue;
+            foreach (var (holder, ability) in _world.GrantedAbilities)
+                if (holder == leader) AddCandidate(byEntity, leader, ability, granted: true);
+            AddAuraCandidates(leader);
             foreach (var (gPid, ctr, cab) in _world.GrantedCounterAbilities)
             {
                 if (gPid != pidL) continue;
@@ -746,134 +985,39 @@ public sealed partial class CardVm
             }
         }
 
-        // 待压栈的能力：必须先「按主客场+旧新顺序」正向判完条件与代价，
-        // 再倒序压进 LIFO 帧栈（倒序压栈才能正序执行）。
-        // 不能把外层循环直接倒过来 —— 那样排在后面的能力会先扣掉 necromancy 的墓场
-        // 与 earth rite 的土之印，前面的能力反而没资源可用。
-        // 分两个梯队收集，最后再拼接：
-        //   梯队 1（自身能力，优先级 10）—— 事件主体自己的 Fanfare: / Evolve: /
-        //           Engage: / Fuse: / 谢幕曲。规则要求它先于任何旁观监听结算。
-        //   梯队 2（旁观监听，优先级 20+）—— 场上的「每当有随从进化时」之类。
-        // 之前只有一个队列、按进场先后扫 Board，于是被动进化时后进场的随从
-        // 自己的 Evolve: 会排在老随从的监听之后，与优先级定义相反。
-        var selfTier = new List<(IReadOnlyList<Ast.EffectNode> body, VmScope scope, RuntimeEntity owner, Ast.AbilityDef ab)>();
-        var watchTier = new List<(IReadOnlyList<Ast.EffectNode> body, VmScope scope, RuntimeEntity owner, Ast.AbilityDef ab)>();
+        return byEntity;
 
-        // 同一时机里同名卡只发动 1 张（76-c 6.2-8 瞬念召唤铁律）。
-        // 牌组里的两张同名 Invoke 卡都会收到 TurnStart，
-        // 各自的能力体都是「把自己移到战场」，不去重就会两张一起上场。
-        // 按 (CardId, 事件种类) 去重，键在本次入列内有效。
-        var firedOnce = new HashSet<(int CardId, Core.CoreEvent Ev)>();
-
-        foreach (var kv in byEntity)
+        void AddAuraCandidates(RuntimeEntity target)
         {
-            var e = kv.Value[0].e;
-            // 沉默：被剥夺能力的实体不再响应任何印制能力或已授予能力。
-            if (e.IsSilenced) continue;
-            foreach (var (_, ab) in kv.Value)
-            {
-                if (ab.Trigger == null) continue;
-                // 并列事件："Whenever you play or Fuse a Loot card" 两个都要能触发。
-                if (ab.Trigger.Event != ev.Kind && ab.Trigger.SecondaryEvent != ev.Kind) continue;
-
-                // Evolve: / Super-Evolve: 冒号头只认玩家手动花费 EP/SEP 的进化。
-                // 能力效果自动进化（"Evolve this follower"）不触发这两类头，
-                // 只会触发 When/Whenever ... evolves 这类事件从句。
-                if (ab.Trigger.ManualEvolveOnly && !ev.IsManualEvolve) continue;
-
-                if (!MatchesTrigger(ab.Trigger, ev, e, ab)) continue;
-
-                // 条件与效果体必须共用同一个完整作用域。
-                // 条件里出现的「本卡」「被破坏的那个随从」全部落到 Source / Trigger 上：
-                //   <ev>: HasState(Evolved, Self)      → Source 未绑定时 Resolve 恒空，条件恒假
-                //   Skybound Art: ctr:skybound_gauge   → 计数器挂在手牌实体上，没有 Source 就读成 0
-                // 之前条件用的是只有 Controller 的空 scope，这些条件在判定阶段全部失明。
-                var scope = new VmScope
-                {
-                    Owner = ZoneScope.Self,
-                    Controller = e.PlayerId,
-                    Source = EntityRef.From(e),
-                    Trigger = ev.Subject,
-                    Event = ev,
-                    SourceAbility = ab,
-                };
-
-                // $opposing：交战/交互事件里的「对面那一方」。
-                // 之前这个槽位只有常量定义与解析器，运行时从未绑定过，
-                // 于是「Deal 1 damage to the opposing follower」恒解析成空池 ——
-                // 全卡池的 Clash: 伤害都是 0。
-                if (ev.Object != null)
-                    scope.BindRefs(TargetSpec.SlotOpposing, new[] { ev.Object.Value });
-
-                // 条件 / 代价 / 触发额度 / 发动浮窗**全部不在**这里做：
-                // 同事件的多条能力是批量入队的，A 的能力可能把 B 炸死或改变场面，
-                // 提前判完会让已离场的 B 诈尸执行、或让 B 吃不到 A 产生的墓场（174 号文档 一.2）。
-                // 改由 StepUntilBlocked 在 frame.Ip == 0 时惰性激活。
-
-                // 只有「在自己卡上监听的牌库能力」(Invoke) 走同名去重。
-                // 场上两个同名随从的 Whenever 必须各触发一次，不能被这条吃掉。
-                if (ab.Trigger.ActiveZone == Core.ActiveZoneScope.Deck)
-                {
-                    // 满场时不触发牌组瞬念召唤（Invoke），避免白白消耗每回合1次的限额（178 号文档 1.2）
-                    int maxBoard = (_world as Battle.BattleState)?.Rules.MaxBoardSize ?? Battle.PlayerState.MaxBoard;
-                    if (_world.EnumerateZone(ZoneRef.Board, e.PlayerId).Count() >= maxBoard)
-                        continue;
-
-                    int cid = e.Def?.CardId ?? 0;
-                    if (cid != 0 && !firedOnce.Add((cid, ev.Kind))) continue;
-                }
-
-                // 判据只看「这一条能力属不属于事件主体自己」，与卡名、事件种类无关。
-                bool isSelfAbility = ev.Subject != null
-                                     && ev.Subject.Value.EntityId == e.EntityId;
-
-                // 「我方随从的【入场曲】无法发动」光环：
-                // 只封真正的入场曲（TriggerSpec.IsFanfare），法术的 OnPlay 不受影响。
-                if (ev.Kind == CoreEvent.OnPlay && ab.Trigger.IsFanfare
-                    && e.Def?.Kind == CardKind.Follower
-                    && _world.HasEffectiveKeyword(e, Schema.Keyword("suppress_fanfare")))
-                    continue;
-
-                // 只有「事件主体自身的主动能力」才挂载预选答案。
-                // 旁观卡（isSelfAbility == false）与初始化事件绝不触碰，
-                // 否则开场那批 TurnStart 会把答案提前吃光。
-                bool isPrimaryEvent = ev.Kind == CoreEvent.OnPlay
-                                   || ev.Kind == CoreEvent.OnEvolve
-                                   || ev.Kind == CoreEvent.OnSuperEvolve
-                                   || ev.Kind == CoreEvent.OnEngage;
-
-                if (isSelfAbility && isPrimaryEvent && e.PreCommittedChoices != null)
-                {
-                    scope.PreCommittedChoices = e.PreCommittedChoices;
-                }
-
-                (isSelfAbility ? selfTier : watchTier).Add((ab.Body, scope, e, ab));
-            }
+            if (_world is not Battle.BattleState battle) return;
+            foreach (var (source, ability) in battle.AuraGrantedAbilities(target, ev.Kind))
+                AddCandidate(byEntity, target, ability, auraSource: source);
         }
+    }
 
-        // 先自身、后旁观。
-        var orderedToPush = new List<(IReadOnlyList<Ast.EffectNode> body, VmScope scope, RuntimeEntity owner, Ast.AbilityDef ab)>();
-        orderedToPush.AddRange(selfTier);
-        orderedToPush.AddRange(watchTier);
-
-        // 倒序压栈 = 正序执行（_frames 是后进先出）。
-        // 正序压栈会让整批能力的执行顺序反转，违反 76-c 4.1 铁律 2。
-        for (int i = orderedToPush.Count - 1; i >= 0; i--)
-            PushBody(orderedToPush[i].body, orderedToPush[i].scope,
-                    orderedToPush[i].owner, orderedToPush[i].ab, pendingActivation: true);
+    private static VmScope TriggerScope(VmEvent ev, RuntimeEntity owner, AbilityDef ability, AuraGrantSource? auraSource)
+    {
+        var scope = new VmScope
+        {
+            Owner = ZoneScope.Self, Controller = owner.PlayerId, Source = EntityRef.From(owner),
+            Trigger = ev.Subject, Event = ev, SourceAbility = ability, SourceAura = auraSource,
+        };
+        if (ev.Object is { } target) scope.BindRefs(TargetSpec.SlotOpposing, new[] { target });
+        if (ev.RelatedCards != null) scope.BindRefs("$event_cards", ev.RelatedCards);
+        return scope;
     }
 
     private static void AddCandidate(
-        Dictionary<int, List<(RuntimeEntity e, Ast.AbilityDef ab)>> map,
-        RuntimeEntity e, Ast.AbilityDef ab)
+        Dictionary<int, List<(RuntimeEntity e, Ast.AbilityDef ab, bool granted, AuraGrantSource? auraSource)>> map,
+        RuntimeEntity e, Ast.AbilityDef ab, bool granted = false, AuraGrantSource? auraSource = null)
     {
-        if (ab == null) return;
+        if (ab == null || ab.IsImmediatePoolCounterRule || e.IsAbilityLost(ab, auraSource)) return;
         if (!map.TryGetValue(e.EntityId, out var list))
         {
-            list = new List<(RuntimeEntity, Ast.AbilityDef)>();
+            list = new List<(RuntimeEntity, Ast.AbilityDef, bool, AuraGrantSource?)>();
             map[e.EntityId] = list;
         }
-        list.Add((e, ab));
+        list.Add((e, ab, granted, auraSource));
     }
 
     /// <summary>
@@ -899,16 +1043,20 @@ public sealed partial class CardVm
         // 离场/谢幕曲四类本来就以「已换区」为前提，跳过这条。
         if (scope?.Source != null && scope.Source.Value.EntrySerial != owner.EntrySerial
             && trig.Event is not (CoreEvent.OnDestroy or CoreEvent.OnLeaveField
-                               or CoreEvent.OnBanish or CoreEvent.OnDiscard))
+                               or CoreEvent.OnBanish or CoreEvent.OnDiscard
+                               or CoreEvent.OnCountdownExpire))
             return false;
 
         if (trig.Event is CoreEvent.OnDestroy or CoreEvent.OnLeaveField
-            or CoreEvent.OnBanish or CoreEvent.OnDiscard)
+            or CoreEvent.OnBanish or CoreEvent.OnDiscard
+            or CoreEvent.OnCountdownExpire)
             return true;
         if (ev != null && ActsAsOnField(ev, owner)) return true;
-        // 【魔力增幅】的卡住在**手牌**，但编译期 ActiveZone 默认写 Board。
-        // 漏了这条豁免，全游戏的增幅能力会在惰性激活时被当成「已离场」整帧丢弃（175 号回归 1）。
-        if (trig.Event == CoreEvent.OnSpellboost && owner.Zone == ZoneRef.Hand) return true;
+        // 【魔力增幅】只对手牌中的卡生效（ActiveZone 默认可能写成 Board），
+        // 已打出到战场上的随从/护符绝不能响应自身 on_spellboost。
+        if (trig.Event == CoreEvent.OnSpellboost && trig.SubjectFilter == null)
+            return owner.Zone == ZoneRef.Hand;
+        if (trig.Event == CoreEvent.OnFusedMaterial && owner.Zone == ZoneRef.FuseMaterial) return true;
         // 与 MatchesTrigger 的判据保持一致：信仰 / 纹章住在纹章区，
         // 它们的 ActiveZone 默认写 Board，但必须按 CrestArea 判。
         var need = trig.ActiveZone switch
@@ -954,7 +1102,11 @@ public sealed partial class CardVm
     private static int TriggerKey(RuntimeEntity owner, AbilityDef ab, TriggerSpec trig)
     {
         int baseId = owner?.EntityId ?? 0;
-        int abHash = ab?.GetHashCode() ?? (trig?.GetHashCode() ?? 0);
+        // 必须用 Identity 而不是 GetHashCode(this)：决定化克隆会给授予能力做
+        // MemberwiseClone 以隔离 DamageChargesRemaining，那会换掉引用哈希。
+        // 而 _triggerCounts 是随 CopyIdleStateFrom 一起搬过来的（键由原实例算出），
+        // 用克隆体的裸哈希去查必然落空 —— grant_ability 的 max=1 会在搜索树中失效。
+        int abHash = ab != null ? ab.Identity.GetHashCode() : (trig?.GetHashCode() ?? 0);
         unchecked { return baseId * 397 ^ abHash; }
     }
 
@@ -969,17 +1121,22 @@ public sealed partial class CardVm
     private bool MatchesTrigger(TriggerSpec trig, VmEvent ev, RuntimeEntity owner, AbilityDef ability = null)
     {
         // 1. 区域：卡必须位于它声明的监听区域
-        var need = trig.ActiveZone switch
-        {
-            ActiveZoneScope.Hand => ZoneRef.Hand,
-            ActiveZoneScope.Deck => ZoneRef.Deck,
-            ActiveZoneScope.ExArea => ZoneRef.ExArea,
-            // 信仰与纹章住在纹章区，不在战场。
-            // 若按默认 Board 判定，挂在信仰上的被动永远不会触发。
-            // 主战者承载玩家级计数器规则，同样要放行 Leader（179 号文档 C6）。
-            _ => owner.Zone is ZoneRef.CrestArea or ZoneRef.Leader
-                     ? owner.Zone : ZoneRef.Board,
-        };
+        // 魔力增幅：按影之诗规则，魔力增幅只对手牌中的卡生效；
+        // 旧编译产物（pack.json）把 on_spellboost 的 ActiveZone 设成默认 Board，
+        // 若按 Board 放行会让已上场的随从/护符继续吃增幅，此处强制限定为 Hand。
+        var need = trig.Event == CoreEvent.OnSpellboost && trig.SubjectFilter == null
+            ? ZoneRef.Hand
+            : trig.ActiveZone switch
+            {
+                ActiveZoneScope.Hand => ZoneRef.Hand,
+                ActiveZoneScope.Deck => ZoneRef.Deck,
+                ActiveZoneScope.ExArea => ZoneRef.ExArea,
+                // 信仰与纹章住在纹章区，不在战场。
+                // 若按默认 Board 判定，挂在信仰上的被动永远不会触发。
+                // 主战者承载玩家级计数器规则，同样要放行 Leader（179 号文档 C6）。
+                _ => owner.Zone is ZoneRef.CrestArea or ZoneRef.Leader
+                         ? owner.Zone : ZoneRef.Board,
+            };
         // 豁免一：本卡自己的入场曲 —— 法术正在结算，它还没进墓地，此刻必须被当作在场。
         // 豁免二：本卡自己的谢幕曲 —— 破坏是「先移区、再发事件」，
         //   等 OnDestroy / OnLeaveField 送达时卡已经在墓地，按 Board 判定必然落空。
@@ -1007,20 +1164,26 @@ public sealed partial class CardVm
                          && (ev.Kind == CoreEvent.OnDestroy
                              || ev.Kind == CoreEvent.OnLeaveField
                              || ev.Kind == CoreEvent.OnBanish
-                             || ev.Kind == CoreEvent.OnDiscard)
+                             || ev.Kind == CoreEvent.OnDiscard
+                             || ev.Kind == CoreEvent.OnCountdownExpire)
                          && ev.Subject != null
                          && ev.Subject.Value.EntityId == owner.EntityId
                          && ev.Subject.Value.EntrySerial == owner.EntrySerial;
-        // 魔力增幅：卡的增幅计数住在**手牌**里，事件在打出法术时发出，此时卡还在手牌。
-        // 旧编译产物（pack.json）把 on_spellboost 的 ActiveZone 设成默认 Board，
-        // 按 Board 判定会 100% 挡掉手牌里的增幅卡 —— 这里按 Hand 放行。
-        bool spellboostInHand = trig.Event == CoreEvent.OnSpellboost && owner.Zone == ZoneRef.Hand;
-        if (owner.Zone != need && !graveSelf && !spellboostInHand
+        bool fusedMaterialSelf = ev.Kind == CoreEvent.OnFusedMaterial && owner.Zone == ZoneRef.FuseMaterial
+            && ev.Subject is { } material && material.EntityId == owner.EntityId && material.EntrySerial == owner.EntrySerial;
+        if (owner.Zone != need && !graveSelf && !fusedMaterialSelf
             && !(need == ZoneRef.Board && ActsAsOnField(ev, owner)))
         {
-            if (ev.Kind == CoreEvent.OnDestroy) Console.WriteLine("[DEBUG MATCH] rejected zone: need=" + need + " owner.Zone=" + owner.Zone + " graveSelf=" + graveSelf);
+            if (ev.Kind == CoreEvent.OnDestroy && (_world is not Battle.BattleState battle || battle.CaptureBattleLogs))
+                Console.WriteLine("[DEBUG MATCH] rejected zone: need=" + need + " owner.Zone=" + owner.Zone + " graveSelf=" + graveSelf);
             return false;
         }
+
+        // 禁止瞬念召唤（suppress_invoke，如《闪耀天使》）：
+        // 主战者持有 suppress_invoke 时，牌库内含 invoke_self 的瞬念召唤能力一律无法发动。
+        if (owner.Zone == ZoneRef.Deck && ability != null && ContainsInvokeSelf(ability.Body)
+            && IsInvokeSuppressed(owner.PlayerId))
+            return false;
 
         // 2. 回合归属
         if (trig.DuringTurn != TurnOwnerScope.Any)
@@ -1040,7 +1203,9 @@ public sealed partial class CardVm
             //
             // 必须先按 PlayerId 过一遍归属，否则**对手**选模式也会给我方
             // Sham-Nacha 的信仰 +1；对手发动土之秘术也会触发我方监听。
-            if (ev.PlayerId >= 0 && ev.PlayerId != owner.PlayerId) return false;
+            bool explicitOpponentTurn = trig.DuringTurn == TurnOwnerScope.Opponent
+                && ev.Kind is CoreEvent.TurnStart or CoreEvent.TurnEnd;
+            if (!explicitOpponentTurn && ev.PlayerId >= 0 && ev.PlayerId != owner.PlayerId) return false;
 
             // TurnStart / TurnEnd / BattleStart 的 Subject 恒为 null，
             // 早已通过上面的 `ev.Subject != null` 短路放行，**不能**列进这里 ——
@@ -1054,17 +1219,27 @@ public sealed partial class CardVm
             // 于是 Ancient Cannon 这类「你融合我就打 2」永远不会触发。
             // 注意带宾语的写法（"Whenever you Fuse a Loot card"）有 SubjectFilter，
             // 走的是上面的 else 分支，不受这里影响。
-            bool playerLevelEvent = ev.Kind == CoreEvent.OnSelectMode
-                                 || ev.Kind == CoreEvent.OnEarthRite
-                                 || ev.Kind == CoreEvent.OnSpellboost
-                                 || ev.Kind == CoreEvent.OnFuse;
-            if (!playerLevelEvent
+            if ((ev.Kind == CoreEvent.OnSpellboost || !IsPlayerLevelEvent(ev.Kind))
                 && ev.Subject != null && ev.Subject.Value.EntityId != owner.EntityId) return false;
         }
         else
         {
-            if (ev.Subject == null) return false;
-            if (!SubjectMatches(trig.SubjectFilter, ev.Subject.Value, owner)) return false;
+            var subject = ev.Subject;
+            if (trig.SubjectFilter is { SourceKind: TargetSourceKind.Zone, Zone: ZoneRef.Leader }
+                && (IsPlayerLevelEvent(ev.Kind) || ev.Kind == CoreEvent.OnPlay || ev.Kind == CoreEvent.OnDraw))
+            {
+                // 场上随从/护符的「每当我方打出卡牌时」(on_play on(self:leader)) 不应由自身入场的那次 OnPlay 触发。
+                if (ev.Kind == CoreEvent.OnPlay && ev.Subject != null && ev.Subject.Value.EntityId == owner.EntityId)
+                    return false;
+                int evPid = ev.PlayerId >= 0 ? ev.PlayerId : (ev.Subject?.Snapshot?.PlayerId ?? -1);
+                if (evPid >= 0)
+                {
+                    var leader = _world.EnumerateZone(ZoneRef.Leader, evPid).FirstOrDefault();
+                    subject = leader == null ? null : EntityRef.From(leader);
+                }
+            }
+            if (subject == null || !SubjectMatches(trig.SubjectFilter, subject.Value, owner,
+                includeFuseMaterial: ev.Kind == CoreEvent.OnFuse)) return false;
         }
 
         // 4. 副体过滤：Follower Strike 要求「攻击目标是随从」
@@ -1117,7 +1292,46 @@ public sealed partial class CardVm
     /// 它也不是 ActsAsOnField 的放宽：那条只对「事件主体自身 · OnPlay」生效，
     /// 这里是「别的卡在监听」时的主体解析，两者的作用面互不重叠。
     /// </summary>
-    private bool SubjectMatches(TargetSpec filter, EntityRef subject, RuntimeEntity owner)
+    private static bool IsPlayerLevelEvent(CoreEvent kind) => kind is CoreEvent.OnSelectMode or CoreEvent.OnEarthRite
+        or CoreEvent.OnBurialRite or CoreEvent.OnNecromancy or CoreEvent.OnBoardMerge or CoreEvent.OnSpellboost
+        or CoreEvent.OnFuse or CoreEvent.OnAccelerate or CoreEvent.OnCrystallize or CoreEvent.OnEnhance or CoreEvent.OnDeckToHand
+        or CoreEvent.OnAddToDeck or CoreEvent.OnResonance or CoreEvent.OnSpendPp or CoreEvent.OnSpendEp
+        or CoreEvent.OnDiscardAbility or CoreEvent.OnHealGroup;
+
+    private static bool IsInvokeSelfTarget(TargetSpec t)
+        => t != null && t.SourceKind == TargetSourceKind.Slot && t.Slot == TargetSpec.SlotSelf;
+
+    private static bool ContainsInvokeSelf(IReadOnlyList<EffectNode> body)
+    {
+        if (body == null) return false;
+        foreach (var node in body)
+        {
+            switch (node)
+            {
+                case MoveZoneNode mv when mv.ToZone == ZoneRef.Board && IsInvokeSelfTarget(mv.Target):
+                    return true;
+                case ConditionalNode c:
+                    if (ContainsInvokeSelf(c.Then) || ContainsInvokeSelf(c.Else)) return true;
+                    break;
+                case LoopNode l:
+                    if (ContainsInvokeSelf(l.Body)) return true;
+                    break;
+                case BranchModeNode b when b.Options != null:
+                    foreach (var opt in b.Options)
+                        if (ContainsInvokeSelf(opt)) return true;
+                    break;
+            }
+        }
+        return false;
+    }
+
+    private bool IsInvokeSuppressed(int playerId)
+    {
+        var leader = _world.EnumerateZone(ZoneRef.Leader, playerId).FirstOrDefault();
+        return leader != null && _world.HasEffectiveKeyword(leader, _world.Schema.Keyword("suppress_invoke"));
+    }
+
+    private bool SubjectMatches(TargetSpec filter, EntityRef subject, RuntimeEntity owner, bool includeFuseMaterial = false)
     {
         if (IsGenericCardFilter(filter) && SubjectBelongsTo(filter.Owner, owner.PlayerId, subject))
             return true;
@@ -1162,6 +1376,7 @@ public sealed partial class CardVm
         // 编译器给触发器主语留下的 Mode 可能是 Choose（沿用了动作语义），
         // 但主体判定里 Choose 毫无意义 —— 候选只有一个，谈不上挑。
         if (!SubjectBelongsTo(filter.Owner, owner.PlayerId, cand)) return false;
+        if (filter.Zone == ZoneRef.Leader && cand.Snapshot?.Zone != ZoneRef.Leader) return false;
         if (filter.CardId > 0 && (cand.Snapshot?.CardId ?? 0) != filter.CardId) return false;
         if (!string.IsNullOrEmpty(filter.CardName)
             && !string.Equals(cand.Snapshot?.Name, filter.CardName, StringComparison.OrdinalIgnoreCase)
@@ -1181,6 +1396,7 @@ public sealed partial class CardVm
     }
 
     if (MatchOne(subject)) return true;
+    if (!includeFuseMaterial) return false;
 
     // 融合事件的 Subject 是融合**主体**，材料停在 FuseMaterial 区。
     // 「Whenever you play or Fuse a Loot card」要检验的是被喂进去的那张。

@@ -387,6 +387,8 @@ public sealed class TargetParser
             };
         }
 
+        if (cur.MatchPhrase("the", "triggering", "card")) return TargetSpec.Trigger;
+
         if (cur.Current.IsAnyWord("it", "them"))
         {
             cur.Advance();
@@ -905,7 +907,8 @@ public sealed class TargetParser
             cur.Advance();
             matched = true;
         }
-        else if (cur.Current.IsAnyWord("follower", "followers"))
+        else if (cur.Current.IsAnyWord("follower", "followers")
+            || (cur.Current.IsAnyWord("follower's", "follower’s") && cur.Peek().IsAnyWord("defense", "life", "max")))
         {
             cur.Advance();
             wheres.Add(new HasKindExpr { Kind = CardKind.Follower, Of = TargetSpec.Item });

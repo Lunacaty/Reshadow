@@ -227,6 +227,7 @@ public sealed class DiyWorkshopController
             BaseCost = c.BaseCost,
             BaseAttack = c.BaseAttack,
             BaseLife = c.BaseLife,
+            EvolvedStats = c.EvolvedStats, SuperEvolvedStats = c.SuperEvolvedStats,
             Rarity = c.Rarity,
             IsToken = c.IsToken,
             InnateKeywords = c.InnateKeywords,
@@ -235,9 +236,10 @@ public sealed class DiyWorkshopController
             DeckModifiers = c.DeckModifiers,
             HasFuse = c.HasFuse,
             FuseMaterialFilter = c.FuseMaterialFilter,
+            PlayVariants = c.PlayVariants,
             CrestDef = c.CrestDef,
             FaithDef = c.FaithDef,
-            AccelerateDef = c.AccelerateDef,
+            AccelerateDefs = c.AccelerateDefs,
             CrystallizeDef = c.CrystallizeDef,
             SourceText = c.SourceText,
         };
@@ -281,6 +283,7 @@ public sealed class DiyWorkshopController
         // 只允许用表单更新**头部属性**，复杂能力原样保留。
         if (FormIsReadOnly && CurrentDef != null)
         {
+            var kind = ParseKindOrKeep(form.Kind, CurrentDef.Kind);
             var merged = new CardDef
             {
                 CardId = CurrentDef.CardId,
@@ -296,12 +299,14 @@ public sealed class DiyWorkshopController
                 // 卡种必须听表单的：只读的是「效果能力」，不是「这张卡是什么」。
                 // 写死 CurrentDef.Kind 的话，玩家在表单里把随从改成法术，
                 // 保存后还是随从，而界面上完全看不出被回退了。
-                Kind = ParseKindOrKeep(form.Kind, CurrentDef.Kind),
+                Kind = kind,
                 Clan = ParseClanOrKeep(form.Clan, CurrentDef.Clan),
                 Traits = ParseTraitsOrKeep(form.Traits, CurrentDef.Traits),
                 BaseCost = form.Cost,
                 BaseAttack = form.Attack,
                 BaseLife = form.Life,
+                EvolvedStats = kind == CardKind.Follower ? form.EvolvedStats : null,
+                SuperEvolvedStats = kind == CardKind.Follower ? form.SuperEvolvedStats : null,
                 // 常驻关键词允许在只读表单里改（它属于头部属性，不是复杂能力）。
                 // 只认表单里非空的情况，空则沿用原值，避免清空玩家没动过的那一栏。
                 InnateKeywords = (form.Keywords != null && form.Keywords.Count > 0)
@@ -313,9 +318,10 @@ public sealed class DiyWorkshopController
                 DeckModifiers = CurrentDef.DeckModifiers,
                 HasFuse = CurrentDef.HasFuse,
                 FuseMaterialFilter = CurrentDef.FuseMaterialFilter,
+                PlayVariants = CurrentDef.PlayVariants,
                 CrestDef = CurrentDef.CrestDef,
                 FaithDef = CurrentDef.FaithDef,
-                AccelerateDef = CurrentDef.AccelerateDef,
+                AccelerateDefs = CurrentDef.AccelerateDefs,
                 CrystallizeDef = CurrentDef.CrystallizeDef,
                 SourceText = CurrentDef.SourceText,
             };
@@ -350,6 +356,9 @@ public sealed class DiyWorkshopController
 
         CurrentDef = PreserveChineseName(res.Def, blocks.Name);
         SyncAllEndpointsFromCurrentDef();
+        BlockModel.SelectedAccelerateTier = Math.Min(
+            blocks.AccelerateTiers.Take(blocks.SelectedAccelerateTier).Count(tier => tier.Cost >= 0),
+            BlockModel.AccelerateTiers.Count - 1);
         LastStatusMessage = "✔ 从【Scratch 积木端】编译成功，已同步至其余三端";
         OnCardUpdated?.Invoke();
         return true;
@@ -374,7 +383,8 @@ public sealed class DiyWorkshopController
 
         var parser = new AstCanonicalParser(Workspace.Schema, Workspace.Lexicon);
         List<AbilityDef> abilities = null;
-        CardDef parsedCrest = null, parsedFaith = null, parsedAccel = null, parsedCryst = null;
+        CardDef parsedCrest = null, parsedFaith = null, parsedCryst = null;
+        IReadOnlyList<CardDef> parsedAccelerates = null;
         try
         {
             // 必须走带子卡段的版本：手写 crest / faith 段时 ParseAbilities 会抛
@@ -383,7 +393,7 @@ public sealed class DiyWorkshopController
             abilities = parsed.Abilities;
             parsedCrest = parsed.Crest;
             parsedFaith = parsed.Faith;
-            parsedAccel = parsed.Accel;
+            parsedAccelerates = parsed.Accelerates;
             parsedCryst = parsed.Cryst;
         }
         catch (Exception ex)
@@ -414,16 +424,18 @@ public sealed class DiyWorkshopController
             BaseCost = head.BaseCost,
             BaseAttack = head.BaseAttack,
             BaseLife = head.BaseLife,
+            EvolvedStats = head.EvolvedStats, SuperEvolvedStats = head.SuperEvolvedStats,
             Clan = head.Clan,
             Traits = head.Traits,
             InnateKeywords = head.InnateKeywords,
             DeckModifiers = head.DeckModifiers,
             HasFuse = head.HasFuse,
             FuseMaterialFilter = head.FuseMaterialFilter,
+            PlayVariants = head.PlayVariants,
             // 允许删除子卡，直接使用解析结果；元属性完整保留（178 号文档 5.1 & 二.1）
             CrestDef = parsedCrest,
             FaithDef = parsedFaith,
-            AccelerateDef = parsedAccel,
+            AccelerateDefs = parsedAccelerates,
             CrystallizeDef = parsedCryst,
             Abilities = abilities,
             SourceText = head.SourceText,
@@ -435,6 +447,7 @@ public sealed class DiyWorkshopController
         SyncAllEndpointsFromCurrentDef();
         AstJsonText = userText;
         LastStatusMessage = "✔ 从【AST 端】编译成功（PyAST 效果块，卡头沿用原卡）";
+        if (parser.Warnings.Count > 0) LastStatusMessage += "。" + string.Join("；", parser.Warnings);
         OnCardUpdated?.Invoke();
         return true;
     }
@@ -467,6 +480,7 @@ public sealed class DiyWorkshopController
         CurrentDef = PreserveChineseName(def, def.Name);
         SyncAllEndpointsFromCurrentDef();
         LastStatusMessage = "✔ 从【AST 规范语法】编译成功，已同步至其余三端";
+        if (parser.Warnings.Count > 0) LastStatusMessage += "。" + string.Join("；", parser.Warnings);
         OnCardUpdated?.Invoke();
         return true;
     }
@@ -476,18 +490,22 @@ public sealed class DiyWorkshopController
         LastErrors.Clear();
         if (spec == null) { LastStatusMessage = "英文规格为空"; return false; }
 
-        // ④ 端支持内联子段标记：[Crest] / [Faith] / [Accelerate (N)] / [Crystallize (N)]。
-        // 用户在同一个文本框里写完本体再换行写子段即可（174 号文档 五.3.2 / 3.3）。
-        var (bodyText, inlineAlts) = SplitInlineAltModes(spec.EngText);
-        if (inlineAlts.Count > 0)
+        // ④ 端同时支持规范受限自然语言（与 PyAST 100% 无损一一对应）与经典英文内联子段标记。
+        if (!CnlCodec.LooksLikeCanonicalCnl(spec.EngText))
         {
-            spec = new DiyWorkspace.CnlCardSpec
+            var (bodyText, inlineAlts) = SplitInlineAltModes(spec.EngText);
+            if (inlineAlts.Count > 0)
             {
-                CardId = spec.CardId, Name = spec.Name, NameChs = spec.NameChs,
-                Kind = spec.Kind, Cost = spec.Cost, Attack = spec.Attack, Life = spec.Life,
-                Clan = spec.Clan, Traits = spec.Traits,
-                EngText = bodyText, AltModes = inlineAlts,
-            };
+                spec = new DiyWorkspace.CnlCardSpec
+                {
+                    CardId = spec.CardId, Name = spec.Name, NameChs = spec.NameChs,
+                    Kind = spec.Kind, Cost = spec.Cost, Attack = spec.Attack, Life = spec.Life,
+                    EvolvedStats = spec.EvolvedStats, SuperEvolvedStats = spec.SuperEvolvedStats,
+                    Clan = spec.Clan, Traits = spec.Traits,
+                    IsToken = spec.IsToken, Rarity = spec.Rarity,
+                    EngText = bodyText, AltModes = inlineAlts,
+                };
+            }
         }
         CnlSpec = spec;
 
@@ -605,6 +623,7 @@ public sealed class DiyWorkshopController
                 Cost = CurrentDef.BaseCost,
                 Attack = CurrentDef.BaseAttack,
                 Life = CurrentDef.BaseLife,
+                EvolvedStats = CurrentDef.EvolvedStats, SuperEvolvedStats = CurrentDef.SuperEvolvedStats,
                 // 180 号文档 C1：只读兜底表单也必须回填这两项，
                 // 否则切到「① 表单向导端」时关键词框与稀有度显示为空白，
                 // 玩家会以为原卡没有这些属性。
@@ -614,35 +633,9 @@ public sealed class DiyWorkshopController
             };
         }
 
-        // ④ 受限英文端
-        var np = new NaturalPrinter(Workspace.Glossary, RenderLang.English);
-        // SourceText 只在「原文本来就是英文 CNL」时才是英文。
-        // 卡片来自 py_ast 时 SourceText 里存的是 PyAST 代码（"card 950001 …"），
-        // 直接拿来当英文端内容会让玩家在 ④ 端看到 PyAST 源码，点编译当场报错
-        // （179 号文档 C2）。必须识别并改走 NaturalPrinter 重新打印标准英文。
-        string engText = (!string.IsNullOrWhiteSpace(CurrentDef.SourceText)
-                          && !LooksLikePyAst(CurrentDef.SourceText))
-            ? CurrentDef.SourceText
-            : np.PrintCard(CurrentDef.Abilities);
-
-        // 子卡段内联进英文文本：只写本体的话，④ 端看不到也写不了纹章 / 信仰（174 号文档 五.3.2）。
-        {
-            var sb = new StringBuilder(engText);
-            void AppendAlt(string tag, CardDef sub, bool withCost)
-            {
-                if (sub == null) return;
-                string subTxt = (!string.IsNullOrWhiteSpace(sub.SourceText)
-                                 && !LooksLikePyAst(sub.SourceText))
-                    ? sub.SourceText : np.PrintCard(sub.Abilities);
-                sb.Append("\n\n[").Append(withCost ? $"{tag} ({sub.BaseCost})" : tag)
-                  .Append("]\n").Append(subTxt);
-            }
-            AppendAlt("Crest", CurrentDef.CrestDef, false);
-            AppendAlt("Faith", CurrentDef.FaithDef, false);
-            AppendAlt("Accelerate", CurrentDef.AccelerateDef, true);
-            AppendAlt("Crystallize", CurrentDef.CrystallizeDef, true);
-            engText = sb.ToString();
-        }
+        // ④ 受限自然语言端：统一通过 CnlCodec 投影，确保与 PyAST 全量一一对应、无信息损失
+        // （含 InnateKeywords / InnateCounters / DeckModifiers / PlayVariants / Fuse / 全量事件与子卡段）。
+        string engText = CnlCodec.PrintCard(CurrentDef);
 
         CnlSpec = new DiyWorkspace.CnlCardSpec
         {
@@ -653,9 +646,12 @@ public sealed class DiyWorkshopController
             Cost = CurrentDef.BaseCost,
             Attack = CurrentDef.BaseAttack,
             Life = CurrentDef.BaseLife,
+            EvolvedStats = CurrentDef.EvolvedStats, SuperEvolvedStats = CurrentDef.SuperEvolvedStats,
             Clan = CurrentDef.Clan.IsValid ? CurrentDef.Clan.Name : "中立",
             Traits = (CurrentDef.Traits ?? Array.Empty<SymbolId<TraitTag>>())
                      .Select(t => t.Name).ToList(),
+            IsToken = CurrentDef.IsToken,
+            Rarity = CurrentDef.Rarity,
             EngText = engText,
         };
     }
@@ -908,15 +904,17 @@ public sealed class DiyWorkshopController
             BaseCost = d.BaseCost,
             BaseAttack = d.BaseAttack,
             BaseLife = d.BaseLife,
+            EvolvedStats = d.EvolvedStats, SuperEvolvedStats = d.SuperEvolvedStats,
             InnateKeywords = d.InnateKeywords,
             InnateCounters = d.InnateCounters,
             Abilities = d.Abilities,
             DeckModifiers = d.DeckModifiers,
             HasFuse = d.HasFuse,
             FuseMaterialFilter = d.FuseMaterialFilter,
+            PlayVariants = d.PlayVariants,
             CrestDef = d.CrestDef,
             FaithDef = d.FaithDef,
-            AccelerateDef = d.AccelerateDef,
+            AccelerateDefs = d.AccelerateDefs,
             CrystallizeDef = d.CrystallizeDef,
             SourceText = d.SourceText,
         };

@@ -82,6 +82,8 @@ public static class DiyBlockTree
             case "act_damage":
             case "act_split_damage":
                 return new Block { Opcode = opcode, Target = EnemyFollower(), Number = ConstNum(2) };
+            case "act_ordered_damage":
+                return new Block { Opcode = opcode, Target = EnemyFollower(), Text = "2, 1" };
             case "act_restore":
                 return new Block
                 {
@@ -89,12 +91,25 @@ public static class DiyBlockTree
                     Target = new Block { Opcode = "tgt_leader", EnumA = "Self" },
                     Number = ConstNum(2),
                 };
+            case "act_adjust_life":
+                return new Block
+                {
+                    Opcode = opcode,
+                    Target = new Block { Opcode = "tgt_leader", EnumA = "Self" },
+                    Number = ConstNum(10),
+                };
             case "act_full_restore":
+            case "act_reset_attack":
             case "act_evolve":
             case "act_super_evolve":
             case "act_reveal":
             case "act_swap_stats":
                 return new Block { Opcode = opcode, Target = SelfSlot() };
+            case "act_spend_necromancy":
+            case "act_spend_pp":
+            case "act_spend_ep":
+            case "act_spend_earth_rite":
+                return new Block { Opcode = opcode, Number = ConstNum(1) };
 
             // ---- 抽牌 / 召唤 / 发现 ----
             case "act_draw":
@@ -122,6 +137,30 @@ public static class DiyBlockTree
                 return new Block { Opcode = opcode, Number = ConstNum(3) };
             case "act_replace_deck":
                 return new Block { Opcode = opcode, Text = "Apocalypse Deck" };
+            case "act_mark_victory":
+            case "act_lose_this_ability":
+                return new Block { Opcode = opcode };
+            case "act_extra_turn":
+                return new Block { Opcode = opcode, EnumA = "Self", Number = ConstNum(1) };
+            case "act_win_match":
+                return new Block { Opcode = opcode, EnumA = "Self" };
+            case "act_merge_board":
+                return new Block
+                {
+                    Opcode = opcode,
+                    Target = new Block { Opcode = "tgt_query", IntA = 0, IntB = 0, Text = "Follower", EnumA = "Choose", Number = ConstNum(1) },
+                    IntB = 90011110, Text = "Fairy", EnumA = "Banish", Text2 = TargetSpec.SlotCreated,
+                };
+            case "act_burial_rite":
+                return new Block { Opcode = opcode, Number = ConstNum(1), Text2 = TargetSpec.SlotSelected };
+            case "act_mount_pilot":
+                return new Block { Opcode = opcode, Target = new Block { Opcode = "tgt_slot", Text = TargetSpec.SlotTrigger } };
+            case "act_affiliation":
+                return new Block { Opcode = opcode, Target = SelfSlot(), Text2 = "士兵" };
+            case "act_copy_abilities":
+                return new Block { Opcode = opcode, Target = EnemyFollower(), Text = "OnDestroy" };
+            case "act_duplicate_hand_additions":
+                return new Block { Opcode = opcode, IntB = 90011110, Text = "Fairy", EnumA = "Self" };
 
             // ---- 解场 / 移区 ----
             case "act_select":
@@ -147,6 +186,8 @@ public static class DiyBlockTree
             case "act_buff":
             case "act_set_stats":
                 return new Block { Opcode = opcode, Target = SelfSlot(), Number = ConstNum(1), Number2 = ConstNum(1) };
+            case "act_multiply_stats":
+                return new Block { Opcode = opcode, Target = SelfSlot(), Number = ConstNum(2), Number2 = ConstNum(2) };
             case "act_mod_cost":
                 return new Block { Opcode = opcode, Target = SelfSlot(), EnumA = "Add", Number = ConstNum(-1) };
             case "act_grant_kw":
@@ -194,7 +235,7 @@ public static class DiyBlockTree
         Add(ws.Hats);
         Add(ws.CrestHats);
         Add(ws.FaithHats);
-        Add(ws.AccelerateHats);
+        foreach (var tier in ws.AccelerateTiers) Add(tier.Hats);
         Add(ws.CrystallizeHats);
         Add(ws.DeckModBlocks);
         return roots;
@@ -280,6 +321,7 @@ public static class DiyBlockTree
             FlagD = b.FlagD, FlagE = b.FlagE,
             EnumA = b.EnumA, EnumB = b.EnumB, EnumC = b.EnumC,
             CardNameA = b.CardNameA,
+            PreservedEffect = b.PreservedEffect,
             Target = Clone(b.Target),
             Number = Clone(b.Number),
             Number2 = Clone(b.Number2),

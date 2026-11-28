@@ -1,0 +1,1408 @@
+{
+ "pack_id": "sv2-06",
+ "name": "天启契约",
+ "author": "official",
+ "version": "1.0.0",
+ "native_pool_id": "official",
+ "dependencies": [
+  "sv2-basic"
+ ],
+ "clans": [],
+ "traits": [],
+ "keywords": [],
+ "cards": [
+  {
+   "card_id": 10601110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "中立",
+   "traits": [],
+   "cost": 2,
+   "attack": 2,
+   "life": 1,
+   "source_format": "py_ast",
+   "text": "card 10601110 \"浑浊之民\" (Follower, clan=中立, cost=2, atk=2, life=1, rarity=1):\n    last_words:\n        deal 1 damage to opponent:leader",
+   "rarity": 1,
+   "name": "浑浊之民"
+  },
+  {
+   "card_id": 10601120,
+   "kind": 1,
+   "is_token": false,
+   "clan": "中立",
+   "traits": [],
+   "cost": 5,
+   "attack": 4,
+   "life": 4,
+   "source_format": "py_ast",
+   "text": "card 10601120 \"匍匐的异类\" (Follower, clan=中立, cost=5, atk=4, life=4, rarity=1):\n    keywords: [bane]\n    fanfare:\n        select opponent:board<Follower> Choose(1)\n        destroy $selected",
+   "keywords": [
+    "Bane"
+   ],
+   "rarity": 1,
+   "name": "匍匐的异类"
+  },
+  {
+   "card_id": 10602210,
+   "kind": 2,
+   "is_token": false,
+   "clan": "中立",
+   "traits": [],
+   "cost": 3,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10602210 \"被侵略的世界\" (Amulet, clan=中立, cost=3, rarity=2):\n    engage [engage(0)]:\n        select self:hand Choose(1)\n        transform $selected into copy of opponent:deck Random(1)",
+   "rarity": 2,
+   "name": "被侵略的世界"
+  },
+  {
+   "card_id": 10603110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "中立",
+   "traits": [],
+   "cost": 6,
+   "attack": 3,
+   "life": 3,
+   "source_format": "py_ast",
+   "text": "card 10603110 \"彷徨于黑暗之兽\" (Follower, clan=中立, cost=6, atk=3, life=3, rarity=3):\n    fanfare:\n        modes Random(pick=3) grant_to=$self:\n            option 1:\n                grant_keyword storm to $self\n            option 2:\n                grant_keyword bane to $self\n            option 3:\n                grant_keyword intimidate to $self\n            option 4:\n                grant_keyword drain to $self\n            option 5:\n                grant_keyword aura to $self\n            option 6:\n                grant_keyword barrier to $self",
+   "rarity": 3,
+   "name": "彷徨于黑暗之兽"
+  },
+  {
+   "card_id": 10603210,
+   "kind": 2,
+   "is_token": false,
+   "clan": "中立",
+   "traits": [],
+   "cost": 4,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10603210 \"黑暗次元\" (Amulet, clan=中立, cost=4, rarity=3):\n    countdown(2)\n    turn_end turn=Self:\n        deal 2 damage to any:board<Follower> All where not has trait 侵蚀者",
+   "rarity": 3,
+   "name": "黑暗次元"
+  },
+  {
+   "card_id": 10604110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "中立",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 9,
+   "attack": 4,
+   "life": 4,
+   "source_format": "py_ast",
+   "text": "card 10604110 \"恐惧的象征·欧米伽奥提普\" (Follower, clan=中立, cost=9, atk=4, life=4, rarity=4):\n    traits: [侵蚀者]\n    fanfare:\n        modes Random(pick=2):\n            option 1:\n                destroy opponent:board<Follower> Random(1)\n            option 2:\n                deal 2 damage to opponent:leader\n            option 3:\n                recover_pp 2\n            option 4:\n                buff $self +4/+4\n                invoke_ability OnPlay on $self\n    super_evolve:\n        invoke_ability OnPlay on $self",
+   "rarity": 4,
+   "name": "恐惧的象征·欧米伽奥提普"
+  },
+  {
+   "card_id": 10611110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "精灵",
+   "traits": [],
+   "cost": 4,
+   "attack": 4,
+   "life": 4,
+   "source_format": "py_ast",
+   "text": "card 10611110 \"慈育的森民\" (Follower, clan=精灵, cost=4, atk=4, life=4, rarity=1):\n    fanfare:\n        add_to_hand 1 #90011120\n    evolve:\n        summon 1 #90011120",
+   "rarity": 1,
+   "name": "慈育的森民"
+  },
+  {
+   "card_id": 10611120,
+   "kind": 1,
+   "is_token": false,
+   "clan": "精灵",
+   "traits": [],
+   "cost": 3,
+   "attack": 3,
+   "life": 3,
+   "source_format": "py_ast",
+   "text": "card 10611120 \"伊甸之猴\" (Follower, clan=精灵, cost=3, atk=3, life=3, rarity=1):\n    fanfare [combo(3)]:\n        evolve $self",
+   "rarity": 1,
+   "name": "伊甸之猴"
+  },
+  {
+   "card_id": 10611310,
+   "kind": 3,
+   "is_token": false,
+   "clan": "精灵",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 7,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10611310 \"天枪授予\" (Spell, clan=精灵, cost=7, rarity=1):\n    traits: [侵蚀者]\n    on_play:\n        deal 4 damage to opponent:board<Follower> All\n        summon 2 #90011120",
+   "rarity": 1,
+   "name": "天枪授予"
+  },
+  {
+   "card_id": 10612110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "精灵",
+   "traits": [],
+   "cost": 2,
+   "attack": 1,
+   "life": 2,
+   "source_format": "py_ast",
+   "text": "card 10612110 \"慈颜的拥趸\" (Follower, clan=精灵, cost=2, atk=1, life=2, rarity=2):\n    fanfare:\n        add_to_hand 1 #90011120",
+   "rarity": 2,
+   "name": "慈颜的拥趸"
+  },
+  {
+   "card_id": 10612120,
+   "kind": 1,
+   "is_token": false,
+   "clan": "精灵",
+   "traits": [],
+   "cost": 6,
+   "attack": 5,
+   "life": 3,
+   "source_format": "py_ast",
+   "text": "card 10612120 \"咆哮狼人\" (Follower, clan=精灵, cost=6, atk=5, life=3, rarity=2):\n    keywords: [storm]",
+   "keywords": [
+    "Storm"
+   ],
+   "rarity": 2,
+   "name": "咆哮狼人"
+  },
+  {
+   "card_id": 10612310,
+   "kind": 3,
+   "is_token": false,
+   "clan": "精灵",
+   "traits": [],
+   "cost": 5,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10612310 \"向女王献花\" (Spell, clan=精灵, cost=5, rarity=2):\n    on_evolve zone=Hand on(self:board<Follower> All):\n        modify_cost $self by -1\n    on_play:\n        draw 2",
+   "rarity": 2,
+   "name": "向女王献花"
+  },
+  {
+   "card_id": 10613110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "精灵",
+   "traits": [],
+   "cost": 5,
+   "attack": 5,
+   "life": 5,
+   "source_format": "py_ast",
+   "text": "card 10613110 \"慈惠的心腹\" (Follower, clan=精灵, cost=5, atk=5, life=5, rarity=3):\n    fanfare:\n        summon 1 #90011120\n    on_evolve on(self:board<Follower> All):\n        restore 1 life to self:leader",
+   "rarity": 3,
+   "name": "慈惠的心腹"
+  },
+  {
+   "card_id": 10613310,
+   "kind": 3,
+   "is_token": false,
+   "clan": "精灵",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 3,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10613310 \"慈爱的天枪\" (Spell, clan=精灵, cost=3, rarity=3):\n    traits: [侵蚀者]\n    on_play:\n        modes Choose(pick=1):\n            option 1:\n                destroy opponent:board<Follower> sort=Attack-desc Random(1)\n            option 2:\n                summon 1 #90011120",
+   "rarity": 3,
+   "name": "慈爱的天枪"
+  },
+  {
+   "card_id": 10614110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "精灵",
+   "traits": [],
+   "cost": 8,
+   "attack": 7,
+   "life": 7,
+   "source_format": "py_ast",
+   "text": "card 10614110 \"慈爱的凛华·奥尔提雅\" (Follower, clan=精灵, cost=8, atk=7, life=7, rarity=4):\n    fanfare:\n        summon 3 #90011120\n    aura:\n        grant_keyword max_attacks_per_turn(2) to $self\n    super_evolve:\n        select opponent:board<Follower> Choose(1)\n        destroy $selected",
+   "rarity": 4,
+   "name": "慈爱的凛华·奥尔提雅"
+  },
+  {
+   "card_id": 10614120,
+   "kind": 1,
+   "is_token": false,
+   "clan": "精灵",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 1,
+   "attack": 1,
+   "life": 1,
+   "source_format": "py_ast",
+   "text": "card 10614120 \"古旧天枪·萨莎妮德\" (Follower, clan=精灵, cost=1, atk=1, life=1, rarity=4):\n    traits: [侵蚀者]\n    keywords: [drain]\n    fanfare:\n        pay faith(10):\n            add_to_hand 1 #90014330\n            grant_counter_ability to faith:\n                on_evolve on(self:board<Follower> All):\n                    deal 1 damage to opponent:leader\n\n    faith #10614120 (cost=0):\n        on_evolve on(self:board<Follower> All):\n            gain_faith 1\n        aura:\n            counter faith on $self = 0",
+   "keywords": [
+    "Drain"
+   ],
+   "alt_modes": [
+    {
+     "type": "信仰",
+     "type_key": "faith",
+     "cost": 0,
+     "type_chs": "信仰",
+     "type_eng": "Faith",
+     "type_jpn": "信仰",
+     "type_kor": "신앙",
+     "type_cht": "信仰",
+     "text_chs": "信仰值起始为0。\n<hr>自己的随从进化时，信仰值+1。",
+     "text_eng": "This faith's value starts at 0.\n<hr>Whenever an allied follower evolves, increase this faith's value by 1.",
+     "text_jpn": "信仰値は0から始まる。\n<hr>自分のフォロワーが進化したとき、信仰値を+1する。",
+     "text_kor": "신앙 수치는 0부터 시작.\n<hr>내 추종자가 진화했을 때, 신앙 수치를 +1.",
+     "text_cht": "信仰值由0開始。\n<hr>當自己的從者卡進化時，使信仰值+1。"
+    }
+   ],
+   "rarity": 4,
+   "name": "古旧天枪·萨莎妮德"
+  },
+  {
+   "card_id": 10621110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "皇家护卫",
+   "traits": [],
+   "cost": 2,
+   "attack": 2,
+   "life": 2,
+   "source_format": "py_ast",
+   "text": "card 10621110 \"勇烈的士兵\" (Follower, clan=皇家护卫, cost=2, atk=2, life=2, rarity=1):\n    keywords: [rush]\n    fanfare [enhance(3)]:\n        if ctr:pp_at_play >= 3:\n            buff $self +1/+1",
+   "keywords": [
+    "Rush"
+   ],
+   "rarity": 1,
+   "name": "勇烈的士兵"
+  },
+  {
+   "card_id": 10621120,
+   "kind": 1,
+   "is_token": false,
+   "clan": "皇家护卫",
+   "traits": [],
+   "cost": 4,
+   "attack": 3,
+   "life": 5,
+   "source_format": "py_ast",
+   "text": "card 10621120 \"懒惰女仆\" (Follower, clan=皇家护卫, cost=4, atk=3, life=5, rarity=1):\n    fanfare:\n        select self:hand Choose(1)\n        return_to_deck $selected\n        tutor self:deck<Follower> Random(2) where has clan 皇家护卫",
+   "rarity": 1,
+   "name": "懒惰女仆"
+  },
+  {
+   "card_id": 10621310,
+   "kind": 3,
+   "is_token": false,
+   "clan": "皇家护卫",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 5,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10621310 \"天剑授予\" (Spell, clan=皇家护卫, cost=5, rarity=1):\n    traits: [侵蚀者]\n    on_play [enhance(7)]:\n        if ctr:pp_at_play >= 7:\n            summon 3 #10621110\n            buff $created +2/+2\n        else:\n            summon 3 #10621110",
+   "rarity": 1,
+   "name": "天剑授予"
+  },
+  {
+   "card_id": 10622110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "皇家护卫",
+   "traits": [],
+   "cost": 3,
+   "attack": 3,
+   "life": 3,
+   "source_format": "py_ast",
+   "text": "card 10622110 \"忠烈的近卫兵\" (Follower, clan=皇家护卫, cost=3, atk=3, life=3, rarity=2):\n    keywords: [ward]\n    fanfare [enhance(4)]:\n        if ctr:pp_at_play >= 4:\n            buff $self +2/+2\n    evolve:\n        select opponent:board<Follower> Choose(1)\n        deal 3 damage to $selected",
+   "keywords": [
+    "Ward"
+   ],
+   "rarity": 2,
+   "name": "忠烈的近卫兵"
+  },
+  {
+   "card_id": 10622120,
+   "kind": 1,
+   "is_token": false,
+   "clan": "皇家护卫",
+   "traits": [],
+   "cost": 8,
+   "attack": 6,
+   "life": 6,
+   "source_format": "py_ast",
+   "text": "card 10622120 \"猫人水手\" (Follower, clan=皇家护卫, cost=8, atk=6, life=6, rarity=2):\n    keywords: [storm]\n    fanfare:\n        destroy opponent:board<Follower> All where prop:Life = 1",
+   "keywords": [
+    "Storm"
+   ],
+   "rarity": 2,
+   "name": "猫人水手"
+  },
+  {
+   "card_id": 10622310,
+   "kind": 3,
+   "is_token": false,
+   "clan": "皇家护卫",
+   "traits": [],
+   "cost": 1,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10622310 \"威风的行军\" (Spell, clan=皇家护卫, cost=1, rarity=2):\n    on_play [enhance(3)]:\n        if ctr:pp_at_play >= 3:\n            gain_crest #10622310\n            delay_countdown self:crestarea All where base_card_id==10622310 by 2\n        else:\n            gain_crest #10622310\n\n    crest #10622310 (cost=0):\n        countdown(2)\n        on_play on(self:board All where is Enhanced):\n            summon 1 #10621110",
+   "alt_modes": [
+    {
+     "type": "纹章",
+     "type_key": "crest",
+     "cost": 0,
+     "type_chs": "纹章",
+     "type_eng": "Crest",
+     "type_jpn": "クレスト",
+     "type_kor": "크레스트",
+     "type_cht": "紋章",
+     "text_chs": "【<color=Keyword>吟唱</color>_2】\n自己通过【<color=Keyword>爆能强化</color>】使用卡牌时，召唤1个『<color=Keyword>勇烈的士兵</color>』。",
+     "text_eng": "<b><color=Keyword>Countdown</color> (2)</b>\nWhenever you play an <b><color=Keyword>Enhance</color><color=Keyword>d</color></b> card, summon a <b><i><color=Keyword>Fearless Soldier</color></i></b>.",
+     "text_jpn": "【<color=Keyword>カウントダウン</color>_2】\n自分がカードを【<color=Keyword>エンハンス</color>】でプレイしたとき、『<color=Keyword>勇烈の兵士</color>』1枚を自分の場に出す。",
+     "text_kor": "[<color=Keyword>카운트다운</color> 2]\n내가 [<color=Keyword>증강</color>]으로 카드를 사용했을 때, <color=Keyword>용렬의 병사</color> 1장을 내 전장에 소환.",
+     "text_cht": "【<color=Keyword>倒數</color>_2】\n當自己以【<color=Keyword>爆能強化</color>】使用卡片時，召喚1張『<color=Keyword>勇烈的士兵</color>』到自己的戰場上。"
+    }
+   ],
+   "rarity": 2,
+   "name": "威风的行军"
+  },
+  {
+   "card_id": 10623110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "皇家护卫",
+   "traits": [],
+   "cost": 4,
+   "attack": 2,
+   "life": 1,
+   "source_format": "py_ast",
+   "text": "card 10623110 \"暴烈的参谋\" (Follower, clan=皇家护卫, cost=4, atk=2, life=1, rarity=3):\n    fanfare [enhance(6)]:\n        if ctr:pp_at_play >= 6:\n            select opponent:board<Follower> Choose(1)\n            destroy $selected\n            recover_pp 3\n            add_to_hand 1 #10621110\n        else:\n            select opponent:board<Follower> Choose(1)\n            destroy $selected",
+   "rarity": 3,
+   "name": "暴烈的参谋"
+  },
+  {
+   "card_id": 10623310,
+   "kind": 3,
+   "is_token": false,
+   "clan": "皇家护卫",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 1,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10623310 \"惨烈的天剑\" (Spell, clan=皇家护卫, cost=1, rarity=3):\n    traits: [侵蚀者]\n    on_play [enhance(3)]:\n        if ctr:pp_at_play >= 3:\n            modes Sequence(pick=2):\n                option 1:\n                    draw 1\n                option 2:\n                    deal 3 damage to opponent:board<Follower> Random(1)\n        else:\n            modes Choose(pick=1):\n                option 1:\n                    draw 1\n                option 2:\n                    deal 3 damage to opponent:board<Follower> Random(1)",
+   "rarity": 3,
+   "name": "惨烈的天剑"
+  },
+  {
+   "card_id": 10624110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "皇家护卫",
+   "traits": [],
+   "cost": 6,
+   "attack": 4,
+   "life": 5,
+   "source_format": "py_ast",
+   "text": "card 10624110 \"惨烈的剑王·罗德诺艾尔四世\" (Follower, clan=皇家护卫, cost=6, atk=4, life=5, rarity=4):\n    fanfare [enhance(7), enhance(8)]:\n        if ctr:pp_at_play >= 8:\n            summon 1 #10621110\n            grant_keyword bane to $created\n            summon 1 #10621110\n            grant_keyword drain to $created\n            summon 1 #10621110\n            grant_keyword storm to $created\n        elif ctr:pp_at_play >= 7:\n            summon 1 #10621110\n            grant_keyword bane to $created\n            summon 1 #10621110\n            grant_keyword drain to $created\n        else:\n            summon 1 #10621110\n            grant_keyword bane to $created\n    super_evolve:\n        buff self:board<Follower> other All +1/+1",
+   "rarity": 4,
+   "name": "惨烈的剑王·罗德诺艾尔四世"
+  },
+  {
+   "card_id": 10624120,
+   "kind": 1,
+   "is_token": false,
+   "clan": "皇家护卫",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 2,
+   "attack": 1,
+   "life": 2,
+   "source_format": "py_ast",
+   "text": "card 10624120 \"古旧天剑·伊德梅塔\" (Follower, clan=皇家护卫, cost=2, atk=1, life=2, rarity=4):\n    traits: [侵蚀者]\n    fanfare:\n        add_to_hand 1 #90024320\n    evolve:\n        pay faith(5):\n            grant_counter_ability to faith:\n                on_play on(self:board All where is Enhanced):\n                    buff self:board<Follower> All +1/+1\n\n    faith #10624120 (cost=0):\n        on_play on(self:board All where is Enhanced):\n            gain_faith 1\n        aura:\n            counter faith on $self = 0",
+   "alt_modes": [
+    {
+     "type": "信仰",
+     "type_key": "faith",
+     "cost": 0,
+     "type_chs": "信仰",
+     "type_eng": "Faith",
+     "type_jpn": "信仰",
+     "type_kor": "신앙",
+     "type_cht": "信仰",
+     "text_chs": "信仰值起始为0。\n<hr>自己通过【<color=Keyword>爆能强化</color>】使用卡牌时，信仰值+1。",
+     "text_eng": "This faith's value starts at 0.\n<hr>Whenever you play an <b><color=Keyword>Enhance</color><color=Keyword>d</color></b> card, increase this faith's value by 1.",
+     "text_jpn": "信仰値は0から始まる。\n<hr>自分がカードを【<color=Keyword>エンハンス</color>】でプレイしたとき、信仰値を+1する。",
+     "text_kor": "신앙 수치는 0부터 시작.\n<hr>내가 [<color=Keyword>증강</color>]으로 카드를 사용했을 때, 신앙 수치를 +1.",
+     "text_cht": "信仰值由0開始。\n<hr>當自己以【<color=Keyword>爆能強化</color>】使用卡片時，使信仰值+1。"
+    }
+   ],
+   "rarity": 4,
+   "name": "古旧天剑·伊德梅塔"
+  },
+  {
+   "card_id": 10631110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "巫师",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 1,
+   "attack": 1,
+   "life": 1,
+   "source_format": "py_ast",
+   "text": "card 10631110 \"天晶魔手\" (Follower, clan=巫师, cost=1, atk=1, life=1, rarity=1):\n    traits: [侵蚀者]\n    keywords: [rush]",
+   "keywords": [
+    "Rush"
+   ],
+   "rarity": 1,
+   "name": "天晶魔手"
+  },
+  {
+   "card_id": 10631120,
+   "kind": 1,
+   "is_token": false,
+   "clan": "巫师",
+   "traits": [],
+   "cost": 6,
+   "attack": 2,
+   "life": 2,
+   "source_format": "py_ast",
+   "text": "card 10631120 \"空想的图书管理员\" (Follower, clan=巫师, cost=6, atk=2, life=2, rarity=1):\n    fanfare:\n        summon 1 #10002120\n    super_evolve:\n        grant_keyword rush to self:board<Follower> other All",
+   "rarity": 1,
+   "name": "空想的图书管理员"
+  },
+  {
+   "card_id": 10631310,
+   "kind": 3,
+   "is_token": false,
+   "clan": "巫师",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 2,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10631310 \"天晶授予\" (Spell, clan=巫师, cost=2, rarity=1):\n    traits: [侵蚀者]\n    on_play:\n        summon 2 #10631110",
+   "rarity": 1,
+   "name": "天晶授予"
+  },
+  {
+   "card_id": 10632110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "巫师",
+   "traits": [],
+   "cost": 5,
+   "attack": 3,
+   "life": 4,
+   "source_format": "py_ast",
+   "text": "card 10632110 \"魔境的学生\" (Follower, clan=巫师, cost=5, atk=3, life=4, rarity=2):\n    fanfare:\n        summon 2 #10631110\n    on_enter on(card:#10631110@self:board All):\n        restore 1 life to self:leader",
+   "rarity": 2,
+   "name": "魔境的学生"
+  },
+  {
+   "card_id": 10632120,
+   "kind": 1,
+   "is_token": false,
+   "clan": "巫师",
+   "traits": [],
+   "cost": 3,
+   "attack": 3,
+   "life": 3,
+   "source_format": "py_ast",
+   "text": "card 10632120 \"冒险魔导书\" (Follower, clan=巫师, cost=3, atk=3, life=3, rarity=2):\n    keywords: [rush]\n    fanfare [enhance(6)]:\n        if ctr:pp_at_play >= 6:\n            summon 2 #10632120\n    last_words:\n        spellboost self:hand All by 1",
+   "keywords": [
+    "Rush"
+   ],
+   "rarity": 2,
+   "name": "冒险魔导书"
+  },
+  {
+   "card_id": 10632310,
+   "kind": 3,
+   "is_token": false,
+   "clan": "巫师",
+   "traits": [],
+   "cost": 1,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10632310 \"正常的侵蚀\" (Spell, clan=巫师, cost=1, rarity=2):\n    on_play:\n        select card:#10631110@self:board Choose(1)\n        destroy $selected\n        draw 2",
+   "rarity": 2,
+   "name": "正常的侵蚀"
+  },
+  {
+   "card_id": 10633110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "巫师",
+   "traits": [],
+   "cost": 4,
+   "attack": 3,
+   "life": 4,
+   "source_format": "py_ast",
+   "text": "card 10633110 \"魔醉的教师\" (Follower, clan=巫师, cost=4, atk=3, life=4, rarity=3):\n    fanfare:\n        summon 2 #10631110\n    evolve:\n        buff card:#10631110@self:board All +1/+0",
+   "rarity": 3,
+   "name": "魔醉的教师"
+  },
+  {
+   "card_id": 10633310,
+   "kind": 3,
+   "is_token": false,
+   "clan": "巫师",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 4,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10633310 \"魔恋的天晶\" (Spell, clan=巫师, cost=4, rarity=3):\n    traits: [侵蚀者]\n    on_play [enhance(6)]:\n        if ctr:pp_at_play >= 6:\n            modes Sequence(pick=2):\n                option 1:\n                    summon 1 #10631110\n                    buff $created +1/+0\n                    grant_keyword storm to $created\n                option 2:\n                    summon 2 #10631110\n                    buff $created +1/+0\n        else:\n            modes Choose(pick=1):\n                option 1:\n                    summon 1 #10631110\n                    buff $created +1/+0\n                    grant_keyword storm to $created\n                option 2:\n                    summon 2 #10631110\n                    buff $created +1/+0",
+   "rarity": 3,
+   "name": "魔恋的天晶"
+  },
+  {
+   "card_id": 10634110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "巫师",
+   "traits": [],
+   "cost": 3,
+   "attack": 1,
+   "life": 2,
+   "source_format": "py_ast",
+   "text": "card 10634110 \"魔恋的爱慕·希姆\" (Follower, clan=巫师, cost=3, atk=1, life=2, rarity=4):\n    keywords: [drain]\n    fanfare:\n        summon 2 #10631110\n    super_evolve:\n        gain_crest #10634110\n\n    crest #10634110 (cost=0):\n        strike on(card:#10631110@self:board All):\n            buff $trigger +1/+0",
+   "keywords": [
+    "Drain"
+   ],
+   "alt_modes": [
+    {
+     "type": "纹章",
+     "type_key": "crest",
+     "cost": 0,
+     "type_chs": "纹章",
+     "type_eng": "Crest",
+     "type_jpn": "クレスト",
+     "type_kor": "크레스트",
+     "type_cht": "紋章",
+     "text_chs": "自己的『<color=Keyword>天晶魔手</color>』攻击时，使其+1/+0。",
+     "text_eng": "Whenever an allied <b><i><color=Keyword>Crystalspawn</color></i></b> attacks, give it +1/+0.",
+     "text_jpn": "自分の『<color=Keyword>天晶の魔手</color>』が攻撃するとき、それは+1/+0する。",
+     "text_kor": "내 <color=Keyword>천정의 마수</color>가 공격할 때, 그 추종자는 +1/+0.",
+     "text_cht": "當自己的『<color=Keyword>天晶的魔手</color>』進行攻擊時，使其+1/+0。"
+    }
+   ],
+   "rarity": 4,
+   "name": "魔恋的爱慕·希姆"
+  },
+  {
+   "card_id": 10634120,
+   "kind": 1,
+   "is_token": false,
+   "clan": "巫师",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 10,
+   "attack": 5,
+   "life": 5,
+   "source_format": "py_ast",
+   "text": "card 10634120 \"古旧天晶·卡卢基典瑟拉\" (Follower, clan=巫师, cost=10, atk=5, life=5, rarity=4):\n    traits: [侵蚀者]\n    on_enter zone=Hand on(card:#10631110@self:board All):\n        modify_cost $self by -1\n    fanfare:\n        summon 2 #10631110\n        grant_keyword storm to $created\n    evolve:\n        add_to_hand 1 #90034330\n\n    faith #10634120 (cost=0):\n        on_enter on(card:#10631110@self:board All):\n            gain_faith 1\n        aura:\n            counter faith on $self = 0",
+   "alt_modes": [
+    {
+     "type": "信仰",
+     "type_key": "faith",
+     "cost": 0,
+     "type_chs": "信仰",
+     "type_eng": "Faith",
+     "type_jpn": "信仰",
+     "type_kor": "신앙",
+     "type_cht": "信仰",
+     "text_chs": "信仰值起始为0。\n<hr>自己的『<color=Keyword>天晶魔手</color>』进入战场时，信仰值+1。",
+     "text_eng": "This faith's value starts at 0.\n<hr>Whenever an allied <b><i><color=Keyword>Crystalspawn</color></i></b> enters the field, increase this faith's value by 1.",
+     "text_jpn": "信仰値は0から始まる。\n<hr>自分の『<color=Keyword>天晶の魔手</color>』が場に出たとき、信仰値を+1する。",
+     "text_kor": "신앙 수치는 0부터 시작.\n<hr>내 <color=Keyword>천정의 마수</color>가 전장에 소환되었을 때, 신앙 수치를 +1.",
+     "text_cht": "信仰值由0開始。\n<hr>當自己的『<color=Keyword>天晶的魔手</color>』進入戰場時，使信仰值+1。"
+    }
+   ],
+   "rarity": 4,
+   "name": "古旧天晶·卡卢基典瑟拉"
+  },
+  {
+   "card_id": 10641110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "龙族",
+   "traits": [],
+   "cost": 3,
+   "attack": 2,
+   "life": 3,
+   "source_format": "py_ast",
+   "text": "card 10641110 \"决断的龙人\" (Follower, clan=龙族, cost=3, atk=2, life=3, rarity=1):\n    fanfare:\n        select self:hand Choose(1)\n        move $selected to Cemetery\n    last_words:\n        draw 2",
+   "rarity": 1,
+   "name": "决断的龙人"
+  },
+  {
+   "card_id": 10641120,
+   "kind": 1,
+   "is_token": false,
+   "clan": "龙族",
+   "traits": [],
+   "cost": 2,
+   "attack": 2,
+   "life": 2,
+   "source_format": "py_ast",
+   "text": "card 10641120 \"熟透的海鱼\" (Follower, clan=龙族, cost=2, atk=2, life=2, rarity=1):\n    fanfare [enhance(6)]:\n        if ctr:pp_at_play >= 6:\n            summon 2 #10641120\n    last_words:\n        restore 1 life to self:leader",
+   "rarity": 1,
+   "name": "熟透的海鱼"
+  },
+  {
+   "card_id": 10641310,
+   "kind": 3,
+   "is_token": false,
+   "clan": "龙族",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 4,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10641310 \"天刀授予\" (Spell, clan=龙族, cost=4, rarity=1):\n    traits: [侵蚀者]\n    on_discard on($self) if prop:Cost = 4:\n        add_to_hand 1 #10641310\n        set_cost $created to 2\n    on_play:\n        select self:board<Follower> Choose(1)\n        buff $selected +2/+2",
+   "rarity": 1,
+   "name": "天刀授予"
+  },
+  {
+   "card_id": 10642110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "龙族",
+   "traits": [],
+   "cost": 4,
+   "attack": 4,
+   "life": 5,
+   "source_format": "py_ast",
+   "text": "card 10642110 \"果断的剑圣\" (Follower, clan=龙族, cost=4, atk=4, life=5, rarity=2):\n    keywords: [rush, barrier]\n    fanfare:\n        select self:hand Choose(1)\n        move $selected to Cemetery",
+   "keywords": [
+    "Rush",
+    "Barrier"
+   ],
+   "rarity": 2,
+   "name": "果断的剑圣"
+  },
+  {
+   "card_id": 10642120,
+   "kind": 1,
+   "is_token": false,
+   "clan": "龙族",
+   "traits": [],
+   "cost": 8,
+   "attack": 5,
+   "life": 5,
+   "source_format": "py_ast",
+   "text": "card 10642120 \"尖刺龙\" (Follower, clan=龙族, cost=8, atk=5, life=5, rarity=2):\n    turn_end turn=Self:\n        evolve $self\n    on_evolve on($self):\n        deal 3 damage to opponent:board<Follower> +leader All",
+   "rarity": 2,
+   "name": "尖刺龙"
+  },
+  {
+   "card_id": 10642310,
+   "kind": 3,
+   "is_token": false,
+   "clan": "龙族",
+   "traits": [],
+   "cost": 1,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10642310 \"赤流\" (Spell, clan=龙族, cost=1, rarity=2):\n    on_play:\n        select self:hand Choose(1)\n        move $selected to Cemetery\n        select opponent:board<Follower> Choose(1)\n        destroy $selected",
+   "rarity": 2,
+   "name": "赤流"
+  },
+  {
+   "card_id": 10643110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "龙族",
+   "traits": [],
+   "cost": 6,
+   "attack": 6,
+   "life": 9,
+   "source_format": "py_ast",
+   "text": "card 10643110 \"隔断的龙斗士\" (Follower, clan=龙族, cost=6, atk=6, life=9, rarity=3):\n    keywords: [ward, barrier]\n    fanfare:\n        select self:hand Choose(1)\n        move $selected to Cemetery\n        deal 6 damage to opponent:board<Follower> Random(1)\n    evolve:\n        invoke_ability OnPlay on $self",
+   "keywords": [
+    "Ward",
+    "Barrier"
+   ],
+   "rarity": 3,
+   "name": "隔断的龙斗士"
+  },
+  {
+   "card_id": 10643310,
+   "kind": 3,
+   "is_token": false,
+   "clan": "龙族",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 7,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10643310 \"断头的天刀\" (Spell, clan=龙族, cost=7, rarity=3):\n    traits: [侵蚀者]\n    on_discard on($self):\n        if prop:Cost = 7:\n            add_to_hand 1 #10643310\n            set_cost $created to 5\n        if prop:Cost = 5:\n            add_to_hand 1 #10643310\n            set_cost $created to 3\n    on_play:\n        deal prop:Cost damage to opponent:board<Follower> All",
+   "rarity": 3,
+   "name": "断头的天刀"
+  },
+  {
+   "card_id": 10644110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "龙族",
+   "traits": [],
+   "cost": 7,
+   "attack": 5,
+   "life": 4,
+   "source_format": "py_ast",
+   "text": "card 10644110 \"断头的斩姬·相枛津\" (Follower, clan=龙族, cost=7, atk=5, life=4, rarity=4):\n    keywords: [storm, bane, aura]\n    fanfare:\n        select self:hand Choose(1)\n        move $selected to Cemetery\n        add_to_hand 2 #10642310",
+   "keywords": [
+    "Storm",
+    "Bane",
+    "Aura"
+   ],
+   "rarity": 4,
+   "name": "断头的斩姬·相枛津"
+  },
+  {
+   "card_id": 10644120,
+   "kind": 1,
+   "is_token": false,
+   "clan": "龙族",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 2,
+   "attack": 0,
+   "life": 2,
+   "source_format": "py_ast",
+   "text": "card 10644120 \"古旧天刀·波菈莱\" (Follower, clan=龙族, cost=2, atk=0, life=2, rarity=4):\n    traits: [侵蚀者]\n    keywords: [bane]\n    on_discard on($self):\n        summon 1 #10644120\n    evolve if not is SuperEvolved:\n        if not is SuperEvolved:\n            add_to_hand 1 #90044330\n    super_evolve:\n        add_to_hand 3 #90044330",
+   "keywords": [
+    "Bane"
+   ],
+   "rarity": 4,
+   "name": "古旧天刀·波菈莱"
+  },
+  {
+   "card_id": 10651110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "梦魇",
+   "traits": [],
+   "cost": 2,
+   "attack": 2,
+   "life": 2,
+   "source_format": "py_ast",
+   "text": "card 10651110 \"渴望的恶魔\" (Follower, clan=梦魇, cost=2, atk=2, life=2, rarity=1):\n    last_words:\n        draw 1\n        deal 1 damage to self:leader",
+   "rarity": 1,
+   "name": "渴望的恶魔"
+  },
+  {
+   "card_id": 10651120,
+   "kind": 1,
+   "is_token": false,
+   "clan": "梦魇",
+   "traits": [],
+   "cost": 3,
+   "attack": 3,
+   "life": 2,
+   "source_format": "py_ast",
+   "text": "card 10651120 \"逃避幽灵者\" (Follower, clan=梦魇, cost=3, atk=3, life=2, rarity=1):\n    keywords: [rush]\n    last_words:\n        add_to_hand 1 #90051130",
+   "keywords": [
+    "Rush"
+   ],
+   "rarity": 1,
+   "name": "逃避幽灵者"
+  },
+  {
+   "card_id": 10651310,
+   "kind": 3,
+   "is_token": false,
+   "clan": "梦魇",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 3,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10651310 \"天眼授予\" (Spell, clan=梦魇, cost=3, rarity=1):\n    traits: [侵蚀者]\n    on_play:\n        draw 2\n        pay shadow(4):\n            restore 2 life to self:leader",
+   "rarity": 1,
+   "name": "天眼授予"
+  },
+  {
+   "card_id": 10652110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "梦魇",
+   "traits": [],
+   "cost": 3,
+   "attack": 3,
+   "life": 3,
+   "source_format": "py_ast",
+   "text": "card 10652110 \"渴欲的唤灵师\" (Follower, clan=梦魇, cost=3, atk=3, life=3, rarity=2):\n    keywords: [ward]\n    fanfare [enhance(8)]:\n        if ctr:pp_at_play >= 8:\n            reanimate(9) +departed",
+   "keywords": [
+    "Ward"
+   ],
+   "rarity": 2,
+   "name": "渴欲的唤灵师"
+  },
+  {
+   "card_id": 10652120,
+   "kind": 1,
+   "is_token": false,
+   "clan": "梦魇",
+   "traits": [],
+   "cost": 4,
+   "attack": 4,
+   "life": 5,
+   "source_format": "py_ast",
+   "text": "card 10652120 \"失恋恶魔\" (Follower, clan=梦魇, cost=4, atk=4, life=5, rarity=2):\n    fanfare [enhance(7)]:\n        if ctr:pp_at_play >= 7:\n            grant_keyword storm to $self\n    evolve:\n        select opponent:board<Follower> Choose(1)\n        deal 4 damage to $selected",
+   "rarity": 2,
+   "name": "失恋恶魔"
+  },
+  {
+   "card_id": 10652310,
+   "kind": 3,
+   "is_token": false,
+   "clan": "梦魇",
+   "traits": [],
+   "cost": 7,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10652310 \"“最强”的诱惑\" (Spell, clan=梦魇, cost=7, rarity=2):\n    on_play:\n        select opponent:board<Follower> Choose(1)\n        banish $selected\n        spawn_exact_copy 1 of $selected to Board",
+   "rarity": 2,
+   "name": "“最强”的诱惑"
+  },
+  {
+   "card_id": 10653110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "梦魇",
+   "traits": [],
+   "cost": 5,
+   "attack": 3,
+   "life": 3,
+   "source_format": "py_ast",
+   "text": "card 10653110 \"渴命的破坏者\" (Follower, clan=梦魇, cost=5, atk=3, life=3, rarity=3):\n    fanfare:\n        select self:board<Follower> other Choose(1)\n        if is selected:\n            destroy $selected\n            evolve $self\n    on_evolve on($self):\n        summon 1 #90051120\n        evolve $created",
+   "rarity": 3,
+   "name": "渴命的破坏者"
+  },
+  {
+   "card_id": 10653310,
+   "kind": 3,
+   "is_token": false,
+   "clan": "梦魇",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 3,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10653310 \"枯渴的天眼\" (Spell, clan=梦魇, cost=3, rarity=3):\n    traits: [侵蚀者]\n    on_play:\n        modes Choose(pick=1):\n            option 1:\n                recover_ep 1\n            option 2:\n                deal 2 damage to opponent:board<Follower> All",
+   "rarity": 3,
+   "name": "枯渴的天眼"
+  },
+  {
+   "card_id": 10654110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "梦魇",
+   "traits": [],
+   "cost": 9,
+   "attack": 10,
+   "life": 10,
+   "source_format": "py_ast",
+   "text": "card 10654110 \"枯渴的魔神·阿尔弭斯\" (Follower, clan=梦魇, cost=9, atk=10, life=10, rarity=4):\n    keywords: [aura, cannot_destroy]\n    clash:\n        destroy $opposing\n    super_evolve:\n        grant_keyword max_attacks_per_turn(3) to $self",
+   "keywords": [
+    "Aura",
+    "Cannot_Destroy"
+   ],
+   "rarity": 4,
+   "name": "枯渴的魔神·阿尔弭斯"
+  },
+  {
+   "card_id": 10654120,
+   "kind": 1,
+   "is_token": false,
+   "clan": "梦魇",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 4,
+   "attack": 3,
+   "life": 3,
+   "source_format": "py_ast",
+   "text": "card 10654120 \"古旧天眼·比芭提\" (Follower, clan=梦魇, cost=4, atk=3, life=3, rarity=4):\n    traits: [侵蚀者]\n    fanfare [necromancy(4)]:\n        evolve $self\n    on_evolve on($self):\n        add_to_hand 1 #90054330",
+   "rarity": 4,
+   "name": "古旧天眼·比芭提"
+  },
+  {
+   "card_id": 10661110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "主教",
+   "traits": [],
+   "cost": 5,
+   "attack": 4,
+   "life": 5,
+   "source_format": "py_ast",
+   "text": "card 10661110 \"崇奉的懦者\" (Follower, clan=主教, cost=5, atk=4, life=5, rarity=1):\n    keywords: [bane, ward]\n    on_enter on($self):\n        restore 2 life to self:leader\n\n    crystallize #10661110 (cost=2):\n        countdown(3)\n        last_words:\n            summon 1 #10661110",
+   "keywords": [
+    "Bane",
+    "Ward"
+   ],
+   "alt_modes": [
+    {
+     "type": "结晶",
+     "type_key": "crystallize",
+     "cost": 2,
+     "type_chs": "结晶",
+     "type_eng": "Crystallize",
+     "type_jpn": "結晶",
+     "type_kor": "결정화",
+     "type_cht": "結晶",
+     "text_chs": "【<color=Keyword>吟唱</color>_3】\n【<color=Keyword>谢幕曲</color>】召唤1个『<color=Keyword>崇奉的懦者</color>』。",
+     "text_eng": "<b><color=Keyword>Countdown</color> (3)</b>\n<b><color=Keyword>Last Words</color></b>: Summon a <b><i><color=Keyword>Prostrating Coward</color></i></b>.",
+     "text_jpn": "【<color=Keyword>カウントダウン</color>_3】\n【<color=Keyword>ラストワード</color>】『<color=Keyword>崇奉の怯者</color>』1枚を自分の場に出す。",
+     "text_kor": "[<color=Keyword>카운트다운</color> 3]\n[<color=Keyword>유언</color>] <color=Keyword>숭봉의 겁보</color> 1장을 내 전장에 소환.",
+     "text_cht": "【<color=Keyword>倒數</color>_3】\n【<color=Keyword>謝幕曲</color>】召喚1張『<color=Keyword>崇奉的怯懦者</color>』到自己的戰場上。"
+    }
+   ],
+   "rarity": 1,
+   "name": "崇奉的懦者"
+  },
+  {
+   "card_id": 10661210,
+   "kind": 2,
+   "is_token": false,
+   "clan": "主教",
+   "traits": [],
+   "cost": 2,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10661210 \"污浊的圣水\" (Amulet, clan=主教, cost=2, rarity=1):\n    countdown(3)\n    last_words:\n        draw 1\n        destroy opponent:board<Follower> Random(1)\n    engage [engage(1)]:\n        advance_countdown $self by 1",
+   "rarity": 1,
+   "name": "污浊的圣水"
+  },
+  {
+   "card_id": 10661310,
+   "kind": 3,
+   "is_token": false,
+   "clan": "主教",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 3,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10661310 \"天书授予\" (Spell, clan=主教, cost=3, rarity=1):\n    traits: [侵蚀者]\n    on_play:\n        tutor self:deck<Amulet> Random(2)",
+   "rarity": 1,
+   "name": "天书授予"
+  },
+  {
+   "card_id": 10662110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "主教",
+   "traits": [],
+   "cost": 4,
+   "attack": 5,
+   "life": 3,
+   "source_format": "py_ast",
+   "text": "card 10662110 \"崇敬的涂描者\" (Follower, clan=主教, cost=4, atk=5, life=3, rarity=2):\n    keywords: [rush, bane]\n\n    crystallize #10662110 (cost=1):\n        countdown(3)\n        last_words:\n            summon 1 #10662110",
+   "keywords": [
+    "Rush",
+    "Bane"
+   ],
+   "alt_modes": [
+    {
+     "type": "结晶",
+     "type_key": "crystallize",
+     "cost": 1,
+     "type_chs": "结晶",
+     "type_eng": "Crystallize",
+     "type_jpn": "結晶",
+     "type_kor": "결정화",
+     "type_cht": "結晶",
+     "text_chs": "【<color=Keyword>吟唱</color>_3】\n【<color=Keyword>谢幕曲</color>】召唤1个『<color=Keyword>崇敬的涂描者</color>』。",
+     "text_eng": "<b><color=Keyword>Countdown</color> (3)</b>\n<b><color=Keyword>Last Words</color></b>: Summon a <b><i><color=Keyword>Venerating Dyer</color></i></b>.",
+     "text_jpn": "【<color=Keyword>カウントダウン</color>_3】\n【<color=Keyword>ラストワード</color>】『<color=Keyword>崇敬の塗布者</color>』1枚を自分の場に出す。",
+     "text_kor": "[<color=Keyword>카운트다운</color> 3]\n[<color=Keyword>유언</color>] <color=Keyword>숭경의 도포자</color> 1장을 내 전장에 소환.",
+     "text_cht": "【<color=Keyword>倒數</color>_3】\n【<color=Keyword>謝幕曲</color>】召喚1張『<color=Keyword>崇敬的塗抹者</color>』到自己的戰場上。"
+    }
+   ],
+   "rarity": 2,
+   "name": "崇敬的涂描者"
+  },
+  {
+   "card_id": 10662120,
+   "kind": 1,
+   "is_token": false,
+   "clan": "主教",
+   "traits": [],
+   "cost": 6,
+   "attack": 5,
+   "life": 5,
+   "source_format": "py_ast",
+   "text": "card 10662120 \"飞马骑手\" (Follower, clan=主教, cost=6, atk=5, life=5, rarity=2):\n    fanfare:\n        summon 1 #90061110\n    evolve:\n        invoke_ability OnPlay on $self",
+   "rarity": 2,
+   "name": "飞马骑手"
+  },
+  {
+   "card_id": 10662210,
+   "kind": 2,
+   "is_token": false,
+   "clan": "主教",
+   "traits": [],
+   "cost": 2,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10662210 \"救赎的圣典\" (Amulet, clan=主教, cost=2, rarity=2):\n    countdown(4)\n    last_words:\n        draw 2\n        deal 2 damage to opponent:board<Follower> All\n        restore 2 life to self:leader",
+   "rarity": 2,
+   "name": "救赎的圣典"
+  },
+  {
+   "card_id": 10663110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "主教",
+   "traits": [],
+   "cost": 6,
+   "attack": 2,
+   "life": 4,
+   "source_format": "py_ast",
+   "text": "card 10663110 \"崇拜的圣骑士\" (Follower, clan=主教, cost=6, atk=2, life=4, rarity=3):\n    keywords: [bane, aura]\n    fanfare:\n        summon 1 #10663110\n    evolve:\n        select opponent:board<Follower> Choose(1)\n        destroy $selected\n\n    crystallize #10663110 (cost=1):\n        countdown(3)\n        last_words:\n            summon 1 #10663110",
+   "keywords": [
+    "Bane",
+    "Aura"
+   ],
+   "alt_modes": [
+    {
+     "type": "结晶",
+     "type_key": "crystallize",
+     "cost": 1,
+     "type_chs": "结晶",
+     "type_eng": "Crystallize",
+     "type_jpn": "結晶",
+     "type_kor": "결정화",
+     "type_cht": "結晶",
+     "text_chs": "【<color=Keyword>吟唱</color>_3】\n【<color=Keyword>谢幕曲</color>】召唤1个『<color=Keyword>崇拜的圣骑士</color>』。",
+     "text_eng": "<b><color=Keyword>Countdown</color> (3)</b>\n<b><color=Keyword>Last Words</color></b>: Summon a <b><i><color=Keyword>Worshipful Crusader</color></i></b>.",
+     "text_jpn": "【<color=Keyword>カウントダウン</color>_3】\n【<color=Keyword>ラストワード</color>】『<color=Keyword>崇拝の聖騎士</color>』1枚を自分の場に出す。",
+     "text_kor": "[<color=Keyword>카운트다운</color> 3]\n[<color=Keyword>유언</color>] <color=Keyword>숭배의 성기사</color> 1장을 내 전장에 소환.",
+     "text_cht": "【<color=Keyword>倒數</color>_3】\n【<color=Keyword>謝幕曲</color>】召喚1張『<color=Keyword>崇拜的聖騎士</color>』到自己的戰場上。"
+    }
+   ],
+   "rarity": 3,
+   "name": "崇拜的圣骑士"
+  },
+  {
+   "card_id": 10663210,
+   "kind": 2,
+   "is_token": false,
+   "clan": "主教",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 4,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10663210 \"崇高的天书\" (Amulet, clan=主教, cost=4, rarity=3):\n    traits: [侵蚀者]\n    fanfare:\n        select any:board other Choose(1) -> $t\n        if count(self:board<Amulet> All where same as $t) > 0:\n            destroy $t\n            recover_pp 2\n        else:\n            destroy $t\n    countdown(2)\n    last_words:\n        spawn_copy 1 of self:cemetery<Amulet> history=DestroyedThisMatch Random(1) where (is HasLastWords and prop:BaseCost <= 2) to Board",
+   "rarity": 3,
+   "name": "崇高的天书"
+  },
+  {
+   "card_id": 10664110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "主教",
+   "traits": [],
+   "cost": 4,
+   "attack": 3,
+   "life": 3,
+   "source_format": "py_ast",
+   "text": "card 10664110 \"崇高的憎恶·康蒂玛\" (Follower, clan=主教, cost=4, atk=3, life=3, rarity=4):\n    fanfare:\n        spawn_copy 1 of self:cemetery<Amulet> history=DestroyedThisMatch distinct Random(2) where (is HasLastWords and prop:BaseCost <= 2) to Board\n    super_evolve:\n        select any:board other Choose(1) -> $t\n        if count(self:board<Amulet> All where same as $t) > 0:\n            destroy $t\n            deal 3 damage to opponent:board<Follower> All\n        else:\n            destroy $t",
+   "rarity": 4,
+   "name": "崇高的憎恶·康蒂玛"
+  },
+  {
+   "card_id": 10664120,
+   "kind": 1,
+   "is_token": false,
+   "clan": "主教",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 9,
+   "attack": 9,
+   "life": 9,
+   "source_format": "py_ast",
+   "text": "card 10664120 \"古旧天书·莲妥丝\" (Follower, clan=主教, cost=9, atk=9, life=9, rarity=4):\n    traits: [侵蚀者]\n    keywords: [ward]\n    fanfare:\n        select any:board other Choose(3)\n        destroy $selected\n    turn_end turn=Self:\n        pay faith(10):\n            add_to_hand 1 #90064320\n\n    faith #10664120 (cost=0):\n        on_destroy on(self:board<Amulet> All):\n            gain_faith 1\n        aura:\n            counter faith on $self = 0",
+   "keywords": [
+    "Ward"
+   ],
+   "alt_modes": [
+    {
+     "type": "信仰",
+     "type_key": "faith",
+     "cost": 0,
+     "type_chs": "信仰",
+     "type_eng": "Faith",
+     "type_jpn": "信仰",
+     "type_kor": "신앙",
+     "type_cht": "信仰",
+     "text_chs": "信仰值起始为0。\n<hr>自己的护符被破坏时，信仰值+1。",
+     "text_eng": "This faith's value starts at 0.\n<hr>Whenever an allied amulet is destroyed, increase this faith's value by 1.",
+     "text_jpn": "信仰値は0から始まる。\n<hr>自分のアミュレットが破壊されたとき、信仰値を+1する。",
+     "text_kor": "신앙 수치는 0부터 시작.\n<hr>내 마법진이 파괴되었을 때, 신앙 수치를 +1.",
+     "text_cht": "信仰值由0開始。\n<hr>當自己的護符卡被破壞時，使信仰值+1。"
+    }
+   ],
+   "rarity": 4,
+   "name": "古旧天书·莲妥丝"
+  },
+  {
+   "card_id": 10671110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "超越者",
+   "traits": [],
+   "cost": 6,
+   "attack": 1,
+   "life": 3,
+   "source_format": "py_ast",
+   "text": "card 10671110 \"低劣的玩具\" (Follower, clan=超越者, cost=6, atk=1, life=3, rarity=1):\n    keywords: [ward]\n    fanfare:\n        draw 3\n\n    accelerate #10671110 (cost=2):\n        on_play:\n            summon 1 #10671110",
+   "keywords": [
+    "Ward"
+   ],
+   "alt_modes": [
+    {
+     "type": "激奏",
+     "type_key": "accelerate",
+     "cost": 2,
+     "type_chs": "激奏",
+     "type_eng": "Accelerate",
+     "type_jpn": "アクセラレート",
+     "type_kor": "가속화",
+     "type_cht": "激奏",
+     "text_chs": "召唤1个『<color=Keyword>低劣的玩具</color>』。",
+     "text_eng": "Summon a <b><i><color=Keyword>Shoddy Plaything</color></i></b>.",
+     "text_jpn": "『<color=Keyword>低劣の玩具</color>』1枚を自分の場に出す。",
+     "text_kor": "<color=Keyword>저열의 완구</color> 1장을 내 전장에 소환.",
+     "text_cht": "召喚1張『<color=Keyword>粗劣的玩具</color>』到自己的戰場上。"
+    }
+   ],
+   "rarity": 1,
+   "name": "低劣的玩具"
+  },
+  {
+   "card_id": 10671120,
+   "kind": 1,
+   "is_token": false,
+   "clan": "超越者",
+   "traits": [],
+   "cost": 6,
+   "attack": 1,
+   "life": 1,
+   "source_format": "py_ast",
+   "text": "card 10671120 \"聪明的创造者\" (Follower, clan=超越者, cost=6, atk=1, life=1, rarity=1):\n    fanfare:\n        summon 1 #90073110\n        grant_keyword bane to $created\n        grant_keyword ward to $created",
+   "rarity": 1,
+   "name": "聪明的创造者"
+  },
+  {
+   "card_id": 10671310,
+   "kind": 3,
+   "is_token": false,
+   "clan": "超越者",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 2,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10671310 \"天斧授予\" (Spell, clan=超越者, cost=2, rarity=1):\n    traits: [侵蚀者]\n    on_play:\n        select opponent:board<Follower> Choose(1)\n        deal 4 damage to $selected\n        if count(self:board<Follower> All where prop:BaseCost >= 5) >= 1:\n            draw 1",
+   "rarity": 1,
+   "name": "天斧授予"
+  },
+  {
+   "card_id": 10672110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "超越者",
+   "traits": [],
+   "cost": 5,
+   "attack": 2,
+   "life": 1,
+   "source_format": "py_ast",
+   "text": "card 10672110 \"拙劣的人偶\" (Follower, clan=超越者, cost=5, atk=2, life=1, rarity=2):\n    fanfare:\n        summon 1 #10672110\n        evolve $created\n        evolve $self\n\n    accelerate #10672110 (cost=3):\n        on_play:\n            summon 2 #10672110",
+   "alt_modes": [
+    {
+     "type": "激奏",
+     "type_key": "accelerate",
+     "cost": 3,
+     "type_chs": "激奏",
+     "type_eng": "Accelerate",
+     "type_jpn": "アクセラレート",
+     "type_kor": "가속화",
+     "type_cht": "激奏",
+     "text_chs": "召唤2个『<color=Keyword>拙劣的人偶</color>』。",
+     "text_eng": "Summon 2 copies of <b><i><color=Keyword>Substandard Puppet</color></i></b>.",
+     "text_jpn": "『<color=Keyword>拙劣の人形</color>』2枚を自分の場に出す。",
+     "text_kor": "<color=Keyword>졸렬의 인형</color> 2장을 내 전장에 소환.",
+     "text_cht": "召喚2張『<color=Keyword>拙劣的人偶</color>』到自己的戰場上。"
+    }
+   ],
+   "rarity": 2,
+   "name": "拙劣的人偶"
+  },
+  {
+   "card_id": 10672120,
+   "kind": 1,
+   "is_token": false,
+   "clan": "超越者",
+   "traits": [],
+   "cost": 4,
+   "attack": 1,
+   "life": 1,
+   "source_format": "py_ast",
+   "text": "card 10672120 \"胆小鬼先锋\" (Follower, clan=超越者, cost=4, atk=1, life=1, rarity=2):\n    keywords: [ambush]\n    fanfare:\n        select opponent:board<Follower> Choose(1) where prop:Life <= 3\n        banish $selected",
+   "keywords": [
+    "Ambush"
+   ],
+   "rarity": 2,
+   "name": "胆小鬼先锋"
+  },
+  {
+   "card_id": 10672310,
+   "kind": 3,
+   "is_token": false,
+   "clan": "超越者",
+   "traits": [],
+   "cost": 6,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10672310 \"平庸的制图\" (Spell, clan=超越者, cost=6, rarity=2):\n    on_play:\n        summon 1 #10673110\n        buff $created +0/+1\n        summon 1 #10671110\n        buff $created +0/+1\n        summon 1 #10672110\n        buff $created +0/+1",
+   "rarity": 2,
+   "name": "平庸的制图"
+  },
+  {
+   "card_id": 10673110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "超越者",
+   "traits": [],
+   "cost": 8,
+   "attack": 3,
+   "life": 4,
+   "source_format": "py_ast",
+   "text": "card 10673110 \"愚劣的兵器\" (Follower, clan=超越者, cost=8, atk=3, life=4, rarity=3):\n    fanfare:\n        summon 2 #10673110\n    turn_end turn=Self:\n        deal 3 damage to opponent:board<Follower> All split\n    evolve:\n        deal 3 damage to opponent:board<Follower> All split\n\n    accelerate #10673110 (cost=4):\n        on_play:\n            summon 1 #10673110",
+   "alt_modes": [
+    {
+     "type": "激奏",
+     "type_key": "accelerate",
+     "cost": 4,
+     "type_chs": "激奏",
+     "type_eng": "Accelerate",
+     "type_jpn": "アクセラレート",
+     "type_kor": "가속화",
+     "type_cht": "激奏",
+     "text_chs": "召唤1个『<color=Keyword>愚劣的兵器</color>』。",
+     "text_eng": "Summon a <b><i><color=Keyword>Ludicrous Ordnance</color></i></b>.",
+     "text_jpn": "『<color=Keyword>愚劣の兵器</color>』1枚を自分の場に出す。",
+     "text_kor": "<color=Keyword>우열의 병기</color> 1장을 내 전장에 소환.",
+     "text_cht": "召喚1張『<color=Keyword>愚劣的兵器</color>』到自己的戰場上。"
+    }
+   ],
+   "rarity": 3,
+   "name": "愚劣的兵器"
+  },
+  {
+   "card_id": 10673310,
+   "kind": 3,
+   "is_token": false,
+   "clan": "超越者",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 3,
+   "attack": 0,
+   "life": 0,
+   "source_format": "py_ast",
+   "text": "card 10673310 \"恶劣的天斧\" (Spell, clan=超越者, cost=3, rarity=3):\n    traits: [侵蚀者]\n    on_enter zone=Hand on(self:board<Follower> All where prop:BaseCost >= 5):\n        modify_cost $self by -1 [dur=ThisTurn]\n    on_play:\n        evolve self:board<Follower> Random(1) where (not is Evolved and prop:BaseCost >= 5)\n        deal 6 damage to opponent:board<Follower> Random(1)",
+   "rarity": 3,
+   "name": "恶劣的天斧"
+  },
+  {
+   "card_id": 10674110,
+   "kind": 1,
+   "is_token": false,
+   "clan": "超越者",
+   "traits": [],
+   "cost": 7,
+   "attack": 6,
+   "life": 6,
+   "source_format": "py_ast",
+   "text": "card 10674110 \"恶劣的纯心·卡密希拉\" (Follower, clan=超越者, cost=7, atk=6, life=6, rarity=4):\n    fanfare:\n        summon 1 #10671110\n        summon 1 #10672110\n    on_enter on(self:board<Follower> other All where prop:BaseCost >= 5):\n        evolve $trigger\n    super_evolve:\n        deal count(self:board<Follower> All where prop:BaseCost >= 5) damage to opponent:leader",
+   "rarity": 4,
+   "name": "恶劣的纯心·卡密希拉"
+  },
+  {
+   "card_id": 10674120,
+   "kind": 1,
+   "is_token": false,
+   "clan": "超越者",
+   "traits": [
+    "侵蚀者"
+   ],
+   "cost": 2,
+   "attack": 2,
+   "life": 1,
+   "source_format": "py_ast",
+   "text": "card 10674120 \"古旧天斧·尤泽塔\" (Follower, clan=超越者, cost=2, atk=2, life=1, rarity=4):\n    traits: [侵蚀者]\n    keywords: [rush]\n    fanfare if count(self:board<Follower> All where prop:BaseCost >= 5) >= 1:\n        add_to_hand 1 #90074320",
+   "keywords": [
+    "Rush"
+   ],
+   "rarity": 4,
+   "name": "古旧天斧·尤泽塔"
+  }
+ ],
+ "named_decks": [],
+ "counters": []
+}

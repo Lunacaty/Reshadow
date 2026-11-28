@@ -92,15 +92,21 @@ public sealed class NetEntityDto
     public int CardId { get; set; }
     public string Kind { get; set; } = "";
     public int Cost { get; set; }
+    public int? AccelerateCost { get; set; }
+    public int? EffectiveHandCost { get; set; }
     public int Attack { get; set; }
     public int Life { get; set; }
     public int MaxLife { get; set; }
     public bool IsEvolved { get; set; }
     public bool IsSuperEvolved { get; set; }
     public bool IsSilenced { get; set; }
+    public bool IsManeuvering { get; set; }
+    public string ClanOverride { get; set; }
+    public bool LastWordsRemoved { get; set; }
     public bool IsRevealed { get; set; }
     public bool IsHidden { get; set; }
     public int EnteredTurn { get; set; }
+    public long BoardEntryOrder { get; set; }
     public int AttacksThisTurn { get; set; }
     public bool AttackedThisTurn { get; set; }
     public bool EngagedThisTurn { get; set; }
@@ -115,6 +121,7 @@ public sealed class NetEntityDto
 
 public sealed class NetPlayerDto
 {
+    public int ExtraTurnsStarted { get; set; }
     public int PlayerId { get; set; }
     public int DeckCount { get; set; }
     public int CemeteryCount { get; set; }

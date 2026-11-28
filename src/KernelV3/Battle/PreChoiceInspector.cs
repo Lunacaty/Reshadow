@@ -33,9 +33,11 @@ public static class PreChoiceInspector
         BattleState state,
         RuntimeEntity card,
         PlayerActionKind kind,
-        IReadOnlyList<IReadOnlyList<int>> answers)
+        IReadOnlyList<IReadOnlyList<int>> answers,
+        (int Cost, int EnhanceTier)? quotedPlayCost = null)
     {
         if (state == null || card?.Def?.Abilities == null) return new Result();
+        answers ??= Array.Empty<IReadOnlyList<int>>();
 
         // 模拟出牌 / 进化**那一刻**的上下文，否则条件分支一律判错：
         //   · PlayCard：pp_at_play 尚未写入、combo 尚未 +1
@@ -49,6 +51,7 @@ public static class PreChoiceInspector
         int savedPpAtPlay = state.ReadCounter(card.PlayerId, ppAtPlayKey);
         int savedCombo = state.ReadCounter(card.PlayerId, comboKey);
         bool savedEv = card.IsEvolved, savedSep = card.IsSuperEvolved;
+        var savedForm = (card.Def, card.Cost, card.PlayedWithEnhance);
 
         // 192 号文档 问题 4：进化加成与 evolve_count 也必须在预扫时模拟。
         //
@@ -62,33 +65,9 @@ public static class PreChoiceInspector
 
         try
         {
-            if (kind == PlayerActionKind.PlayCard)
+            if (kind is PlayerActionKind.Evolve or PlayerActionKind.SuperEvolve)
             {
-                // 与 TurnRunner.PlayCard 保持同一真相：被封印爆能时 pp_at_play 写 0，
-                // 否则预扫会把爆能分支当成可走，弹出根本不该出现的选目标框。
-                // 加上后手已激活待消耗的 BonusPp，统一可用能量口径（178 号文档 1.1）
-                int ppNow = state.ReadCounter(card.PlayerId, ppKey) + state.Players[card.PlayerId].BonusPp;
-                bool suppressed = state.HasEffectiveKeyword(
-                    card, state.Schema.Keyword("suppress_enhance"));
-                int synthetic = suppressed ? 0 : ppNow;
-                state.WriteCounter(card.PlayerId, ppAtPlayKey, synthetic);
-                state.WriteCounter(card.PlayerId, comboKey, savedCombo + 1);
-            }
-            else if (kind == PlayerActionKind.Evolve)
-            {
-                card.IsEvolved = true;
-                card.Attack += state.Rules.EvolveBonusAttack;
-                card.Life += state.Rules.EvolveBonusLife;
-                card.MaxLife += state.Rules.EvolveBonusLife;
-                state.WriteCounter(card.PlayerId, evoCountKey, savedEvoCount + 1);
-            }
-            else if (kind == PlayerActionKind.SuperEvolve)
-            {
-                card.IsEvolved = true;
-                card.IsSuperEvolved = true;
-                card.Attack += state.Rules.SuperEvolveBonusAttack;
-                card.Life += state.Rules.SuperEvolveBonusLife;
-                card.MaxLife += state.Rules.SuperEvolveBonusLife;
+                card.ApplyEvolution(state.Rules, kind == PlayerActionKind.SuperEvolve);
                 state.WriteCounter(card.PlayerId, evoCountKey, savedEvoCount + 1);
             }
 
@@ -101,38 +80,30 @@ public static class PreChoiceInspector
             var defToScan = card.Def;
             if (kind == PlayerActionKind.PlayCard && defToScan != null)
             {
+                var turns = new TurnRunner(state, state.Schema);
+                var quote = quotedPlayCost ?? turns.PlayCost(card.PlayerId, card);
                 // 必须包含后手已激活的 BonusPp，否则用额外能量点凑够本体费用时
                 // 仍会误切进激奏/结晶预扫（179 号文档 P0-3-1）。
-                // bodyCost 用运行期实际费用 card.Cost 而非印刷 BaseCost ——
-                // 被减费过的手牌必须与 TurnRunner.PlayCard 的 "int pay = card.Cost" 同口径。
                 int ppNow = state.ReadCounter(card.PlayerId, ppKey)
                             + state.Players[card.PlayerId].BonusPp;
-                int bodyCost = card.Cost;
-                bool boardFull = state.Players[card.PlayerId].Board.Count
-                                 (x => x?.Def != null
-                                    && (x.Def.Kind == Ast.CardKind.Follower
-                                        || x.Def.Kind == Ast.CardKind.Amulet))
-                                 >= state.Rules.MaxBoardSize;
-
-                bool bodyPlayable = ppNow >= bodyCost
-                    && !(boardFull
-                         && (defToScan.Kind == Ast.CardKind.Follower
-                             || defToScan.Kind == Ast.CardKind.Amulet));
-
-                if (!bodyPlayable)
+                bool boardFull = state.Players[card.PlayerId].Board.Count >= state.Rules.MaxBoardSize;
+                var alternative = turns.SelectAlternatePlayForm(card, ppNow, quote.Cost, boardFull);
+                if (turns.IsPlayFormSuppressed(card.PlayerId, (alternative ?? defToScan).Kind)) return new Result { Consumed = 0 };
+                if (alternative != null)
                 {
-                    if (defToScan.AccelerateDef != null
-                        && ppNow >= defToScan.AccelerateDef.BaseCost)
-                        defToScan = defToScan.AccelerateDef;
-                    else if (defToScan.CrystallizeDef != null
-                             && ppNow >= defToScan.CrystallizeDef.BaseCost && !boardFull)
-                        defToScan = defToScan.CrystallizeDef;
+                    defToScan = card.Def = alternative;
+                    card.Cost = alternative.BaseCost;
+                    card.PlayedWithEnhance = false;
+                    scope.Source = EntityRef.From(card);
                 }
+                int ppAtPlay = alternative == null ? quote.EnhanceTier : ppNow;
+                state.WriteCounter(card.PlayerId, ppAtPlayKey, ppAtPlay);
+                state.WriteCounter(card.PlayerId, comboKey, savedCombo + 1);
             }
 
             foreach (var ab in defToScan.Abilities)
             {
-                if (ab?.Trigger == null || ab.Body == null) continue;
+                if (ab?.Trigger == null || ab.Body == null || card.IsAbilityLost(ab)) continue;
 
                 // 只认**自身能力**：SubjectFilter 非空的是旁观监听
                 // （「每当你打出战利品卡时…」的 Trigger.Event 也是 OnPlay），
@@ -152,6 +123,8 @@ public static class PreChoiceInspector
                     _ => ab.Trigger.Event == CoreEvent.OnPlay,
                 };
                 if (!trigMatch) continue;
+                if (kind == PlayerActionKind.PlayCard && ab.Trigger.IsFanfare
+                    && state.IsFanfareSuppressed(card, defToScan.Kind)) continue;
 
                 // 能力级条件也要用同一个作用域 —— 它可能引用 $selected / $chooseK。
                 if (!EvalCond(state, card, ab.Condition, scope)) continue;
@@ -174,6 +147,7 @@ public static class PreChoiceInspector
         }
         finally
         {
+            (card.Def, card.Cost, card.PlayedWithEnhance) = savedForm;
             state.Players[card.PlayerId].Counters[ppAtPlayKey.Id] = savedPpAtPlay;
             state.Players[card.PlayerId].Counters[comboKey.Id] = savedCombo;
             state.Players[card.PlayerId].Counters[evoCountKey.Id] = savedEvoCount;
@@ -264,14 +238,21 @@ public static class PreChoiceInspector
                     // 前置动作的结果，必须留到运行期结算完再弹窗。
                     if (afterIrreversible) return null;
 
-                    var ids = ResolveCands(state, card, spec, scope);
-                    if (ids.Count == 0) continue;   // 无合法目标：运行时也直接跳过
-
                     // SelectTargetNode 的槽位在 OutSlot 上，不在 spec.Slot 上；
                     // 最大可选数量取 spec.Count（钳到实际候选数），不能写死 1。
                     string slotName = node is SelectTargetNode stn && !string.IsNullOrEmpty(stn.OutSlot)
                         ? stn.OutSlot
                         : spec.Slot;
+                    bool appendSelection = node is SelectTargetNode { AppendToSlot: true };
+                    var ids = ResolveCands(state, card, spec, scope);
+                    // 打出中的卡牌自身即将离手，绝不能作为「选择手牌」的候选（如《阳光耳饰》手牌仅剩自身时应无目标直接入场）。
+                    if (spec.Zone == ZoneRef.Hand)
+                        ids.RemoveAll(id => id == card.EntityId);
+                    if (ids.Count == 0)
+                    {
+                        scope.BindSelection(slotName, Array.Empty<EntityRef>(), appendSelection);
+                        continue;
+                    }
                     int maxPick = 1;
                     if (spec.Count != null)
                     {
@@ -283,9 +264,7 @@ public static class PreChoiceInspector
                     if (consumed < answers.Count)
                     {
                         consumed++;
-                        // append 跟着节点走：连选两次时第二次要追加到 $selected。
-                        bool appendSel = node is SelectTargetNode stnApp && stnApp.AppendToSlot;
-                        BindAnswer(state, scope, slotName, answers[consumed - 1], appendSel);
+                        BindAnswer(state, scope, slotName, answers[consumed - 1], appendSelection);
                         continue;
                     }
 
@@ -391,6 +370,9 @@ public static class PreChoiceInspector
         switch (node)
         {
             case LoopNode:
+            case MergeBoardNode:
+            case BurialRiteNode:
+            case MountPilotNode:
                 return true;
 
             // 随机选模式：玩家看不到具体选了哪些，之后的选择不能反悔
@@ -418,11 +400,13 @@ public static class PreChoiceInspector
     }
 
     /// <summary>取出该节点作用的目标（与 TurnRunner.GetChooseTarget 保持一致）。</summary>
-    private static TargetSpec ChooseTargetOf(EffectNode n) => n switch
+    internal static TargetSpec ChooseTargetOf(EffectNode n) => n switch
     {
         SelectTargetNode st => st.Target,
         DealDamageNode d => d.Target,
         RestoreLifeNode r => r.Target,
+        AdjustLifeNode a => a.Target,
+        ResetAttackNode reset => reset.Target,
         MoveZoneNode m => m.Target,
         ModifyStatsNode s => s.Target,
         ModifyKeywordNode k => k.Target,
@@ -434,6 +418,8 @@ public static class PreChoiceInspector
         // 漏掉它们时，「进化：选一个随从获得减伤 / 改其计数器 / 复刻其能力」
         // 的预选会直接跳过，退化成「先进化，再弹窗选择」。
         DamageModifierNode dm => dm.Target,
+        ChangeAffiliationNode affiliation => affiliation.Target,
+        CopyTriggeredAbilitiesNode copyAbilities => copyAbilities.Donor,
         ModifyCounterNode mc => mc.Target,
         InvokeAbilityNode iv => iv.Target,
         _ => null,
@@ -455,26 +441,8 @@ public static class PreChoiceInspector
         // （179 号文档 深水区 4）。
         var normalizedSpec = CardVm.NormalizeZoneWhere(spec);
 
-        var ambush = state.Schema.Keyword("ambush");
-        var aura = state.Schema.Keyword("aura");
-        var ids = new List<int>();
-
-        foreach (var r in eval.ResolveRef(normalizedSpec, sc))
-        {
-            var live = state.GetLive(r.EntityId, r.EntrySerial);
-            if (live == null) continue;
-            if (live.Zone == ZoneRef.Board)
-            {
-                if (state.IsProtectedAmulet(live)) continue;
-                // 必须走 HasEffectiveKeyword：潜行/灵气可能是光环授予的。
-                if (live.PlayerId != card.PlayerId
-                    && (state.HasEffectiveKeyword(live, ambush)
-                        || state.HasEffectiveKeyword(live, aura)))
-                    continue;
-            }
-            ids.Add(live.EntityId);
-        }
-        return ids;
+        var candidates = eval.Resolve(normalizedSpec, sc);
+        return state.FilterEffectChoiceTargets(candidates, card.PlayerId).Select(target => target.EntityId).ToList();
     }
 
     private static bool EvalCond(BattleState state, RuntimeEntity card, BoolExpr cond,

@@ -18,7 +18,47 @@ public sealed class MemoryWorld : IVmWorld
     private readonly List<RuntimeEntity> _entities = new();
     private readonly Dictionary<(int playerId, int counterId), int> _counters = new();
     private int _nextEntityId = 1;
+    private long _nextBoardEntryOrder = 1;
     private readonly Dictionary<int, CardDef> _cardPool = new();
+    private readonly bool[] _wasInResonance = { true, true };
+    private readonly int[] _deckBatchDepth = new int[2];
+
+    private void SyncResonanceBaseline(int playerId)
+    {
+        if (playerId is < 0 or > 1) return;
+        _wasInResonance[playerId] = EnumerateZone(ZoneRef.Deck, playerId).Count() % 2 == 0;
+    }
+
+    private void BeginDeckBatch(int playerId)
+    {
+        if (playerId is < 0 or > 1) return;
+        _deckBatchDepth[playerId]++;
+    }
+
+    private void EndDeckBatch(int playerId)
+    {
+        if (playerId is < 0 or > 1) return;
+        if (_deckBatchDepth[playerId] > 0) _deckBatchDepth[playerId]--;
+        if (_deckBatchDepth[playerId] != 0) return;
+
+        bool nowInRes = EnumerateZone(ZoneRef.Deck, playerId).Count() % 2 == 0;
+        bool wasInRes = _wasInResonance[playerId];
+        _wasInResonance[playerId] = nowInRes;
+        if (!wasInRes && nowInRes)
+        {
+            var key = Schema.Counter("resonance_count");
+            int next = ReadCounter(playerId, key) + 1;
+            WriteCounter(playerId, key, next);
+            var leader = EnumerateZone(ZoneRef.Leader, playerId).FirstOrDefault();
+            EmitEvent(new VmEvent
+            {
+                Kind = CoreEvent.OnResonance,
+                Subject = leader != null ? EntityRef.From(leader) : null,
+                PlayerId = playerId,
+                Amount = next,
+            });
+        }
+    }
 
     public List<VmEvent> EventLog { get; } = new();
     /// <summary>符号表：计数器上下限等元数据来自这里。</summary>
@@ -40,6 +80,7 @@ public sealed class MemoryWorld : IVmWorld
         var e = new RuntimeEntity
         {
             EntityId = _nextEntityId++,
+            BoardEntryOrder = zone == ZoneRef.Board ? _nextBoardEntryOrder++ : 0,
             EntrySerial = 1,
             Def = def,
             PlayerId = playerId,
@@ -49,7 +90,10 @@ public sealed class MemoryWorld : IVmWorld
             MaxLife = life,
             Cost = cost,
         };
+        if (def?.Traits != null) e.Traits.UnionWith(def.Traits);
         _entities.Add(e);
+        if (zone == ZoneRef.Deck && playerId is >= 0 and <= 1 && _deckBatchDepth[playerId] == 0)
+            SyncResonanceBaseline(playerId);
         return e;
     }
 
@@ -94,8 +138,14 @@ public sealed class MemoryWorld : IVmWorld
         OnCounterWrite?.Invoke(counter.Name, value);
     }
 
+    public bool HasEffectiveKeyword(RuntimeEntity e, SymbolId<KeywordTag> kw)
+        => e != null && kw.IsValid && e.Keywords.Contains(kw);
+
     public void WriteCounter(int playerId, SymbolId<CounterTag> counter, int value)
     {
+        if (counter.Name == "max_pp" && value < ReadCounter(playerId, counter)
+            && EnumerateZone(ZoneRef.Leader, playerId).FirstOrDefault() is { } lead
+            && HasEffectiveKeyword(lead, Schema.Keyword("cannot_reduce_pp"))) return;
         int clamped = Schema.ClampCounter(counter, value);
         _counters[(playerId, counter.Id)] = clamped;
         OnCounterWrite?.Invoke(counter.Name, clamped);
@@ -119,14 +169,61 @@ public sealed class MemoryWorld : IVmWorld
     {
         if (e.Zone == toZone && e.PlayerId == toPlayerId) return;
         bool intoDeck = toZone == ZoneRef.Deck;
-        e.Zone = toZone;
-        e.PlayerId = toPlayerId;
-        e.EntrySerial++;      // ★ 每次换区流水号 +1
+        var fromZone = e.Zone;
+        int fromPlayerId = e.PlayerId;
+        bool fromDeck = fromZone == ZoneRef.Deck;
+        bool trackFrom = fromDeck;
+        bool trackTo = intoDeck && (!fromDeck || toPlayerId != fromPlayerId);
+        if (trackFrom) BeginDeckBatch(fromPlayerId);
+        if (trackTo) BeginDeckBatch(toPlayerId);
+        try
+        {
+            e.Zone = toZone;
+            e.PlayerId = toPlayerId;
+            e.EntrySerial++;      // ★ 每次换区流水号 +1
+            if (toZone == ZoneRef.Board) e.BoardEntryOrder = _nextBoardEntryOrder++;
 
-        // 回到牌库要洗牌（与 BattleState.MoveEntity 对齐）。
-        // 本世界的牌库顺序就是 _entities 里的相对次序，所以洗的是「占位槽」，
-        // 不重建实体、不碰 EntrySerial —— 卡片状态全部保留。
-        if (intoDeck) ShuffleDeckSlots(toPlayerId);
+            if ((fromZone == ZoneRef.Board && toZone == ZoneRef.Hand)
+                || (intoDeck && Schema.Rules.ResetCardsReturnedToDeck))
+            {
+                e.ResetToPrintedValues();
+                if (e.Def?.Traits != null) e.Traits.UnionWith(e.Def.Traits);
+            }
+
+            if (toZone == ZoneRef.Hand)
+            {
+                if (fromZone == ZoneRef.Deck) RecordDeckToHand(toPlayerId);
+                NotifyHandAddition(e);
+                if (fromZone == ZoneRef.Board)
+                    EmitEvent(new VmEvent { Kind = CoreEvent.OnReturnToHand, Subject = EntityRef.From(e), PlayerId = toPlayerId });
+            }
+            if (intoDeck)
+            {
+                ShuffleDeckSlots(toPlayerId);
+                if (fromZone != ZoneRef.Deck)
+                    EmitEvent(new VmEvent { Kind = CoreEvent.OnAddToDeck, Subject = EntityRef.From(e), PlayerId = toPlayerId, Amount = 1 });
+            }
+        }
+        finally
+        {
+            if (trackTo) EndDeckBatch(toPlayerId);
+            if (trackFrom) EndDeckBatch(fromPlayerId);
+        }
+    }
+
+    private void NotifyHandAddition(RuntimeEntity e)
+    {
+        if (e.Zone == ZoneRef.Hand)
+            EmitEvent(new VmEvent { Kind = CoreEvent.OnAddToHand, Subject = EntityRef.From(e),
+                PlayerId = e.PlayerId, Amount = EnumerateZone(ZoneRef.Hand, e.PlayerId).Count() });
+    }
+
+    private void RecordDeckToHand(int playerId)
+    {
+        var deckToHand = Schema.Counter("deck_cards_added_to_hand_this_turn");
+        WriteCounter(playerId, deckToHand, ReadCounter(playerId, deckToHand) + 1);
+        var deckToHandMatch = Schema.Counter("deck_cards_added_to_hand_this_match");
+        WriteCounter(playerId, deckToHandMatch, ReadCounter(playerId, deckToHandMatch) + 1);
     }
 
     private void ShuffleDeckSlots(int playerId)
@@ -154,26 +251,35 @@ public sealed class MemoryWorld : IVmWorld
     /// </summary>
     public void DrawCards(int playerId, int count)
     {
-        for (int i = 0; i < count; i++)
+        BeginDeckBatch(playerId);
+        try
         {
-            var card = EnumerateZone(ZoneRef.Deck, playerId).FirstOrDefault();
-            if (card == null)
+            for (int i = 0; i < count; i++)
             {
-                EmitEvent(new VmEvent { Kind = CoreEvent.OnDeckOut });
-                return;
-            }
+                var card = EnumerateZone(ZoneRef.Deck, playerId).FirstOrDefault();
+                if (card == null)
+                {
+                    EmitEvent(new VmEvent { Kind = CoreEvent.OnDeckOut });
+                    return;
+                }
 
-            bool handFull = EnumerateZone(ZoneRef.Hand, playerId).Count() >= Battle.PlayerState.MaxHand;
-            MoveEntity(card, ZoneRef.Hand, playerId);
-            if (handFull)
-            {
-                MoveEntity(card, ZoneRef.Cemetery, playerId);
-                var shadowKey = Schema.Counter("shadow");
-                WriteCounter(playerId, shadowKey, ReadCounter(playerId, shadowKey) + 1);
-                // 爆掉的那张没进手牌 —— 它不是「抽到的牌」，不发 OnDraw。
-                continue;
+                bool handFull = EnumerateZone(ZoneRef.Hand, playerId).Count() >= Schema.Rules.MaxHandSize;
+                if (handFull)
+                {
+                    MoveEntity(card, ZoneRef.Cemetery, playerId);
+                    RecordDeckToHand(playerId);
+                    var shadowKey = Schema.Counter("shadow");
+                    WriteCounter(playerId, shadowKey, ReadCounter(playerId, shadowKey) + 1);
+                    // 爆掉的那张没进手牌 —— 它不是「抽到的牌」，不发 OnDraw。
+                    continue;
+                }
+                MoveEntity(card, ZoneRef.Hand, playerId);
+                EmitEvent(new VmEvent { Kind = CoreEvent.OnDraw, Subject = EntityRef.From(card) });
             }
-            EmitEvent(new VmEvent { Kind = CoreEvent.OnDraw, Subject = EntityRef.From(card) });
+        }
+        finally
+        {
+            EndDeckBatch(playerId);
         }
     }
 
@@ -185,9 +291,9 @@ public sealed class MemoryWorld : IVmWorld
                             DamageSourceMask source = DamageSourceMask.Ability,
                             RuntimeEntity sourceEntity = null)
     {
-        if (target == null || amount <= 0) return;
+        if (target == null || amount < 0 || (amount == 0 && !Schema.Rules.ResolveZeroDamageEvents)) return;
         var barrier = Schema.Keyword("barrier");
-        if (target.Keywords.Contains(barrier))
+        if (amount > 0 && target.Keywords.Contains(barrier))
         {
             target.Keywords.Remove(barrier);
             amount = 0;
@@ -206,6 +312,7 @@ public sealed class MemoryWorld : IVmWorld
     public void DestroyEntity(RuntimeEntity e)
     {
         if (e == null || e.Zone != ZoneRef.Board) return;
+        if (e.Life > 0) e.LifeBeforeDestruction = e.Life;
         MoveEntity(e, ZoneRef.Cemetery, e.PlayerId);
         EmitEvent(new VmEvent { Kind = CoreEvent.OnDestroy, Subject = EntityRef.From(e) });
     }
@@ -225,26 +332,46 @@ public sealed class MemoryWorld : IVmWorld
 
     public RuntimeEntity SpawnCard(int cardId, ZoneRef toZone, int toPlayerId)
     {
-        var e = Create(cardId, toZone, toPlayerId);
-        if (_cardPool.TryGetValue(cardId, out var d))
+        bool trackDeck = toZone == ZoneRef.Deck;
+        if (trackDeck) BeginDeckBatch(toPlayerId);
+        try
         {
-            e.Attack = d.BaseAttack;
-            e.Life = d.BaseLife;
-            e.MaxLife = d.BaseLife;
-            e.Cost = d.BaseCost;
+            var e = Create(cardId, toZone, toPlayerId);
+            if (_cardPool.TryGetValue(cardId, out var d))
+            {
+                e.Attack = d.BaseAttack;
+                e.Life = d.BaseLife;
+                e.MaxLife = d.BaseLife;
+                e.Cost = d.BaseCost;
+            }
+            NotifyHandAddition(e);
+            if (toZone == ZoneRef.Deck)
+                EmitEvent(new VmEvent { Kind = CoreEvent.OnAddToDeck, Subject = EntityRef.From(e), PlayerId = toPlayerId, Amount = 1 });
+            return e;
         }
-        return e;
+        finally
+        {
+            if (trackDeck) EndDeckBatch(toPlayerId);
+        }
     }
 
     public void ReplaceDeck(int playerId, string deckName, IReadOnlyList<int> cardIds)
     {
-        // 旧牌库直接离场：不进 Banished、不进 Cemetery，否则计数器被污染
-        for (int i = _entities.Count - 1; i >= 0; i--)
+        BeginDeckBatch(playerId);
+        try
         {
-            var e = _entities[i];
-            if (e.PlayerId == playerId && e.Zone == ZoneRef.Deck) _entities.RemoveAt(i);
+            // 旧牌库直接离场：不进 Banished、不进 Cemetery，否则计数器被污染
+            for (int i = _entities.Count - 1; i >= 0; i--)
+            {
+                var e = _entities[i];
+                if (e.PlayerId == playerId && e.Zone == ZoneRef.Deck) _entities.RemoveAt(i);
+            }
+            foreach (var id in cardIds) SpawnCard(id, ZoneRef.Deck, playerId);
         }
-        foreach (var id in cardIds) SpawnCard(id, ZoneRef.Deck, playerId);
+        finally
+        {
+            EndDeckBatch(playerId);
+        }
     }
 
     public RuntimeEntity SpawnCopy(EntityRef src, ZoneRef toZone, int toPlayerId,
@@ -252,8 +379,20 @@ public sealed class MemoryWorld : IVmWorld
     {
         var s = src.Snapshot;
         if (s == null) return null;
-        var e = Create(s.CardId, toZone, toPlayerId, s.Attack, s.Life, s.Cost);
-        return e;
+        bool trackDeck = toZone == ZoneRef.Deck;
+        if (trackDeck) BeginDeckBatch(toPlayerId);
+        try
+        {
+            var e = Create(s.CardId, toZone, toPlayerId, s.Attack, s.Life, s.Cost);
+            NotifyHandAddition(e);
+            if (toZone == ZoneRef.Deck)
+                EmitEvent(new VmEvent { Kind = CoreEvent.OnAddToDeck, Subject = EntityRef.From(e), PlayerId = toPlayerId, Amount = 1 });
+            return e;
+        }
+        finally
+        {
+            if (trackDeck) EndDeckBatch(toPlayerId);
+        }
     }
 
     public int ExpireTemporaryModifiers(int endingPlayer)
@@ -263,7 +402,7 @@ public sealed class MemoryWorld : IVmWorld
         return n;
     }
 
-    private static int ExpireOn(RuntimeEntity e, int endingPlayer)
+    private int ExpireOn(RuntimeEntity e, int endingPlayer)
     {
         int n = 0;
         for (int i = e.TempModifiers.Count - 1; i >= 0; i--)
@@ -276,6 +415,10 @@ public sealed class MemoryWorld : IVmWorld
             {
                 e.Keywords.Remove(m.Keyword);
                 e.KeywordValues.Remove(m.Keyword);
+            }
+            else if (m.IsStatSet)
+            {
+                e.RestoreTemporaryStatSet(m, Schema.Rules);
             }
             else if (!m.IsCounterMod)
             {
@@ -298,6 +441,11 @@ public sealed class MemoryWorld : IVmWorld
             e.Life = d.BaseLife;
             e.MaxLife = d.BaseLife;
             e.Cost = d.BaseCost;
+            e.Traits.Clear();
+            if (d.Traits != null) e.Traits.UnionWith(d.Traits);
+            e.LostAbilities.Clear();
+            e.LifeBeforeDestruction = 0;
+            e.HasAbilityBuff = false;
         }
     }
 
@@ -306,19 +454,19 @@ public sealed class MemoryWorld : IVmWorld
     IReadOnlyList<(RuntimeEntity e, AbilityDef ab)> IVmWorld.GrantedAbilities => GrantedAbilities;
 
     public void GrantAbility(RuntimeEntity e, AbilityDef ability)
-        => GrantedAbilities.Add((e, ability));
+        => GrantedAbilities.Add((e, ability.NewGrantedInstance()));
 
     /// <summary>带期限的授予。MemoryWorld 是测试替身，不做到期清理。</summary>
     public void GrantAbility(RuntimeEntity e, AbilityDef ability, DurationKind duration)
         => GrantAbility(e, ability, duration, -1);
 
     public void GrantAbility(RuntimeEntity e, AbilityDef ability, DurationKind duration, int casterPid)
-        => GrantedAbilities.Add((e, ability));
+        => GrantedAbilities.Add((e, ability.NewGrantedInstance()));
 
     public readonly List<(int playerId, SymbolId<CounterTag> ctr, AbilityDef ab)> GrantedCounterAbilities = new();
 
     public void GrantCounterAbility(int playerId, SymbolId<CounterTag> counter, AbilityDef ability)
-        => GrantedCounterAbilities.Add((playerId, counter, ability));
+        => GrantedCounterAbilities.Add((playerId, counter, ability?.NewGrantedInstance()));
 
     IReadOnlyList<(int playerId, SymbolId<CounterTag> ctr, Ast.AbilityDef ab)> IVmWorld.GrantedCounterAbilities
         => GrantedCounterAbilities;

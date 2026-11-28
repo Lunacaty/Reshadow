@@ -42,6 +42,7 @@ public static class FogOfWarSanitizer
             var dto = new NetPlayerDto
             {
                 PlayerId = pid,
+                ExtraTurnsStarted = p.ExtraTurnsStarted,
                 // 只发张数，绝不暴露牌库内容。
                 DeckCount = p.Deck.Count,
                 CemeteryCount = p.Cemetery.Count,
@@ -66,9 +67,13 @@ public static class FogOfWarSanitizer
             foreach (var e in p.Board) dto.Board.Add(ToDto(e, true));
             foreach (var e in p.CrestArea) dto.Crests.Add(ToDto(e, true));
 
-            // 手牌：己方或已被效果公开才下发真实 CardId。
-            foreach (var e in p.Hand)
-                dto.Hand.Add(ToDto(e, isSelf || e.IsRevealed));
+            // 手牌：己方或已被效果公开才下发真实 CardId；未公开敌方手牌同时掩码 EntityId，防止洗回牌库重抽后按旧 EntityId 透视来源。
+            for (int hIdx = 0; hIdx < p.Hand.Count; hIdx++)
+            {
+                var e = p.Hand[hIdx];
+                bool visible = isSelf || e.IsRevealed;
+                dto.Hand.Add(ToDto(e, visible, visible ? state.EffectiveCost(e) : null, hiddenEntityId: -100 - hIdx));
+            }
 
             // 对局信息统计页签数据：同步使用与破坏历史（177 号文档 二.2）
             dto.PlayedCardIds = p.PlayedThisMatch.Where(d => d != null).Select(d => d.CardId).ToList();
@@ -77,24 +82,27 @@ public static class FogOfWarSanitizer
             snap.Players[pid] = dto;
         }
 
-        // 增量事件日志同样脱敏：对手抽牌事件抹去具体卡号。
+        // 增量事件日志同样脱敏：对手抽牌/洗回牌库事件抹去具体卡号与暗抽实体 ID。
         for (int i = eventLogFromIdx; i < state.EventLog.Count; i++)
         {
             var ev = state.EventLog[i];
-            // 快照里没有 IsRevealed（它是活体实体的运行期状态），
-            // 所以按「抽牌方是不是观察者」判断：对手抽牌一律不告诉他抽到了什么。
-            bool hideSubj = ev.Kind == CoreEvent.OnDraw
+            bool subjRevealed = ev.Subject != null
+                && state.GetLive(ev.Subject.Value.EntityId, ev.Subject.Value.EntrySerial)?.IsRevealed == true;
+            // 对手抽牌、洗回牌库、魔力增幅或融合未公开手牌素材/基座时，脱敏抹去具体卡号与暗牌 EntityId，严防通过增量事件抓包透视暗牌身份或天启牌库混洗来源。
+            bool hideSubj = ev.Kind is CoreEvent.OnDraw or CoreEvent.OnDeckToHand or CoreEvent.OnAddToHand or CoreEvent.OnAddToDeck
+                                or CoreEvent.OnFuse or CoreEvent.OnFusedMaterial or CoreEvent.OnSpellboost
                             && ev.PlayerId >= 0
-                            && ev.PlayerId != viewerPlayerId;
+                            && ev.PlayerId != viewerPlayerId
+                            && !subjRevealed;
             snap.NewEvents.Add(new NetEventDto
             {
                 Kind = ev.Kind.ToString(),
                 PlayerId = ev.PlayerId,
-                SubjectEntityId = ev.Subject?.EntityId ?? -1,
+                SubjectEntityId = hideSubj ? -1 : (ev.Subject?.EntityId ?? -1),
                 SubjectCardId = hideSubj ? -1 : (ev.Subject?.Snapshot?.CardId ?? 0),
                 SubjectPlayerId = ev.Subject?.Snapshot?.PlayerId ?? -1,
                 SubjectZone = ev.Subject?.Snapshot?.Zone.ToString() ?? "",
-                AbilityIndex = (ev.ActivatedAbility != null && ev.Subject?.Snapshot?.Def?.Abilities != null)
+                AbilityIndex = (!hideSubj && ev.ActivatedAbility != null && ev.Subject?.Snapshot?.Def?.Abilities != null)
                     ? GetAbilityIndex(ev.Subject.Value.Snapshot.Def.Abilities, ev.ActivatedAbility)
                     : -1,
                 ObjectEntityId = ev.Object?.EntityId ?? -1,
@@ -105,24 +113,45 @@ public static class FogOfWarSanitizer
             });
         }
 
-        // 挂起选择：对手正在选（例如发现三选一）时，候选列表抹空防偷看。
+        // 挂起选择：对手正在选（例如发现三选一或出牌前预选目标/形态）时，候选列表抹空，且严禁暴露未公开源实体身份与提示文本。
         var pending = runner.PendingChoice;
         if (pending != null && runner.IsWaitingForInput)
         {
             bool isMyChoice = pending.PlayerId == viewerPlayerId;
+            int rawSrcEntityId = runner.PreAction?.Subject?.EntityId
+                ?? runner.Vm?.Frames?.LastOrDefault()?.Scope?.Source?.EntityId ?? -1;
+            int rawSrcCardId = runner.PreAction?.Subject?.Def?.CardId
+                ?? runner.Vm?.Frames?.LastOrDefault()?.Scope?.Source?.Snapshot?.CardId ?? 0;
+
+            bool hidePendingSource = false;
+            if (!isMyChoice)
+            {
+                if (runner.PreAction != null)
+                {
+                    // PreAction 属于尚未扣费提交的本地预选会话（随时可无损取消），绝不可向对手广播手牌卡号或预选提示
+                    hidePendingSource = true;
+                }
+                else if (runner.Vm?.Frames?.LastOrDefault()?.Scope?.Source is { } vmSrc)
+                {
+                    var liveSrc = state.GetLive(vmSrc.EntityId, vmSrc.EntrySerial);
+                    var srcZone = liveSrc?.Zone ?? vmSrc.Snapshot?.Zone ?? ZoneRef.None;
+                    bool srcRevealed = liveSrc?.IsRevealed == true || vmSrc.Snapshot?.Zone is ZoneRef.Board or ZoneRef.Leader or ZoneRef.CrestArea or ZoneRef.Cemetery or ZoneRef.Banished;
+                    if (srcZone is ZoneRef.Hand or ZoneRef.Deck or ZoneRef.FuseMaterial or ZoneRef.ExArea && !srcRevealed)
+                        hidePendingSource = true;
+                }
+            }
+
             snap.Pending = new NetPendingChoiceDto
             {
                 ChoiceId = pending.ChoiceId,
                 PlayerId = pending.PlayerId,
-                SourceEntityId = runner.PreAction?.Subject?.EntityId
-                    ?? runner.Vm?.Frames?.LastOrDefault()?.Scope?.Source?.EntityId ?? -1,
-                SourceCardId = runner.PreAction?.Subject?.Def?.CardId
-                    ?? runner.Vm?.Frames?.LastOrDefault()?.Scope?.Source?.Snapshot?.CardId ?? 0,
+                SourceEntityId = hidePendingSource ? -1 : rawSrcEntityId,
+                SourceCardId = hidePendingSource ? -1 : rawSrcCardId,
                 Kind = pending.Kind.ToString(),
                 MinSelect = pending.MinSelect,
                 MaxSelect = pending.MaxSelect,
                 CanCancel = isMyChoice && pending.CanCancel,
-                Prompt = pending.Prompt ?? "",
+                Prompt = (isMyChoice || !hidePendingSource) ? (pending.Prompt ?? "") : "",
                 Candidates = isMyChoice ? pending.Candidates.ToList() : new List<int>(),
             };
         }
@@ -138,17 +167,17 @@ public static class FogOfWarSanitizer
         return -1;
     }
 
-    private static NetEntityDto ToDto(RuntimeEntity e, bool revealSecret)
+    private static NetEntityDto ToDto(RuntimeEntity e, bool revealSecret, int? handCost = null, int? hiddenEntityId = null)
     {
         if (e == null) return null;
 
         if (!revealSecret)
         {
-            // 战争迷雾暗牌：只给 EntityId / Zone，其余全部隐藏。
+            // 战争迷雾暗牌：只给区域与槽位匿名标识，其余全部隐藏。
             return new NetEntityDto
             {
-                EntityId = e.EntityId,
-                EntrySerial = e.EntrySerial,
+                EntityId = hiddenEntityId ?? -1,
+                EntrySerial = 0,
                 PlayerId = e.PlayerId,
                 Zone = e.Zone.ToString(),
                 CardId = -1,
@@ -156,24 +185,32 @@ public static class FogOfWarSanitizer
             };
         }
 
+        bool accelerating = e.Def?.Kind == CardKind.Spell
+            && e.OriginalDef?.AccelerateDefs.Any(tier => ReferenceEquals(tier, e.Def)) == true;
         return new NetEntityDto
         {
             EntityId = e.EntityId,
             EntrySerial = e.EntrySerial,
             PlayerId = e.PlayerId,
             Zone = e.Zone.ToString(),
-            CardId = (e.Def?.CardId > 0 ? e.Def.CardId : e.OriginalDef?.CardId) ?? 0,
+            CardId = (accelerating ? e.OriginalDef.CardId : e.Def?.CardId > 0 ? e.Def.CardId : e.OriginalDef?.CardId) ?? 0,
             Kind = e.Def?.Kind.ToString() ?? "",
             ArtCardId = (e.Def?.ArtCardId > 0 ? e.Def.ArtCardId : e.OriginalDef?.ArtCardId) ?? 0,
             Cost = e.Cost,
+            AccelerateCost = accelerating ? e.Def.BaseCost : null,
+            EffectiveHandCost = handCost,
             Attack = e.Attack,
             Life = e.Life,
             MaxLife = e.MaxLife,
             IsEvolved = e.IsEvolved,
             IsSuperEvolved = e.IsSuperEvolved,
             IsSilenced = e.IsSilenced,
+            IsManeuvering = e.IsManeuvering,
+            ClanOverride = e.ClanOverride.IsValid ? e.ClanOverride.Name : null,
+            LastWordsRemoved = e.LastWordsRemoved,
             IsRevealed = e.IsRevealed,
             EnteredTurn = e.EnteredTurn,
+            BoardEntryOrder = e.Zone == ZoneRef.Board ? e.BoardEntryOrder : 0,
             AttacksThisTurn = e.AttacksThisTurn,
             AttackedThisTurn = e.AttackedThisTurn,
             EngagedThisTurn = e.EngagedThisTurn,

@@ -200,6 +200,8 @@ public static class RoundTripVerifier
         {
             case DealDamageNode: acc.Add("deal"); break;
             case RestoreLifeNode: acc.Add("restore"); break;
+            case AdjustLifeNode: acc.Add("adjust_life"); break;
+            case ResetAttackNode: acc.Add("reset_attack"); break;
             case MoveZoneNode mv:
                 // 动词由「来源区 + 目的地」共同决定，只看目的地会把
                 // 弃牌（手->墓地）说成 destroy、抽牌（库->手）说成 return。
@@ -297,8 +299,12 @@ public static class RoundTripVerifier
         if (n == null) return;
         switch (n)
         {
-            case DealDamageNode d: CollectNumExpr(d.Amount, acc); break;
+            case DealDamageNode d:
+                if (d.OrderedAmounts != null) acc.UnionWith(d.OrderedAmounts);
+                else CollectNumExpr(d.Amount, acc);
+                break;
             case RestoreLifeNode r: CollectNumExpr(r.Amount, acc); break;
+            case AdjustLifeNode a: CollectNumExpr(a.Value, acc); break;
             case ModifyStatsNode m: CollectNumExpr(m.Attack, acc); CollectNumExpr(m.Life, acc); break;
             case ModifyCostNode mc: CollectNumExpr(mc.Value, acc); break;
             case ModifyCounterNode c: CollectNumExpr(c.Delta, acc); break;
@@ -376,6 +382,8 @@ public static class RoundTripVerifier
         SelectTargetNode s => s.Target,
         DealDamageNode d => d.Target,
         RestoreLifeNode r => r.Target,
+        AdjustLifeNode a => a.Target,
+        ResetAttackNode reset => reset.Target,
         ModifyStatsNode m => m.Target,
         ModifyCostNode mc => mc.Target,
         ModifyKeywordNode k => k.Target,

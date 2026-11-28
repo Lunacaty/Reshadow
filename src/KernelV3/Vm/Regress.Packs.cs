@@ -44,6 +44,7 @@ public static class RegressPacks
         Check("POOL-B 原生卡池不可脱离", GateNativePoolLock);
         Check("POOL-C 多作者冲突拦截", GateAuthorConflicts);
         Check("POOL-D 卡池自定义规则生效", GateCustomRules);
+        Check("POOL-D2 先后手抽牌、进化点与关闭超进化", GateSeatRules);
         Check("POOL-E 局外构筑校验与局内牌库隔离", GateDeckIsolation);
         Check("POOL-F 标准发现 / 混沌发现 / 随机生成", GateDiscover);
         Check("POOL-G 构筑期修正与两阶段计算 / 非对称开局", GateDeckModifiers);
@@ -63,6 +64,82 @@ public static class RegressPacks
         log.AppendLine();
         log.AppendLine("=== 卡池门禁 " + pass + "/" + total + " ===");
         return DeprecatedGates.Filter(log.ToString());
+    }
+
+    private static (bool ok, string detail) GateSeatRules()
+    {
+        string packsRoot = CardPackLoader.ResolvePacksRoot();
+        if (packsRoot == null) return (false, "缺少卡包目录");
+        var dataRoot = System.IO.Directory.GetParent(packsRoot).FullName;
+        var config = PoolConfigLoader.LoadPool(System.IO.Path.Combine(dataRoot, "pools", "sv1.pool.json"));
+        config.EnabledPackIds.Clear();
+        config.NamedDecks.Clear();
+        var built = CardPoolBuilder.Build(config, new Dictionary<string, CardPackDef>());
+        if (!built.Ok) return (false, string.Join(" / ", built.Errors));
+        var state = built.Pool.CreateBattleState(seed: 93);
+        const int first = 1, second = 0, fixtureId = 990061;
+        var fixture = new CardDef { CardId = fixtureId, Name = "规则探针", Kind = CardKind.Follower, BaseLife = 2 };
+        state.RegisterCard(fixture);
+        var cards = Enumerable.Repeat(fixtureId, 20).ToArray();
+        var match = new MatchRunner(state);
+        match.Start(first, cards, cards);
+        var deckToHand = state.Schema.Counter("deck_cards_added_to_hand_this_turn");
+        bool mulligan = state.Players.All(p => p.Hand.Count == 3)
+            && state.ReadCounter(first, deckToHand) == 0 && state.ReadCounter(second, deckToHand) == 0;
+        match.ConfirmMulligan();
+        bool firstDraw = state.Players[first].Hand.Count == 4 && state.Players[second].Hand.Count == 3;
+        match.EndTurn();
+        bool secondDraw = state.Players[second].Hand.Count == 5 && state.ReadCounter(second, deckToHand) == 2;
+        match.EndTurn();
+        match.EndTurn();
+        bool laterDraw = state.Players[first].Hand.Count == 5 && state.Players[second].Hand.Count == 6;
+
+        var ep = state.Schema.Counter("ep");
+        for (int i = 0; i < 4; i++) match.EndTurn();
+        bool secondUnlock = state.TurnNumber == 4 && state.ActivePlayer == second
+            && state.ReadCounter(second, ep) == 3 && state.ReadCounter(first, ep) == 0;
+        match.EndTurn();
+        bool firstUnlock = state.ReadCounter(first, ep) == 2;
+
+        state.TurnNumber = 10;
+        var unit = state.SpawnCard(fixtureId, ZoneRef.Board, first);
+        unit.Keywords.Add(state.Schema.Keyword("free_super_evolve"));
+        var sep = state.Schema.Counter("sep");
+        state.WriteCounter(first, sep, 3);
+        var turns = new TurnRunner(state);
+        bool noManualSuper = !turns.CanSuperEvolve(first, unit) && state.ReadCounter(first, sep) == 0;
+        var vm = new CardVm(state);
+        var scope = new VmScope { Controller = first, Source = EntityRef.From(unit) };
+        vm.PushBody(new EffectNode[] { new EvolveNode { IsSuperEvolve = true, Target = TargetSpec.Self } }, scope);
+        vm.StepUntilBlocked();
+        bool noEffectSuper = !unit.IsEvolved && !unit.IsSuperEvolved;
+
+        var legacy = new MatchRules { CardsDrawnPerTurn = 3, FirstPlayerDrawsOnTurn1 = false };
+        var overrideRules = new MatchRules { FirstTurnDrawCountFirstPlayer = 2, FirstTurnDrawCountSecondPlayer = 0, FirstPlayerDrawsOnTurn1 = false };
+        bool defaults = legacy.TurnStartDrawCount(1, first, first) == 0
+            && legacy.TurnStartDrawCount(1, second, first) == 3
+            && overrideRules.TurnStartDrawCount(1, first, first) == 2
+            && overrideRules.TurnStartDrawCount(1, second, first) == 0;
+
+        var asymmetric = new MatchRules { InitialSepFirstPlayer = 1, InitialSepSecondPlayer = 3, MaxSepCap = 3 };
+        var profileState = new BattleState(seed: 94, rules: asymmetric);
+        profileState.RegisterCard(fixture);
+        var deck = new ConstructedDeck { Cards = new List<(int, int)> { (fixtureId, 20) } };
+        var profile = new EffectiveDeckProfile { LeaderInitialLife = 20, LeaderMaxLife = 20, StartingHandSize = 3 };
+        new MatchRunner(profileState).StartWithProfiles(first, deck, profile, deck, profile);
+        profileState.TurnNumber = 8;
+        var configuredSep = profileState.Schema.Counter("sep");
+        bool seatSep = profileState.ReadCounter(first, configuredSep) == 1
+            && profileState.ReadCounter(second, configuredSep) == 3;
+
+        var standard = MatchRules.CreateStandard();
+        bool compatibilityRules = !state.Rules.ReanimateGrantsDepartedTrait && state.Rules.ResetCardsReturnedToDeck
+            && state.Rules.AllowZeroDamageAttacks && state.Rules.ResolveZeroDamageEvents && standard.ReanimateGrantsDepartedTrait
+            && !standard.ResetCardsReturnedToDeck && !standard.AllowZeroDamageAttacks && !standard.ResolveZeroDamageEvents;
+        bool ok = config.PoolClans.Count == 8 && mulligan && firstDraw && secondDraw && laterDraw
+            && secondUnlock && firstUnlock && noManualSuper && noEffectSuper && defaults && seatSep && compatibilityRules;
+        return (ok, $"起手={mulligan} 首回合={firstDraw}/{secondDraw} 后续={laterDraw} EP={firstUnlock}/{secondUnlock} "
+            + $"关闭超进化={noManualSuper}/{noEffectSuper} 旧规则={defaults} 非对称SEP={seatSep} 跨代规则={compatibilityRules}");
     }
 
     // ---------------------------------------------------------------- 工具

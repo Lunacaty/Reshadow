@@ -68,6 +68,7 @@ public static class RegressBattleUi
         Check("DIYU-13 构筑修正 kind 往返不串种", CaseDeckModKindRoundTrip);
         Check("MENU-1 主界面五入口全部接线", CaseMainMenuWiring);
         Check("MENU-2 对战选择窗卡池-牌组过滤", CaseBattleSelectFiltering);
+        Check("MENU-3 卡片一览卡池/卡包联动筛选且无空卡池", CaseGalleryPoolAndPackFilter);
         Check("BUG-1 清空牌组一次性完成", CaseClearDeck);
         Check("BUG-2 进化叮当天使不卡死", CaseEvolveBellringer);
         Check("BUG-3 操作面板动作都触发战场重画", CaseActionPanelRefresh);
@@ -992,6 +993,13 @@ public static class RegressBattleUi
             MaxCopiesPerCard = 5,
             EvolveUnlockTurnFirstPlayer = 3,
             FirstPlayerDrawsOnTurn1 = false,
+            FirstTurnDrawCountFirstPlayer = 0,
+            FirstTurnDrawCountSecondPlayer = 2,
+            InitialEpFirstPlayer = 1,
+            InitialEpSecondPlayer = 3,
+            MaxEpCap = 3,
+            InitialSepFirstPlayer = 2,
+            InitialSepSecondPlayer = 0,
         };
 
         bool saved = store.SavePoolRules(pid, modified, out string msg);
@@ -1003,14 +1011,17 @@ public static class RegressBattleUi
         bool copiesOk = r2.MaxCopiesPerCard == 5;
         bool evolveOk = r2.EvolveUnlockTurnFirstPlayer == 3;
         bool drawOk = r2.FirstPlayerDrawsOnTurn1 == false;
+        bool seatRulesOk = r2.FirstTurnDrawCountFirstPlayer == 0 && r2.FirstTurnDrawCountSecondPlayer == 2
+            && r2.InitialEpFirstPlayer == 1 && r2.InitialEpSecondPlayer == 3
+            && r2.InitialSepFirstPlayer == 2 && r2.InitialSepSecondPlayer == 0;
 
         // 还原
         store2.SavePoolRules(pid, orig, out _);
 
-        bool ok = copiesOk && evolveOk && drawOk;
+        bool ok = copiesOk && evolveOk && drawOk && seatRulesOk;
         return (ok, "同名上限=" + r2.MaxCopiesPerCard + "(应5)"
                     + " 进化解锁=" + r2.EvolveUnlockTurnFirstPlayer + "(应3)"
-                    + " 先手抽牌=" + r2.FirstPlayerDrawsOnTurn1 + "(应False)");
+                    + " 先手抽牌=" + r2.FirstPlayerDrawsOnTurn1 + "(应False) 先后手数量=" + seatRulesOk);
     }
 
     // ---------------------------------------------------------------- DIYU-11
@@ -1209,6 +1220,75 @@ public static class RegressBattleUi
         bool ok = mismatch == 0 && hasOfficial && offCount >= 2;
         return (ok, "池-牌组失配=" + mismatch + " 官方池存在=" + hasOfficial
                     + " 官方牌组=" + offCount + " ｜ " + string.Join(" ", detail));
+    }
+
+    // ---------------------------------------------------------------- MENU-3
+
+    private static (bool, string) CaseGalleryPoolAndPackFilter()
+    {
+        var store = NewStore();
+
+        // 1) 不允许存在 0 卡包 / 0 卡牌的空卡池
+        var emptyPools = new List<string>();
+        foreach (var kv in store.PoolConfigs.OrderBy(k => k.Key, StringComparer.Ordinal))
+        {
+            int packCnt = kv.Value?.EnabledPackIds?.Count ?? 0;
+            int cardCnt = store.PoolRuntimes.TryGetValue(kv.Key, out var rt) ? rt.AllCards.Count : 0;
+            if (packCnt == 0 || cardCnt == 0)
+                emptyPools.Add($"{kv.Key}(packs={packCnt},cards={cardCnt})");
+        }
+        if (emptyPools.Count > 0)
+            return (false, "存在空卡池：" + string.Join(", ", emptyPools));
+
+        // 2) 卡池选项与卡包联动
+        var allPacks = CardGalleryQuery.GetPackOptions(store, null);
+        var officialPacks = CardGalleryQuery.GetPackOptions(store, "official");
+        var sv1Packs = CardGalleryQuery.GetPackOptions(store, "sv1");
+        bool cascadeOk = allPacks.Count > officialPacks.Count
+            && officialPacks.Count > 0
+            && sv1Packs.Count > 0
+            && officialPacks.All(p => !p.PackId.StartsWith("sv1-", StringComparison.OrdinalIgnoreCase))
+            && sv1Packs.All(p => p.PackId.StartsWith("sv1-", StringComparison.OrdinalIgnoreCase));
+        if (!cascadeOk)
+            return (false, $"卡包联动异常：all={allPacks.Count} official={officialPacks.Count} sv1={sv1Packs.Count}");
+
+        // 3) 按卡池筛选：结果必须全部属于该卡池启用的卡包，且非空
+        var officialCards = CardGalleryQuery.Filter(store, new CardGalleryFilterCriteria { PoolId = "official" });
+        var officialPackSet = new HashSet<string>(store.PoolConfigs["official"].EnabledPackIds, StringComparer.OrdinalIgnoreCase);
+        bool officialFilterOk = officialCards.Count > 0 && officialCards.All(c => officialPackSet.Contains(c.PackId));
+
+        var sv1Cards = CardGalleryQuery.Filter(store, new CardGalleryFilterCriteria { PoolId = "sv1" });
+        var sv1PackSet = new HashSet<string>(store.PoolConfigs["sv1"].EnabledPackIds, StringComparer.OrdinalIgnoreCase);
+        bool sv1FilterOk = sv1Cards.Count > 0 && sv1Cards.All(c => sv1PackSet.Contains(c.PackId));
+
+        // 4) 卡池 + 卡包组合筛选（命中 + 跨池互斥双测）
+        var sv2Pack01 = CardGalleryQuery.Filter(store, new CardGalleryFilterCriteria { PoolId = "official", PackId = "sv2-01" });
+        bool packMatchOk = sv2Pack01.Count > 0
+            && sv2Pack01.All(c => string.Equals(c.PackId, "sv2-01", StringComparison.OrdinalIgnoreCase));
+        var crossMismatch = CardGalleryQuery.Filter(store, new CardGalleryFilterCriteria { PoolId = "sv1", PackId = "sv2-01" });
+        bool crossEmptyOk = crossMismatch.Count == 0;
+
+        // 5) 一代卡池职业统一（无「皇室护卫」「龙」等重复译名）且联动只展示一代职业
+        var sv1Clans = CardGalleryQuery.GetClanOptions(store, "sv1");
+        bool sv1ClansOk = sv1Clans.Count == 9
+            && !sv1Clans.Contains("皇室护卫")
+            && !sv1Clans.Contains("龙")
+            && !sv1Clans.Contains("梦魇")
+            && !sv1Clans.Contains("复仇者");
+        var sv1AllWithTokens = CardGalleryQuery.Filter(store, new CardGalleryFilterCriteria { PoolId = "sv1", IncludeTokens = true });
+        bool sv1CardsClanClean = sv1AllWithTokens.All(c =>
+            c.Clan.Name != "皇室护卫" && c.Clan.Name != "龙");
+
+        // 6) 一代「解析的创造物」均为 1 费 2/1 且带谢幕曲（原卡号 900811030）
+        var analyzing = sv1AllWithTokens.Where(c => c.Name == "解析的创造物" || c.NameChs == "解析的创造物").ToList();
+        bool analyzingOk = analyzing.Count > 0 && analyzing.All(c =>
+            c.BaseCost == 1 && c.BaseAttack == 2 && c.BaseLife == 1
+            && (c.ArtCardId == 900811030 || c.CardId == 900811030)
+            && c.Abilities != null && c.Abilities.Count > 0);
+
+        bool ok = officialFilterOk && sv1FilterOk && packMatchOk && crossEmptyOk
+            && sv1ClansOk && sv1CardsClanClean && analyzingOk;
+        return (ok, $"pools={store.PoolConfigs.Count} official={officialCards.Count} sv1={sv1Cards.Count} sv2-01={sv2Pack01.Count} crossMismatch={crossMismatch.Count} sv1Clans={sv1Clans.Count} analyzing={analyzing.Count}({analyzingOk})");
     }
 
     // ---------------------------------------------------------------- BUG-1

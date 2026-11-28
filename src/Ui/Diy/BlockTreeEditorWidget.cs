@@ -111,20 +111,36 @@ public partial class BlockTreeEditorWidget : VBoxContainer
         // ① 左栏：调色盘（独立纵向滚动）
         wb.AddChild(BuildPaletteColumn());
 
-        // ② 中栏：积木画布（独立纵向滚动，禁横向）
+        // ② 中栏：积木画布（独立纵向滚动，禁横向；整个画布接受左侧拖入事件帽 / 构筑规则）
+        var canvasDrop = new BlockDropSlot
+        {
+            CustomMinimumSize = new Vector2(260, 0),
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            SizeFlagsVertical = SizeFlags.ExpandFill,
+            ClipContents = true,
+            CanAcceptOpcode = op => !string.IsNullOrEmpty(op)
+                && (DiyBlockModel.ShapeOf(op) == BlockShape.Hat || op == "act_deck_mod"),
+            OnOpcodeDropped = op =>
+            {
+                _selected = null;
+                InsertBlock(op);
+            },
+        };
+        canvasDrop.AddThemeStyleboxOverride("panel", new StyleBoxEmpty());
+        wb.AddChild(canvasDrop);
+
         var canvasScroll = new ScrollContainer
         {
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             SizeFlagsVertical = SizeFlags.ExpandFill,
-            HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled,
+            HorizontalScrollMode = ScrollContainer.ScrollMode.Auto,
         };
         SvWbTheme.StyleScroll(canvasScroll);
-        wb.AddChild(canvasScroll);
+        canvasDrop.AddChild(canvasScroll);
 
         _canvasCol = new VBoxContainer
         {
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
-            ClipContents = true,
         };
         _canvasCol.AddThemeConstantOverride("separation", 4);
         canvasScroll.AddChild(_canvasCol);
@@ -134,7 +150,7 @@ public partial class BlockTreeEditorWidget : VBoxContainer
         // 属性面板停在画布顶部（Y=0）早已滚出视野，逼玩家再拉回顶部。
         var inspectorPanel = new PanelContainer
         {
-            CustomMinimumSize = new Vector2(265, 0),
+            CustomMinimumSize = new Vector2(236, 0),
             SizeFlagsVertical = SizeFlags.ExpandFill,
         };
         inspectorPanel.AddThemeStyleboxOverride("panel",
@@ -228,7 +244,8 @@ public partial class BlockTreeEditorWidget : VBoxContainer
             if (b.Branches != null) foreach (var br in b.Branches) Walk(br);
         }
         Walk(ws.Hats); Walk(ws.CrestHats); Walk(ws.FaithHats);
-        Walk(ws.AccelerateHats); Walk(ws.CrystallizeHats); Walk(ws.DeckModBlocks);
+        foreach (var tier in ws.AccelerateTiers) Walk(tier.Hats);
+        Walk(ws.CrystallizeHats); Walk(ws.DeckModBlocks);
         return hit;
     }
 
@@ -295,7 +312,10 @@ public partial class BlockTreeEditorWidget : VBoxContainer
         {
             ("act_damage", "造成伤害"),
             ("act_split_damage", "分配伤害"),
+            ("act_ordered_damage", "依次造成伤害"),
             ("act_restore", "回复生命"),
+            ("act_adjust_life", "通过伤害或回复调整生命"),
+            ("act_reset_attack", "重置攻击状态"),
             ("act_full_restore", "完全回复"),
             ("act_damage_aura", "减伤 / 上限光环"),
         }),
@@ -311,6 +331,15 @@ public partial class BlockTreeEditorWidget : VBoxContainer
             ("act_reveal", "公开手牌"),
             ("act_replace_deck", "替换整副牌组"),
             ("act_mark_victory", "设为胜利卡"),
+            ("act_extra_turn", "获得额外回合"),
+            ("act_win_match", "获得本局胜利"),
+            ("act_lose_this_ability", "失去此能力"),
+            ("act_merge_board", "合成场上卡牌"),
+            ("act_burial_rite", "葬送手牌随从"),
+            ("act_mount_pilot", "暂存操控者"),
+            ("act_affiliation", "改变职业或兵种"),
+            ("act_copy_abilities", "复制触发能力 / 夺取谢幕曲"),
+            ("act_duplicate_hand_additions", "常驻：指定卡牌加手翻倍"),
         }),
         ("解场 / 移区", new[]
         {
@@ -327,7 +356,9 @@ public partial class BlockTreeEditorWidget : VBoxContainer
         {
             ("act_buff", "攻防增减"),
             ("act_set_stats", "设定攻防"),
+            ("act_multiply_stats", "按倍率修改攻防"),
             ("act_swap_stats", "交换攻防"),
+        ("act_adjust_max_life", "调整生命上限"),
             ("act_mod_cost", "修改费用"),
             ("act_grant_kw", "给予关键词"),
             ("act_remove_kw", "移除关键词"),
@@ -338,6 +369,10 @@ public partial class BlockTreeEditorWidget : VBoxContainer
             ("act_evolve", "使目标进化"),
             ("act_super_evolve", "使目标超进化"),
             ("act_mod_counter", "修改计数器"),
+            ("act_spend_necromancy", "发动唤灵"),
+            ("act_spend_pp", "支付能量点"),
+            ("act_spend_ep", "支付进化点"),
+            ("act_spend_earth_rite", "发动土之秘术"),
             ("act_grant_entity_ability", "赋予子能力"),
             ("act_grant_ability", "赋予常驻能力"),
             ("act_invoke", "复刻时机能力"),
@@ -370,6 +405,8 @@ public partial class BlockTreeEditorWidget : VBoxContainer
         hint.AddThemeFontSizeOverride("font_size", 11);
         hint.AddThemeColorOverride("font_color", new Color("7DD3FC"));
         col.AddChild(hint);
+
+
 
         var quickBtn = new Button
         {
@@ -497,15 +534,51 @@ public partial class BlockTreeEditorWidget : VBoxContainer
         hint.AddThemeColorOverride("font_color", SvWbTheme.TextMuted);
         col.AddChild(hint);
 
+        if (_scopeTab == 3 && _ws != null && _ctrl != null)
+        {
+            var tiers = new HBoxContainer();
+            var picker = new OptionButton();
+            foreach (var tier in _ws.AccelerateTiers)
+                picker.AddItem(tier.Cost < 0 ? "未启用" : $"{tier.Cost} 费");
+            picker.Select(_ws.SelectedAccelerateTier);
+            picker.ItemSelected += index =>
+            {
+                _ws.SelectedAccelerateTier = (int)index;
+                _insertList = null;
+                _selected = null;
+                EnsureInsertList();
+                Refresh();
+            };
+            tiers.AddChild(picker);
+            var add = new Button { Text = "新增激奏档" };
+            add.Pressed += () =>
+            {
+                int cost = Enumerable.Range(0, _ws.AccelerateTiers.Count + 1)
+                    .First(n => _ws.AccelerateTiers.All(tier => tier.Cost != n));
+                _ws.AccelerateTiers.Add(new() { Cost = cost, CardId = _ws.CardId, Name = _ws.Name });
+                _ws.SelectedAccelerateTier = _ws.AccelerateTiers.Count - 1;
+                CompileAccelerateTiers();
+            };
+            tiers.AddChild(add);
+            var remove = new Button { Text = "移除当前档", Disabled = _ws.AccelerateCost < 0 };
+            remove.Pressed += () =>
+            {
+                _ws.AccelerateTiers.RemoveAt(_ws.SelectedAccelerateTier);
+                if (_ws.AccelerateTiers.Count == 0) _ws.AccelerateTiers.Add(new());
+                _ws.SelectedAccelerateTier = Math.Min(_ws.SelectedAccelerateTier, _ws.AccelerateTiers.Count - 1);
+                CompileAccelerateTiers();
+            };
+            tiers.AddChild(remove);
+            col.AddChild(tiers);
+        }
+
         col.AddChild(BuildCostSpin("激奏费用",
             _ws?.AccelerateCost ?? -1,
             v =>
             {
                 if (_ws == null || _ctrl == null) return;
                 _ws.AccelerateCost = v;
-                _ctrl.CompileFromBlocks(_ws);
-                _ws = _ctrl.BlockModel ?? _ws;
-                Refresh();
+                CompileAccelerateTiers();
             }));
 
         col.AddChild(BuildCostSpin("结晶费用",
@@ -519,7 +592,36 @@ public partial class BlockTreeEditorWidget : VBoxContainer
                 Refresh();
             }));
 
+        if (_scopeTab == 4 && _ws != null && _ctrl != null && _ws.CrystallizeCost >= 0)
+        {
+            BuildInlineText(col, "结晶兵种（逗号分隔）", string.Join(",", _ws.CrystallizeTraits), v =>
+            {
+                _ws.CrystallizeTraits = v.Split(new[] { ',', '，', ' ' }, StringSplitOptions.RemoveEmptyEntries).ToList();
+                Apply();
+            });
+            BuildInlineText(col, "结晶关键词（逗号分隔）", string.Join(",", _ws.CrystallizeKeywords), v =>
+            {
+                _ws.CrystallizeKeywords = v.Split(new[] { ',', '，', ' ' }, StringSplitOptions.RemoveEmptyEntries).ToList();
+                Apply();
+            });
+            BuildInlineText(col, "结晶固有计数（名=值，逗号分隔）",
+                string.Join(",", _ws.CrystallizeCounters.Select(kv => kv.Key + "=" + kv.Value)), v =>
+                {
+                    _ws.CrystallizeCounters = ParseCounterPairs(v);
+                    Apply();
+                });
+        }
+
         _canvasCol.AddChild(col);
+    }
+
+    private void CompileAccelerateTiers()
+    {
+        if (_ctrl.CompileFromBlocks(_ws)) _ws = _ctrl.BlockModel ?? _ws;
+        _insertList = null;
+        _selected = null;
+        EnsureInsertList();
+        Refresh();
     }
 
     private static Control BuildCostSpin(string label, int cur, Action<int> setter)
@@ -584,6 +686,68 @@ public partial class BlockTreeEditorWidget : VBoxContainer
             col.AddChild(fuseBox);
         }
 
+        if (_ws != null && _ctrl != null)
+        {
+            var variants = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            variants.AddChild(new Label { Text = "出牌抉择" });
+            void CommitVariants()
+            {
+                _ctrl.CompileFromBlocks(_ws);
+                _ws = _ctrl.BlockModel ?? _ws;
+                Refresh();
+            }
+            foreach (var variant in _ws.PlayVariantBlocks)
+            {
+                BuildCardIdPicker(variants, "形态", variant.IntB, (id, name) =>
+                { variant.IntB = id; variant.Text = name; CommitVariants(); });
+                BuildConditionSlotEditor(variants, "可选条件", variant.Condition, value =>
+                { variant.Condition = value; CommitVariants(); });
+                var remove = new Button { Text = "移除形态" };
+                remove.Pressed += () => { _ws.PlayVariantBlocks.Remove(variant); CommitVariants(); };
+                variants.AddChild(remove);
+            }
+            BuildCardIdPicker(variants, "加入形态", 0, (id, name) =>
+            {
+                if (id <= 0 || id == _ws.CardId || _ws.PlayVariantBlocks.Any(v => v.IntB == id)) return;
+                _ws.PlayVariantBlocks.Add(new Block { Opcode = "card_play_variant", IntB = id, Text = name });
+                CommitVariants();
+            });
+            col.AddChild(variants);
+        }
+
+        if (_ws != null && _ctrl != null)
+        {
+            var meta = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            meta.AddThemeConstantOverride("separation", 4);
+            var metaTitle = new Label { Text = "固有计数器与自定义进化身材" };
+            metaTitle.AddThemeFontSizeOverride("font_size", 13);
+            metaTitle.AddThemeColorOverride("font_color", new Color("FDE68A"));
+            meta.AddChild(metaTitle);
+
+            BuildInlineText(meta, "固有计数（名=值，如 earth_sigil=4）",
+                string.Join(",", _ws.InnateCounters.Select(kv => kv.Key + "=" + kv.Value)), v =>
+                {
+                    _ws.InnateCounters = ParseCounterPairs(v);
+                    Apply();
+                });
+            if (_ws.Kind == "Follower")
+            {
+                BuildInlineText(meta, "自定义进化身材（攻/血，留空默认）",
+                    _ws.EvolvedStats is { } ev ? $"{ev.Attack}/{ev.Life}" : "", v =>
+                    {
+                        _ws.EvolvedStats = ParseEvoStats(v);
+                        Apply();
+                    });
+                BuildInlineText(meta, "自定义超进化身材（攻/血，留空默认）",
+                    _ws.SuperEvolvedStats is { } sev ? $"{sev.Attack}/{sev.Life}" : "", v =>
+                    {
+                        _ws.SuperEvolvedStats = ParseEvoStats(v);
+                        Apply();
+                    });
+            }
+            col.AddChild(meta);
+        }
+
         foreach (var (key, zh) in DiyZh.Keywords)
         {
             bool isParam = IsParameterizedKw(key);
@@ -644,7 +808,12 @@ public partial class BlockTreeEditorWidget : VBoxContainer
         // 167 §1.1：调色盘收窄到 165px，把空间让给中间画布。
         // 原来 185 + 检视器 265 一起吃掉了右半屏，画布只剩 400 出头，
         // 嵌套两层 if/else 后文字全变成「▸ 对【敌方...」。
-        var scroll = new ScrollContainer { CustomMinimumSize = new Vector2(165, 0), SizeFlagsVertical = Control.SizeFlags.ExpandFill };
+        var scroll = new ScrollContainer
+        {
+            CustomMinimumSize = new Vector2(188, 0),
+            SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+            HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled,
+        };
         SvWbTheme.StyleScroll(scroll);
         var col = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         col.AddThemeConstantOverride("separation", 3);
@@ -659,9 +828,11 @@ public partial class BlockTreeEditorWidget : VBoxContainer
             only.AddThemeColorOverride("font_color", new Color("FDE68A"));
             col.AddChild(only);
 
-            var bd = new Button
+            var bd = new PaletteDragButton
             {
-                Text = "+ 构筑规则修正",
+                Opcode = "act_deck_mod",
+                DragAccent = ShapeColor(BlockShape.Pill),
+                Text = "⠿ 构筑规则修正",
                 CustomMinimumSize = new Vector2(0, 26),
                 SizeFlagsHorizontal = SizeFlags.ExpandFill,
             };
@@ -679,14 +850,20 @@ public partial class BlockTreeEditorWidget : VBoxContainer
             col.AddChild(h);
             foreach (var (op, label) in items)
             {
-                var b = new Button
+                string captured = op;
+                var accentCol = ShapeColor(DiyBlockModel.ShapeOf(captured));
+                var b = new PaletteDragButton
                 {
-                    Text = "+ " + label,
-                    CustomMinimumSize = new Vector2(0, 26),
+                    Opcode = captured,
+                    DragAccent = accentCol,
+                    Text = "⠿ " + label,
+                    Alignment = HorizontalAlignment.Left,
+                    ClipText = true,
+                    CustomMinimumSize = new Vector2(0, 28),
                     SizeFlagsHorizontal = SizeFlags.ExpandFill,
                 };
-                string captured = op;
-                SvWbTheme.StyleButton(b, customAccent: ShapeColor(DiyBlockModel.ShapeOf(captured)));
+                SvWbTheme.StyleButton(b, customAccent: accentCol);
+                b.AddThemeFontSizeOverride("font_size", 12);
                 b.Pressed += () => InsertBlock(captured);
                 col.AddChild(b);
             }
@@ -722,26 +899,15 @@ public partial class BlockTreeEditorWidget : VBoxContainer
 
         var root = _ctrl?.RootListOf(_scopeTab) ?? ScopeRootFallback() ?? new List<Block>();
 
-        var bar = new HBoxContainer();
-        var focusLbl = new Label
+        var tipLbl = new Label
         {
-            Text = _insertList == null ? "插入点：未指定" : "插入点：动作序列（" + _insertList.Count + " 项）",
+            Text = "提示：左侧拖「事件帽」到画布，拖「动作」到对应事件槽内插入。",
+            AutowrapMode = TextServer.AutowrapMode.WordSmart,
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
         };
-        focusLbl.AddThemeFontSizeOverride("font_size", 11);
-        focusLbl.AddThemeColorOverride("font_color", new Color("7DD3FC"));
-        bar.AddChild(focusLbl);
-
-        var toRoot = new Button { Text = "设为域根", CustomMinimumSize = new Vector2(0, 26) };
-        SvWbTheme.StyleButton(toRoot);
-        toRoot.Pressed += () =>
-        {
-            _insertList = root;
-            _ctrl?.SetActiveInsertList(root);
-            RedrawCanvas();
-        };
-        bar.AddChild(toRoot);
-        _canvasCol.AddChild(bar);
+        tipLbl.AddThemeFontSizeOverride("font_size", 11);
+        tipLbl.AddThemeColorOverride("font_color", new Color("7DD3FC"));
+        _canvasCol.AddChild(tipLbl);
 
         // 这两个面板必须在「域为空」的提前返回**之前**渲染：
         // 激奏/结晶费用框正是用来把空域开启的 —— 藏在空域提示后面就等于永远看不见。
@@ -752,7 +918,7 @@ public partial class BlockTreeEditorWidget : VBoxContainer
 
         if (root.Count == 0)
         {
-            var hint = new Label { Text = "（此能力域为空：从左侧调色盘点「事件帽」开始）", AutowrapMode = TextServer.AutowrapMode.WordSmart };
+            var hint = new Label { Text = "（此能力域为空：从左侧拖动「事件帽」积木到此处开始）", AutowrapMode = TextServer.AutowrapMode.WordSmart };
             hint.AddThemeFontSizeOverride("font_size", 11);
             hint.AddThemeColorOverride("font_color", SvWbTheme.TextMuted);
             _canvasCol.AddChild(hint);
@@ -912,21 +1078,7 @@ public partial class BlockTreeEditorWidget : VBoxContainer
         titleLbl.AddThemeColorOverride("font_color", isFocus ? new Color("FEF08A") : SvWbTheme.TextSecondary);
         bar.AddChild(titleLbl);
 
-        var focusBtn = new Button
-        {
-            Text = isFocus ? "● 当前插入点" : "⊕ 设为插入点",
-            CustomMinimumSize = new Vector2(0, 24),
-        };
-        SvWbTheme.StyleButton(focusBtn, isPrimary: isFocus,
-                              customAccent: isFocus ? SvWbTheme.AccentGold : (Color?)null);
-        focusBtn.AddThemeFontSizeOverride("font_size", 11);
-        focusBtn.Pressed += () =>
-        {
-            _insertList = list;
-            _ctrl?.SetActiveInsertList(list);
-            RedrawCanvas();
-        };
-        bar.AddChild(focusBtn);
+        // 已移除「设为插入点」按钮：直接从左侧拖动动作积木放入此槽即可插入。
 
         if (onRemoveBranch != null)
         {
@@ -944,13 +1096,35 @@ public partial class BlockTreeEditorWidget : VBoxContainer
         }
         else
         {
-            var emptyHint = new Label { Text = "    （空槽位：点「⊕ 设为插入点」后从左侧点选动作积木）" };
+            var emptyHint = new Label { Text = "    （空槽位：从左侧拖动动作积木到此处插入）" };
             emptyHint.AddThemeFontSizeOverride("font_size", 11);
             emptyHint.AddThemeColorOverride("font_color", SvWbTheme.TextMuted);
             col.AddChild(emptyHint);
         }
 
-        return hbox;
+        var slotDrop = new BlockDropSlot
+        {
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            CanAcceptOpcode = op => !string.IsNullOrEmpty(op),
+            OnOpcodeDropped = op =>
+            {
+                if (DiyBlockModel.ShapeOf(op) == BlockShape.Hat || op == "act_deck_mod")
+                {
+                    // 拖动事件帽释放到既有事件帽内部时，不显示禁止，直接在画布末尾追加新事件帽。
+                    _selected = null;
+                    InsertBlock(op);
+                    return;
+                }
+                if (list == null) return;
+                _insertList = list;
+                _selected = null;
+                _ctrl?.SetActiveInsertList(list);
+                InsertBlock(op);
+            },
+        };
+        slotDrop.AddThemeStyleboxOverride("panel", new StyleBoxEmpty());
+        slotDrop.AddChild(hbox);
+        return slotDrop;
     }
 
     /// <summary>28×28 的迷你操作钮。必须 ShrinkCenter —— 否则会随父容器纵向拉成高柱。</summary>
@@ -1200,6 +1374,9 @@ public partial class BlockTreeEditorWidget : VBoxContainer
     {
         switch (b.Opcode)
         {
+            case "act_preserved_ast":
+                col.AddChild(new Label { Text = b.Text, AutowrapMode = TextServer.AutowrapMode.WordSmart });
+                break;
             case "hat_self_event":
             case "hat_watch_event":
             case "hat_passive":
@@ -1210,6 +1387,9 @@ public partial class BlockTreeEditorWidget : VBoxContainer
                 if (b.Opcode == "hat_watch_event")
                     BuildTargetSlotEditor(col, "监听的随从", b.Target,
                                           v => { b.Target = v; Apply(); });
+                if (b.Target2 != null || b.Text is "OnAttack" or "OnClash" or "OnAttackDamage" or "OnAttackDestroy" or "OnAttacked")
+                    BuildTargetSlotEditor(col, "事件目标条件 (vs)", b.Target2,
+                                          v => { b.Target2 = v; Apply(); });
 
                 // 167 §3.2：补齐事件帽的 5 个隐藏属性。
                 // 这些字段编译器全都认，但检视器从来不给玩家改 ——
@@ -1241,9 +1421,9 @@ public partial class BlockTreeEditorWidget : VBoxContainer
                                    v => { b.FlagB = v; Apply(); });
                 }
 
-                // 5) 并列触发事件（如「入场曲或融合时」）
+                // 5) 并列触发事件（支持全部 CoreEvent）
                 BuildEnumCombo(col, "并列事件",
-                    new[] { ("", "无"), ("OnFuse", "融合时"), ("OnDestroy", "谢幕曲"), ("OnAttack", "攻击时") },
+                    [("", "无"), ..DiyZh.Events],
                     b.EnumB ?? "", v => { b.EnumB = string.IsNullOrEmpty(v) ? null : v; Apply(); });
                 BuildHatCostPanel(col, b);
                 break;
@@ -1284,9 +1464,36 @@ public partial class BlockTreeEditorWidget : VBoxContainer
                 BuildNumberSlotEditor(col, "伤害值", b.Number, v => { b.Number = v; Apply(); });
                 break;
 
+            case "act_ordered_damage":
+                BuildTargetSlotEditor(col, "对谁造成伤害", b.Target, v => { b.Target = v; Apply(); });
+                BuildTextEditor(col, "按顺序填入伤害值，用逗号分隔", b.Text, v => { b.Text = v; Apply(); });
+                break;
+
             case "act_restore":
                 BuildTargetSlotEditor(col, "回复谁", b.Target, v => { b.Target = v; Apply(); });
                 BuildNumberSlotEditor(col, "回复量", b.Number, v => { b.Number = v; Apply(); });
+                break;
+
+            case "act_adjust_life":
+                BuildTargetSlotEditor(col, "目标", b.Target, v => { b.Target = v; Apply(); });
+                BuildNumberSlotEditor(col, "目标生命值", b.Number, v => { b.Number = v; Apply(); });
+                break;
+
+            case "act_reset_attack":
+                BuildTargetSlotEditor(col, "重置谁的攻击状态", b.Target, v => { b.Target = v; Apply(); });
+                break;
+
+            case "act_spend_necromancy":
+                BuildNumberSlotEditor(col, "所需墓场点数", b.Number, v => { b.Number = v; Apply(); });
+                break;
+            case "act_spend_pp":
+                BuildNumberSlotEditor(col, "所需能量点", b.Number, v => { b.Number = v; Apply(); });
+                break;
+            case "act_spend_ep":
+                BuildNumberSlotEditor(col, "所需进化点", b.Number, v => { b.Number = v; Apply(); });
+                break;
+            case "act_spend_earth_rite":
+                BuildNumberSlotEditor(col, "消耗蓄积/土之印层数", b.Number, v => { b.Number = v; Apply(); });
                 break;
 
             case "act_draw":
@@ -1299,6 +1506,11 @@ public partial class BlockTreeEditorWidget : VBoxContainer
                 BuildEnumCombo(col, "方式", DiyZh.StatOps, b.EnumA, v => { b.EnumA = v; Apply(); });
                 BuildNumberSlotEditor(col, "攻击力", b.Number, v => { b.Number = v; Apply(); });
                 BuildNumberSlotEditor(col, "生命值", b.Number2, v => { b.Number2 = v; Apply(); });
+                break;
+            case "act_multiply_stats":
+                BuildTargetSlotEditor(col, "对谁", b.Target, v => { b.Target = v; Apply(); });
+                BuildNumberSlotEditor(col, "攻击力倍率", b.Number, v => { b.Number = v; Apply(); });
+                BuildNumberSlotEditor(col, "生命值倍率", b.Number2, v => { b.Number2 = v; Apply(); });
                 break;
 
             // 修改计数器（167 §3.1）：原来落进 default 分支，
@@ -1327,9 +1539,12 @@ public partial class BlockTreeEditorWidget : VBoxContainer
 
                 BuildNumberSlotEditor(col, "数值", b.Number, v => { b.Number = v; Apply(); });
 
-                // 留空 = 我方主战者；指定目标 = 该实体的计数器（手牌魔力增幅 / 护符倒计数）
-                BuildTargetSlotEditor(col, "作用实体（留空=我方主战者）", b.Target,
-                                      v => { b.Target = v; Apply(); });
+                // 留空 = 主战者；指定目标 = 该实体的计数器（手牌魔力增幅 / 护符倒计数）
+                BuildTargetSlotEditor(col, "作用实体（留空=主战者）", b.Target,
+                                      v => { b.Target = v; Apply(rebuildInspector: true); });
+                if (b.Target == null)
+                    BuildEnumCombo(col, "主战者归属", new[] { ("Self", "我方"), ("Opponent", "敌方") },
+                        b.EnumB ?? "Self", v => { b.EnumB = v; Apply(); });
                 break;
             }
             case "act_grant_kw":
@@ -1344,6 +1559,9 @@ public partial class BlockTreeEditorWidget : VBoxContainer
                     Apply();
                 });
                 BuildTargetSlotEditor(col, "给予谁", b.Target, v => { b.Target = v; Apply(); });
+                if (b.Opcode == "act_grant_kw")
+                    BuildEnumCombo(col, "持续时间", DiyZh.Durations, b.EnumB ?? "Permanent",
+                        v => { b.EnumB = v; Apply(); });
                 if (IsParameterizedKw(b.Text))
                     BuildNumberSlotEditor(col, "参数数值 (N)", b.Number, v => { b.Number = v; Apply(); });
                 break;
@@ -1368,22 +1586,31 @@ public partial class BlockTreeEditorWidget : VBoxContainer
                 BuildNumberSlotEditor(col, "份数", b.Number, v => { b.Number = v; Apply(); });
                 break;
 
-            // 从卡池发现：筛选条件 + 候选展示数 + 选取张数 + 去向
+            // 从卡池发现：筛选条件 + 候选展示数(固定或动态) + 选取张数(固定或动态) + 去向
             case "act_discover":
                 BuildTargetSlotEditor(col, "筛选条件", b.Target, v => { b.Target = v; Apply(); });
-                // IntA / IntB 是 int 字段，不是积木槽位，用 SpinBox 直接编辑。
-                BuildIntSpin(col, "候选展示数", b.IntB > 0 ? b.IntB : 3,
+                BuildIntSpin(col, "固定候选展示数", b.IntB > 0 ? b.IntB : 3,
                              v => { b.IntB = v; Apply(); });
-                BuildIntSpin(col, "选取张数", b.IntA > 0 ? b.IntA : 1,
+                BuildNumberSlotEditor(col, "动态候选数 (可选，优先于固定数)", b.Number2,
+                                      v => { b.Number2 = v; Apply(); });
+                BuildIntSpin(col, "固定选取张数", b.IntA > 0 ? b.IntA : 1,
                              v => { b.IntA = v; Apply(); });
+                BuildNumberSlotEditor(col, "动态选取张数 (可选)", b.Number,
+                                      v => { b.Number = v; Apply(); });
                 BuildEnumCombo(col, "去向",
-                    new[] { ("hand", "手牌"), ("board", "战场"), ("deck", "牌组") },
+                    new[] { ("hand", "手牌"), ("board", "战场"), ("deck", "牌组"), ("exarea", "额外区") },
                     b.EnumA ?? "hand", v => { b.EnumA = v; Apply(); });
                 break;
 
-            // 亡者召还：只需费用上限 N（原实现还给了无意义的卡名框）
+            // 亡者召还：费用上限 + 归属 + 附加条件过滤 + 输出槽位
             case "act_reanimate":
                 BuildNumberSlotEditor(col, "费用上限", b.Number, v => { b.Number = v; Apply(); });
+                BuildEnumCombo(col, "发动方", new[] { ("Self", "我方"), ("Opponent", "敌方") },
+                    b.EnumA ?? "Self", v => { b.EnumA = v; Apply(); });
+                BuildConditionSlotEditor(col, "附加过滤条件 (where，可空)", b.Condition,
+                    v => { b.Condition = v; Apply(); });
+                BuildTextEditor(col, "输出槽位（留空默认 $created）", b.Text2 ?? "",
+                    v => { b.Text2 = v; Apply(); });
                 break;
 
             // 使目标变身：变谁 + 变成哪张卡
@@ -1405,11 +1632,13 @@ public partial class BlockTreeEditorWidget : VBoxContainer
                     b.EnumA ?? "Self", v => { b.EnumA = v; Apply(); });
                 break;
 
-            // 赋予目标子能力：赋予谁 + 持续时间（子能力本身在画布凹槽里编辑）
+            // 赋予目标子能力：赋予谁 + 持续时间 + 唯一不叠加键（子能力本身在画布凹槽里编辑）
             case "act_grant_entity_ability":
                 BuildTargetSlotEditor(col, "赋予谁", b.Target, v => { b.Target = v; Apply(); });
-                BuildEnumCombo(col, "持续时间", DiyZh.Durations, b.EnumB ?? "Permanent",
-                               v => { b.EnumB = v; Apply(); });
+                BuildEnumCombo(col, "持续时间", DiyZh.Durations, b.EnumA ?? b.EnumB ?? "Permanent",
+                               v => { b.EnumA = v; Apply(); });
+                BuildTextEditor(col, "唯一键（填任意标识则无法重复叠加，留空可叠加）", b.Text ?? "",
+                                v => { b.Text = string.IsNullOrWhiteSpace(v) ? null : v.Trim(); Apply(); });
                 break;
 
             // 赋予计数器常驻能力：选计数器，子能力在画布凹槽里编辑
@@ -1437,10 +1666,66 @@ public partial class BlockTreeEditorWidget : VBoxContainer
             case "act_mark_victory":
                 break;
 
+            case "act_extra_turn":
+                BuildEnumCombo(col, "获得者", new[] { ("Self", "我方"), ("Opponent", "敌方") },
+                    b.EnumA ?? "Self", v => { b.EnumA = v; Apply(); });
+                BuildNumberSlotEditor(col, "回合数", b.Number, v => { b.Number = v; Apply(); });
+                break;
+
+            case "act_win_match":
+                BuildEnumCombo(col, "胜方", new[] { ("Self", "我方"), ("Opponent", "敌方") },
+                    b.EnumA ?? "Self", v => { b.EnumA = v; Apply(); });
+                break;
+
+            case "act_merge_board":
+                BuildTargetSlotEditor(col, "配对素材", b.Target, v => { b.Target = v; Apply(); });
+                BuildBoolCheck(col, "两件素材均来自目标", b.FlagA, v => { b.FlagA = v; Apply(); });
+                BuildCardIdPicker(col, "结果卡", b.IntB, (id, name) => { b.IntB = id; b.Text = name; Apply(); });
+                BuildEnumCombo(col, "素材去向", new[] { ("Banish", "消失"), ("Remove", "直接移除") },
+                    b.EnumA ?? "Banish", v => { b.EnumA = v; Apply(); });
+                BuildTextEditor(col, "结果槽位", b.Text2 ?? "$created", v => { b.Text2 = v; Apply(); });
+                break;
+
+            case "act_burial_rite":
+                BuildNumberSlotEditor(col, "随从数量", b.Number, v => { b.Number = v; Apply(); });
+                BuildTextEditor(col, "素材槽位", b.Text2 ?? "$selected", v => { b.Text2 = v; Apply(); });
+                break;
+
+            case "act_mount_pilot":
+                BuildTargetSlotEditor(col, "操控者", b.Target, v => { b.Target = v; Apply(); });
+                BuildEnumCombo(col, "回场状态", new[] { ("Fresh", "重置"), ("Preserve", "保留") },
+                    b.FlagA ? "Preserve" : "Fresh", v => { b.FlagA = v == "Preserve"; Apply(); });
+                break;
+
+            case "act_affiliation":
+                BuildTargetSlotEditor(col, "目标", b.Target, v => { b.Target = v; Apply(); });
+                BuildTextEditor(col, "新职业", b.Text, v => { b.Text = v; Apply(); });
+                BuildTextEditor(col, "新兵种", b.Text2, v => { b.Text2 = v; Apply(); });
+                BuildTextEditor(col, "要替换的兵种", b.EnumA, v => { b.EnumA = v; Apply(); });
+                BuildBoolCheck(col, "清空原有兵种", b.FlagA, v => { b.FlagA = v; Apply(); });
+                break;
+
+            case "act_copy_abilities":
+                BuildTargetSlotEditor(col, "从谁获得", b.Target, v => { b.Target = v; Apply(); });
+                BuildBoolCheck(col, "夺取谢幕曲", b.FlagA, v => { b.FlagA = v; Apply(rebuildInspector: true); });
+                if (!b.FlagA)
+                    BuildEnumCombo(col, "能力时机", new[] { ("OnDestroy", "谢幕曲"), ("OnAttack", "攻击时"),
+                        ("OnClash", "交战时"), ("OnEvolve", "进化时"), ("OnPlay", "出牌时") },
+                        b.Text ?? "OnDestroy", v => { b.Text = v; Apply(); });
+                break;
+
+            case "act_duplicate_hand_additions":
+                BuildCardIdPicker(col, "加手翻倍的卡牌", b.IntB, (id, name) => { b.IntB = id; b.Text = name; Apply(); });
+                BuildEnumCombo(col, "受益方", new[] { ("Self", "我方"), ("Opponent", "敌方") },
+                    b.EnumA ?? "Self", v => { b.EnumA = v; Apply(); });
+                break;
+
             // 弃牌：弃谁 + 张数
             case "act_discard":
                 BuildTargetSlotEditor(col, "弃谁的牌", b.Target, v => { b.Target = v; Apply(); });
                 BuildNumberSlotEditor(col, "张数", b.Number, v => { b.Number = v; Apply(); });
+                BuildTextEditor(col, "舍弃结果槽位（可空）", b.Text2 == TargetSpec.SlotCreated ? "" : b.Text2,
+                    v => { b.Text2 = v; Apply(); });
                 break;
 
             case "act_summon":
@@ -1470,7 +1755,16 @@ public partial class BlockTreeEditorWidget : VBoxContainer
                                v => { b.EnumA = v; Apply(); });
                 BuildEnumCombo(col, "伤害来源", DiyZh.SourceMasks, b.EnumB,
                                v => { b.EnumB = v; Apply(); });
+                BuildEnumCombo(col, "增减方向", new[] { ("1", "减伤 / 上限"), ("0", "增伤") },
+                               b.EnumC == "0" ? "0" : "1", v => { b.EnumC = v; Apply(); });
                 BuildNumberSlotEditor(col, "数值", b.Number, v => { b.Number = v; Apply(); });
+                BuildNumberSlotEditor(col, "生效伤害阈值 (max_incoming，<=此值才生效，可空)", b.Number2,
+                                      v => { b.Number2 = v; Apply(); });
+                BuildIntSpin(col, "生效次数限制 (charges，0=不限)",
+                             int.TryParse(b.Text, out var curCharges) ? curCharges : 0,
+                             v => { b.Text = v > 0 ? v.ToString() : ""; Apply(); });
+                BuildEnumCombo(col, "持续时间", DiyZh.Durations, string.IsNullOrWhiteSpace(b.Text2) ? "Permanent" : b.Text2,
+                               v => { b.Text2 = v; Apply(); });
                 break;
 
             case "act_deck_mod":
@@ -1499,6 +1793,28 @@ public partial class BlockTreeEditorWidget : VBoxContainer
                 BuildNumberSlotEditor(col, "数值", b.Number, v => { b.Number = v; Apply(); });
                 break;
         }
+    }
+
+    private static Dictionary<string, int> ParseCounterPairs(string text)
+    {
+        var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(text)) return map;
+        foreach (var part in text.Split(new[] { ',', '，' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var kv = part.Split('=');
+            if (kv.Length == 2 && !string.IsNullOrWhiteSpace(kv[0]) && int.TryParse(kv[1].Trim(), out int val))
+                map[kv[0].Trim()] = val;
+        }
+        return map;
+    }
+
+    private static EvolutionStats? ParseEvoStats(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        var parts = text.Trim().Split('/');
+        if (parts.Length == 2 && int.TryParse(parts[0].Trim(), out int a) && int.TryParse(parts[1].Trim(), out int l) && a >= 0 && l >= 1)
+            return new EvolutionStats(a, l);
+        return null;
     }
 
     /// <summary>卡号的画布显示名：《中文名》，退回卡名，再退回 #卡号。</summary>
@@ -2005,16 +2321,12 @@ public partial class BlockTreeEditorWidget : VBoxContainer
                 BuildBoolCheck(nb, "不同名卡牌 (distinct)", cur.FlagE, v => { cur.FlagE = v; setter(cur); });
                 BuildBoolCheck(nb, "仅限重复卡牌", cur.FlagC, v => { cur.FlagC = v; setter(cur); });
 
-                // 历史池
-                BuildEnumCombo(nb, "取牌范围",
-                    new[] { ("", "当前区域实时"), ("DestroyedThisMatch", "本局已破坏"),
-                            ("DestroyedThisTurn", "本回合已破坏"), ("EnteredThisMatch", "本局已进场") },
+                // 历史池（全量 14 种）
+                BuildEnumCombo(nb, "取牌范围", DiyZh.HistoryScopes,
                     cur.EnumB ?? "", v => { cur.EnumB = string.IsNullOrEmpty(v) ? null : v; setter(cur); });
 
-                // 排序与截断
-                BuildEnumCombo(nb, "排序属性",
-                    new[] { ("", "不排序"), ("Attack", "攻击力"), ("Life", "生命值"),
-                            ("Cost", "费用"), ("BaseCost", "基础费用") },
+                // 排序与截断（全量 7 种）
+                BuildEnumCombo(nb, "排序属性", DiyZh.SortKeys,
                     cur.EnumC ?? "", v => { cur.EnumC = string.IsNullOrEmpty(v) ? null : v; setter(cur); });
                 BuildBoolCheck(nb, "从高到低排序", cur.FlagD, v => { cur.FlagD = v; setter(cur); });
                 BuildIntSpin(nb, "取前 N 项(0=全部)", cur.IntC, v => { cur.IntC = v; setter(cur); });
@@ -2024,7 +2336,7 @@ public partial class BlockTreeEditorWidget : VBoxContainer
     }
 
     private static readonly string[] NumOps =
-        { "num_const", "num_rand", "num_counter", "num_prop", "num_count", "num_arith" };
+        { "num_const", "num_rand", "num_split", "num_counter", "num_prop", "num_count", "num_arith" };
 
     private void BuildNumberSlotEditor(VBoxContainer col, string label, Block cur, Action<Block> setter)
     {
@@ -2055,6 +2367,7 @@ public partial class BlockTreeEditorWidget : VBoxContainer
             var made = new Block { Opcode = op };
             if (op == "num_const") made.IntA = cur?.IntA ?? 1;
             else if (op == "num_rand") { made.IntA = 2; made.IntB = 10; made.IntC = 0; }
+            else if (op == "num_split") { made.Text = "pp"; made.IntA = 2; }
             else if (op == "num_counter") made.Text = "pp";
             else if (op == "num_prop") made.EnumA = "Attack";
             else if (op == "num_arith")
@@ -2064,7 +2377,7 @@ public partial class BlockTreeEditorWidget : VBoxContainer
                 made.Number2 = new Block { Opcode = "num_const", IntA = 1 };
             }
             // 179 号文档 C1：新增四种数值孔位的创建默认值。
-            else if (op == "num_sum")
+            else if (op is "num_sum" or "num_max_of" or "num_min_of")
             {
                 made.EnumA = "Attack";
                 made.Target = null;
@@ -2097,10 +2410,20 @@ public partial class BlockTreeEditorWidget : VBoxContainer
                 BuildInlineInt(box, "变量槽", cur.IntC, v => { cur.IntC = v; setter(cur); });
             }
             else if (cur.Opcode == "num_counter")
+            {
                 // 必须用 AvailableCounters()：只列 DiyZh.Counters 的话，
                 // 卡池里自定义的计数器在「读取」这一侧永远选不到 ——
                 // 能做「使电能+1」，却写不出「若电能 >= 5」。
                 BuildEnumCombo(box, "计数器", AvailableCounters(), cur.Text ?? "pp", v => { cur.Text = v; setter(cur); });
+                BuildEnumCombo(box, "计数器归属", new[] { ("", "按当前作用域"), ("Self", "我方主战者"), ("Opponent", "对手主战者") },
+                    cur.EnumA ?? "", v => { cur.EnumA = v; setter(cur); });
+            }
+            else if (cur.Opcode == "num_split")
+            {
+                BuildEnumCombo(box, "计数器", AvailableCounters(), cur.Text ?? "pp", v => { cur.Text = v; setter(cur); });
+                BuildInlineInt(box, "拆分份数", cur.IntA, v => { cur.IntA = v; setter(cur); });
+                BuildInlineInt(box, "第几份（从 0 开始）", cur.IntB, v => { cur.IntB = v; setter(cur); });
+            }
             else if (cur.Opcode == "num_prop")
             {
                 BuildEnumCombo(box, "读取属性", DiyZh.Stats, cur.EnumA ?? "Attack", v => { cur.EnumA = v; setter(cur); });
@@ -2114,7 +2437,18 @@ public partial class BlockTreeEditorWidget : VBoxContainer
                 // 统计目标数量同样必须指定集合。
                 BuildTargetSlotEditor(box, "统计哪个集合", cur.Target, v => { cur.Target = v; setter(cur); });
             }
-            else if (cur.Opcode == "num_sum")
+            else if (cur.Opcode == "num_max_group")
+            {
+                BuildTargetSlotEditor(box, "统计同费最大张数的集合", cur.Target, v => { cur.Target = v; setter(cur); });
+            }
+            else if (cur.Opcode == "num_clamp")
+            {
+                var vb = new VBoxContainer(); box.AddChild(vb);
+                BuildNumberSlotEditor(vb, "原始数值", cur.Number, v => { cur.Number = v; setter(cur); });
+                BuildIntSpin(box, "下限 (Min)", cur.IntA, v => { cur.IntA = v; setter(cur); });
+                BuildIntSpin(box, "上限 (Max)", cur.IntB, v => { cur.IntB = v; setter(cur); });
+            }
+            else if (cur.Opcode is "num_sum" or "num_max_of" or "num_min_of")
             {
                 BuildEnumCombo(box, "统计属性", DiyZh.Stats, cur.EnumA ?? "Attack", v => { cur.EnumA = v; setter(cur); });
                 BuildTargetSlotEditor(box, "统计哪个集合", cur.Target, v => { cur.Target = v; setter(cur); });
@@ -2162,7 +2496,7 @@ public partial class BlockTreeEditorWidget : VBoxContainer
 
     private static readonly string[] CondOps =
         { "bool_compare", "bool_exists", "bool_has_kw", "bool_has_trait",
-          "bool_has_clan", "bool_has_state", "bool_and", "bool_or", "bool_not" };
+          "bool_has_clan", "bool_has_state", "bool_keyword_gained", "bool_other_than", "bool_and", "bool_or", "bool_not" };
 
     private void BuildConditionSlotEditor(VBoxContainer col, string label, Block cur, Action<Block> setter)
     {
@@ -2248,7 +2582,7 @@ public partial class BlockTreeEditorWidget : VBoxContainer
             //   bool_has_kw / bool_has_trait 读 Text；
             //   bool_has_clan 读 Clan（本编辑器暂留文本）；
             //   bool_has_state 读 **EnumA**（写 Text 会静默落进默认 Damaged）。
-            else if (cur.Opcode == "bool_has_kw")
+            else if (cur.Opcode is "bool_has_kw" or "bool_keyword_gained")
                 BuildEnumCombo(box, "关键词", DiyZh.Keywords, cur.Text ?? "ward", v => { cur.Text = v; setter(cur); });
             else if (cur.Opcode == "bool_has_state")
                 BuildEnumCombo(box, "状态", DiyZh.States, cur.EnumA ?? "Evolved", v => { cur.EnumA = v; setter(cur); });
@@ -2258,6 +2592,9 @@ public partial class BlockTreeEditorWidget : VBoxContainer
                 BuildEnumCombo(box, "兵种", AvailableTraits(), cur.Text ?? "", v => { cur.Text = v; setter(cur); });
             else if (cur.Opcode == "bool_has_clan")
                 BuildEnumCombo(box, "职业", AvailableClans(), cur.Text ?? "", v => { cur.Text = v; setter(cur); });
+            else if (cur.Opcode is "bool_has_accelerate" or "bool_has_fanfare")
+                BuildTargetSlotEditor(box, "判定对象（筛选时默认为候选卡）", cur.Target,
+                    v => { cur.Target = v; setter(cur); });
             // 179 号文档 C1：这两项在 DiyZh.CondOps 里已加了下拉入口，
             // 但检视器缺 UI —— 玩家选中后下方一片空白，等于点了没反应。
             else if (cur.Opcode == "bool_has_card_name")
@@ -2274,7 +2611,12 @@ public partial class BlockTreeEditorWidget : VBoxContainer
             else if (cur.Opcode == "bool_not")
             {
                 var nb = new VBoxContainer(); box.AddChild(nb);
-                BuildConditionSlotEditor(nb, "内层条件", cur.Condition, v => { cur.Condition = v; setter(cur); });
+                BuildConditionSlotEditor(nb, "内层条件", cur.Condition ?? cur.Stacks?.FirstOrDefault(), v =>
+                {
+                    cur.Condition = v;
+                    cur.Stacks?.Clear();
+                    setter(cur);
+                });
             }
             else if (cur.Opcode == "bool_and" || cur.Opcode == "bool_or")
             {
@@ -2324,6 +2666,26 @@ public partial class BlockTreeEditorWidget : VBoxContainer
                 BuildTargetSlotEditor(box, "存在的目标集合", cur.Target, v => { cur.Target = v; setter(cur); });
                 var nb = new VBoxContainer(); box.AddChild(nb);
                 BuildNumberSlotEditor(nb, "至少有几个", cur.Number, v => { cur.Number = v; setter(cur); });
+            }
+            else if (cur.Opcode == "bool_other_than")
+            {
+                BuildBoolCheck(box, "匹配同一目标", cur.FlagA, v => { cur.FlagA = v; setter(cur); });
+                BuildTargetSlotEditor(box, "比较目标", cur.Target, v => { cur.Target = v; setter(cur); });
+                BuildTextEditor(box, "参照槽位", cur.Text ?? "$selected", v => { cur.Text = v; setter(cur); });
+            }
+            else if (cur.Opcode == "bool_is_previous")
+            {
+                BuildTextEditor(box, "参照槽位", cur.Text ?? "$selected", v => { cur.Text = v; setter(cur); });
+            }
+            else if (cur.Opcode == "bool_shares_trait")
+            {
+                BuildTargetSlotEditor(box, "主语目标", cur.Target, v => { cur.Target = v; setter(cur); });
+                BuildTargetSlotEditor(box, "参照目标", cur.Target2, v => { cur.Target2 = v; setter(cur); });
+            }
+            else if (cur.Opcode == "bool_deck_rule")
+            {
+                BuildEnumCombo(box, "牌库规则", DiyZh.DeckRules, cur.EnumA ?? "NoDuplicates", v => { cur.EnumA = v; setter(cur); });
+                BuildEnumCombo(box, "所属玩家", new[] { ("Self", "我方"), ("Opponent", "敌方") }, cur.EnumB ?? "Self", v => { cur.EnumB = v; setter(cur); });
             }
         }
         col.AddChild(box);
@@ -2435,15 +2797,21 @@ public partial class BlockTreeEditorWidget : VBoxContainer
             // 自定义计数器（sword_intent）的中文名只在 Glossary 里，
             // 静态表查不到 —— 必须落到印刷器（181 号文档 5）。
             "num_counter" => "【" + CounterZhOf(numBlk.Text) + "】",
+            "num_event_amount" => "本次触发事件的数值",
+            "num_event_secondary_amount" => "本次触发事件的第二数值",
             "num_count" => "统计数量",
+            "num_max_group" => "同费最大张数",
             "num_prop" => (numBlk.EnumA ?? "属性"),
             "num_rand" => "随机" + numBlk.IntA + "~" + numBlk.IntB,
             "num_arith" => "(" + (numBlk.EnumA ?? "+") + ")",
             // 180 号文档 D8：这四种数值块的画布文案，缺了会在积木上显示英文 opcode。
             "num_sum" => "属性总和(" + (numBlk.EnumA ?? "Attack") + ")",
+            "num_max_of" => "集合最大值(" + (numBlk.EnumA ?? "Attack") + ")",
+            "num_min_of" => "集合最小值(" + (numBlk.EnumA ?? "Attack") + ")",
             "num_distinct" => "不同名数量",
             "num_cond" => "条件取值",
             "num_extreme" => (numBlk.EnumA == "Min" ? "最小值" : "最大值"),
+            "num_clamp" => $"钳制({numBlk.IntA}~{numBlk.IntB})",
             _ => string.IsNullOrEmpty(numBlk.Opcode) ? fallback.ToString() : numBlk.Opcode,
         };
     }
@@ -2461,11 +2829,27 @@ public partial class BlockTreeEditorWidget : VBoxContainer
             case "c_repeat": return "重复 " + NumText(blk.Number, 2) + " 次";
             case "c_repeat_until": return "重复直到条件成立";
             case "act_mark_victory": return "将牌组底设为【胜利卡】";
+            case "act_extra_turn": return (blk.EnumA == "Opponent" ? "敌方" : "我方") + "获得 " + NumText(blk.Number, 1) + " 个额外回合";
+            case "act_win_match": return (blk.EnumA == "Opponent" ? "敌方" : "我方") + "获得本局胜利";
+            case "act_lose_this_ability": return "失去此能力";
+            case "act_merge_board": return "合成到 " + (blk.Text ?? "#" + blk.IntB);
+            case "act_burial_rite": return "葬送 " + NumText(blk.Number, 1) + " 张随从";
+            case "act_mount_pilot": return "使目标操控此随从";
+            case "act_affiliation": return "改变目标的职业或兵种";
+            case "act_copy_abilities": return blk.FlagA ? "夺取谢幕曲" : "复制目标的触发能力";
+            case "act_duplicate_hand_additions": return "指定卡牌加手翻倍";
             case "c_for_each": return "对每个目标";
             case "c_mode": return "模式抉择（选 " + NumText(blk.Number, blk.IntA) + " 个）";
             case "act_damage": return "对【" + DescribeTargetShort(blk.Target) + "】造成【" + NumText(blk.Number, 2) + "】点伤害";
             case "act_split_damage": return "向【" + DescribeTargetShort(blk.Target) + "】分配【" + NumText(blk.Number, 2) + "】点伤害";
+            case "act_ordered_damage": return "对【" + DescribeTargetShort(blk.Target) + "】依次造成【" + blk.Text + "】点伤害";
             case "act_restore": return "为【" + DescribeTargetShort(blk.Target) + "】回复【" + NumText(blk.Number, 2) + "】点生命";
+            case "act_adjust_life": return "通过伤害或回复使【" + DescribeTargetShort(blk.Target) + "】的生命变为【" + NumText(blk.Number, 10) + "】";
+            case "act_reset_attack": return "重置【" + DescribeTargetShort(blk.Target) + "】的攻击状态";
+            case "act_spend_necromancy": return "发动唤灵 " + NumText(blk.Number, 1);
+            case "act_spend_pp": return "支付能量点 " + NumText(blk.Number, 1);
+            case "act_spend_ep": return "支付进化点 " + NumText(blk.Number, 1);
+            case "act_spend_earth_rite": return "发动土之秘术 " + NumText(blk.Number, 1);
             case "act_full_restore": return "完全回复生命";
             case "act_draw": return "抽取 " + NumText(blk.Number, 1) + " 张牌";
             case "act_summon": return "召唤 " + FormatCardTitle(blk.IntB, blk.Text);
@@ -2478,7 +2862,9 @@ public partial class BlockTreeEditorWidget : VBoxContainer
             case "act_silence": return "沉默目标";
             case "act_buff": return "使【" + DescribeTargetShort(blk.Target) + "】获得【" + NumText(blk.Number, 1) + "/" + NumText(blk.Number2, 1) + "】";
             case "act_set_stats": return "设定攻防为 " + NumText(blk.Number, 1) + "/" + NumText(blk.Number2, 1);
+            case "act_multiply_stats": return "按倍率修改攻防 " + NumText(blk.Number, 1) + "/" + NumText(blk.Number2, 1);
             case "act_swap_stats": return "交换攻防";
+            case "act_adjust_max_life": return "调整生命上限";
             case "act_mod_cost": return "使【" + DescribeTargetShort(blk.Target) + "】的费用【增减】【" + NumText(blk.Number, 1) + "】";
             case "act_grant_kw": return "给予【" + DescribeTargetShort(blk.Target) + "】【" + DiyZh.Zh(DiyZh.Keywords, blk.Text) + "】";
             case "act_remove_kw": return "移除【" + DescribeTargetShort(blk.Target) + "】的【" + DiyZh.Zh(DiyZh.Keywords, blk.Text) + "】";
@@ -2512,7 +2898,9 @@ public partial class BlockTreeEditorWidget : VBoxContainer
             case "act_damage_aura": return "护盾光环：使【" + DescribeTargetShort(blk.Target) + "】" + DiyZh.Zh(DiyZh.DamageAuraKinds, blk.EnumA) + "【" + NumText(blk.Number, 3) + "】";
             case "act_grant_entity_ability": return "赋予目标一段能力";
             case "act_grant_ability": return "赋予常驻能力";
-            case "act_invoke": return "复刻发动时机能力";
+            case "act_invoke": return blk.Text == "OnDestroy"
+                ? "发动【" + DescribeTargetShort(blk.Target) + "】的谢幕曲"
+                : "复刻发动时机能力";
             case "act_deck_mod":
             {
                 // 画出具体规则，而不是干瘪的一行「构筑规则修正」——
@@ -2533,6 +2921,7 @@ public partial class BlockTreeEditorWidget : VBoxContainer
                 return "★ 构筑修正：" + detail + (blk.FlagA ? "（按张数叠加）" : "");
             }
             case "act_move_to_board": return "移动到战场";
+            case "act_preserved_ast": return "保留的 PyAST 效果";
             case "act_select": return "显式选择目标";
             default: return string.IsNullOrEmpty(op) ? "(空积木)" : op;
         }
@@ -2579,4 +2968,42 @@ public partial class BlockTreeEditorWidget : VBoxContainer
     /// </summary>
     private static bool IsParameterizedKw(string kw)
         => kw is "max_attacks_per_turn" or "damage_cap" or "damage_taken_bonus";
+
+    private partial class PaletteDragButton : Button
+    {
+        public string Opcode = "";
+        public Color DragAccent = new Color("38BDF8");
+
+        public override Variant _GetDragData(Vector2 atPosition)
+        {
+            var preview = new PanelContainer();
+            preview.AddThemeStyleboxOverride("panel", SvWbTheme.MakePanelBox(
+                new Color("0F172A"), DragAccent, 6, 2, 6));
+            var lbl = new Label { Text = Text };
+            lbl.AddThemeFontSizeOverride("font_size", 12);
+            lbl.AddThemeColorOverride("font_color", Colors.White);
+            preview.AddChild(lbl);
+            SetDragPreview(preview);
+            return Variant.From(Opcode);
+        }
+    }
+
+    private partial class BlockDropSlot : PanelContainer
+    {
+        public Func<string, bool> CanAcceptOpcode;
+        public Action<string> OnOpcodeDropped;
+
+        public override bool _CanDropData(Vector2 atPosition, Variant data)
+        {
+            if (data.VariantType != Variant.Type.String) return false;
+            string op = data.AsString();
+            return CanAcceptOpcode != null && CanAcceptOpcode(op);
+        }
+
+        public override void _DropData(Vector2 atPosition, Variant data)
+        {
+            if (data.VariantType != Variant.Type.String) return;
+            OnOpcodeDropped?.Invoke(data.AsString());
+        }
+    }
 }

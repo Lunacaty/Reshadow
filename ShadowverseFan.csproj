@@ -8,5 +8,6 @@
 
   <!-- V3 重写期：旧版 KernelV2 整体归档，不参与编译 -->
   <ItemGroup>
+    <Compile Remove="tools/decksearch/**/*.cs" />
   </ItemGroup>
 </Project>

@@ -58,10 +58,10 @@ public enum ZoneScope { Self = 0, Opponent = 1, Any = 2 }
 public enum CompareOp { Eq = 0, Ne, Gt, Ge, Lt, Le }
 
 /// <summary>排序依据。</summary>
-public enum SortKey { None = 0, Attack, Life, Cost, BaseCost, AttackDiff }
+public enum SortKey { None = 0, Attack, Life, Cost, BaseCost, AttackDiff, EnterOrder }
 
 /// <summary>选取模式。</summary>
-public enum SelectMode { All = 0, Choose, Random, First, Last, Distinct }
+public enum SelectMode { All = 0, Choose, Random, First, Last, Distinct, RandomDistinctCost }
 
 /// <summary>
 /// 核心事件 —— 从 85 个 Timing 收敛而来。
@@ -150,6 +150,36 @@ public enum CoreEvent
     /// 又保证旁观者看到的一定已经计入（174 号文档 一.3）。
     /// </summary>
     OnRallyCount,
+    OnBurialRite,
+    OnManeuver,
+    OnDismount,
+    OnBoardMerge,
+    OnNecromancy,
+    /// <summary>能力直接给予正攻击或正生命增量，每个受益者一次。</summary>
+    OnBuff,
+    OnAccelerate,
+    OnCrystallize,
+    OnEnhance,
+    OnDeckToHand,
+    /// <summary>有卡片被加入到牌库（衍生进牌库或移回牌库）。</summary>
+    OnAddToDeck,
+    /// <summary>护符/纹章的倒数发生变化（Amount=变化量，SecondaryAmount=1 表示由能力引起、0 表示回合自然推进）。</summary>
+    OnCountdownChange,
+    /// <summary>随从因【亡者召还】进入战场（Amount=亡者召还费用上限）。</summary>
+    OnReanimate,
+    /// <summary>主战者由非共鸣状态（牌库奇数张）转变为共鸣状态（牌库偶数张）时触发（PlayerId=触发方）。</summary>
+    OnResonance,
+    OnSpendPp,
+    OnSpendEp,
+    OnAttackDestroy,
+    OnAttacked,
+    OnAttackDamage,
+    OnDiscardAbility,
+    OnFusedMaterial,
+    OnHealGroup,
+    OnAfterAttack,
+    /// <summary>卡牌因【瞬念召唤】（Invoke）从牌库进入战场时触发。</summary>
+    OnInvoke,
 }
 
 /// <summary>触发者在哪个区域监听。</summary>
@@ -178,6 +208,12 @@ public enum StatKey
 
     // 本局累计
     TurnIndex, DamageDealtThisTurn, CardsPlayedThisTurn, CardsPlayedThisMatch,
+    BaseCardId,
+    BoardSpace,
+    /// <summary>被破坏或受到致死伤害前的生命值快照。</summary>
+    LastLife,
+    EntryOrder,
+    SpellboostCount,
 }
 
 /// <summary>实体状态（用于 HasState 谓词）。</summary>
@@ -200,6 +236,28 @@ public enum UnitState
 
     /// <summary>本卡本次是以【爆能强化】打出的（Enhance 档位高于本体费用）。</summary>
     Enhanced,
+    Vengeance,
+    HasCountdown,
+    Wrath,
+    Avarice,
+    /// <summary>攻击力或生命值正因能力/光环获得正向增益。</summary>
+    Buffed,
+    /// <summary>己方本局已到达进化解禁时点（与剩余 EP 无关）。</summary>
+    EvolveUnlocked,
+    /// <summary>己方本局已到达超进化解禁时点（与剩余 SEP 无关）。</summary>
+    SuperEvolveUnlocked,
+    /// <summary>卡牌带有【唤灵 / 死灵术】效果。</summary>
+    HasNecromancy,
+    /// <summary>卡牌带有【土之秘术】效果。</summary>
+    HasEarthRite,
+    HasEnhance,
+    HasSkyboundArt,
+    HasSuperSkyboundArt,
+    HasPrintedAbility,
+    HasAnyTrait,
+    HasCrystallize,
+    HasUnionBurst,
+    HasBurialRiteFanfare,
 }
 
 /// <summary>历史池作用域（用于"本局/本回合被破坏的卡"这类统计）。</summary>
@@ -211,6 +269,14 @@ public enum HistoryScope
     EnteredThisMatch,
     FusedToSelf,
     AffectedByThisAbility,
+    PlayedThisTurn,
+    PlayedLastOwnTurn,
+    PlayedThisMatch,
+    FusedThisMatch,
+    LeftThisMatch,
+    DestroyedLastOpponentTurn,
+    DiscardedThisTurn,
+    AddedToDeckThisMatch,
 }
 
 /// <summary>牌库规则（用于 DeckRule 谓词）。</summary>

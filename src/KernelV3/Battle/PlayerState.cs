@@ -17,6 +17,9 @@ public sealed class PlayerState
     /// <summary>0 = 先手，1 = 后手。绝对身份，不随视角变化。</summary>
     public int PlayerId { get; init; }
 
+    internal int PendingExtraTurns { get; set; }
+    internal int ExtraTurnsStarted { get; set; }
+
     /// <summary>
     /// 后手补偿用的额外能量点。
     /// 一局两次：第 1~5 回合可用 1 次（Early），第 6 回合起可用 1 次（Late）。
@@ -95,12 +98,34 @@ public sealed class PlayerState
 
     /// <summary>本局被破坏的卡快照（供 Reanimate 与「本局被破坏」统计）。</summary>
     public List<EntitySnapshot> DestroyedThisMatch { get; } = new();
+    public List<EntitySnapshot> LeftThisMatch { get; } = new();
+    internal List<EntitySnapshot> DestroyedDuringOpponentTurn { get; } = new();
+    internal List<EntitySnapshot> DestroyedLastOpponentTurn { get; } = new();
+    internal int OwnTurnsStarted { get; set; }
 
     /// <summary>本回合被破坏的卡快照。</summary>
     public List<EntitySnapshot> DestroyedThisTurn { get; } = new();
 
     /// <summary>本局入场过的卡快照（「本局入场过的随从」类效果）。</summary>
     public List<EntitySnapshot> EnteredThisMatch { get; } = new();
+
+    /// <summary>本局已打出过的卡快照（供按兵种/卡种/卡号/费用统计已使用卡数）。</summary>
+    public List<EntitySnapshot> PlayedSnapshotsThisMatch { get; } = new();
+
+    /// <summary>本回合已打出过的卡快照。</summary>
+    public List<EntitySnapshot> PlayedSnapshotsThisTurn { get; } = new();
+
+    /// <summary>上个己方回合已打出过的卡快照。</summary>
+    public List<EntitySnapshot> PlayedSnapshotsLastOwnTurn { get; } = new();
+
+    /// <summary>本局作为融合素材被融合掉的卡快照。</summary>
+    public List<EntitySnapshot> FusedSnapshotsThisMatch { get; } = new();
+
+    /// <summary>本回合被舍弃的手牌快照。</summary>
+    public List<EntitySnapshot> DiscardedThisTurn { get; } = new();
+
+    /// <summary>本局被加入牌堆的卡快照。</summary>
+    public List<EntitySnapshot> AddedToDeckThisMatch { get; } = new();
 
     // ---------- 回合内限额 ----------
 
@@ -120,6 +145,15 @@ public sealed class PlayerState
     /// <summary>抽空牌组时持有胜利的卡牌 —— 改为胜利。</summary>
     public bool WonByVictoryCard { get; set; }
 
+    /// <summary>公开牌库替换记录（如《深渊之主》替换为启示录牌组）：仅记录公开牌组名、起始 EntityId 与无序定义多重集，绝不暴露洗牌顺序。</summary>
+    public string ReplacedDeckName { get; set; }
+    public int ReplacedDeckMinEntityId { get; set; }
+    public int ReplacedDeckEpoch { get; set; }
+    public List<int> ReplacedDeckBaseCardIds { get; } = new();
+
+    /// <summary>上一次观察到的共鸣状态（牌库剩余张数为偶数即为共鸣）。用于判定「由非共鸣转变为共鸣」。</summary>
+    public bool WasInResonance { get; set; } = true;
+
     public bool ManualEvolvedThisTurn { get; set; }
 
     /// <summary>本回合已启动过的护符（Engage 每回合限 1 次）。</summary>
@@ -129,6 +163,68 @@ public sealed class PlayerState
     public HashSet<int> FusedEntityIdsThisTurn { get; } = new();
 
     // ---------- 区域容量 ----------
+
+    internal void CopyMetadataAndSnapshotsFrom(PlayerState src)
+    {
+        PendingExtraTurns = src.PendingExtraTurns;
+        ExtraTurnsStarted = src.ExtraTurnsStarted;
+        InitialEpToGrant = src.InitialEpToGrant;
+        InitialSepToGrant = src.InitialSepToGrant;
+        EpUnlocked = src.EpUnlocked;
+        SepUnlocked = src.SepUnlocked;
+        UsedEarlyExtraPp = src.UsedEarlyExtraPp;
+        UsedLateExtraPp = src.UsedLateExtraPp;
+        UsedExtraPpThisTurn = src.UsedExtraPpThisTurn;
+        BonusPp = src.BonusPp;
+        OwnTurnsStarted = src.OwnTurnsStarted;
+        LostByDeckOut = src.LostByDeckOut;
+        LostByLifeOut = src.LostByLifeOut;
+        HasVictoryCard = src.HasVictoryCard;
+        WonByVictoryCard = src.WonByVictoryCard;
+        ReplacedDeckName = src.ReplacedDeckName;
+        ReplacedDeckMinEntityId = src.ReplacedDeckMinEntityId;
+        ReplacedDeckEpoch = src.ReplacedDeckEpoch;
+        ReplacedDeckBaseCardIds.Clear();
+        ReplacedDeckBaseCardIds.AddRange(src.ReplacedDeckBaseCardIds);
+        WasInResonance = src.WasInResonance;
+        ManualEvolvedThisTurn = src.ManualEvolvedThisTurn;
+
+        Counters.Clear();
+        foreach (var kv in src.Counters) Counters[kv.Key] = kv.Value;
+
+        PlayedThisMatch.Clear();
+        PlayedThisMatch.AddRange(src.PlayedThisMatch);
+
+        DestroyedThisMatch.Clear();
+        DestroyedThisMatch.AddRange(src.DestroyedThisMatch);
+        LeftThisMatch.Clear();
+        LeftThisMatch.AddRange(src.LeftThisMatch);
+        DestroyedDuringOpponentTurn.Clear();
+        DestroyedDuringOpponentTurn.AddRange(src.DestroyedDuringOpponentTurn);
+        DestroyedLastOpponentTurn.Clear();
+        DestroyedLastOpponentTurn.AddRange(src.DestroyedLastOpponentTurn);
+        DestroyedThisTurn.Clear();
+        DestroyedThisTurn.AddRange(src.DestroyedThisTurn);
+        EnteredThisMatch.Clear();
+        EnteredThisMatch.AddRange(src.EnteredThisMatch);
+        PlayedSnapshotsThisMatch.Clear();
+        PlayedSnapshotsThisMatch.AddRange(src.PlayedSnapshotsThisMatch);
+        PlayedSnapshotsThisTurn.Clear();
+        PlayedSnapshotsThisTurn.AddRange(src.PlayedSnapshotsThisTurn);
+        PlayedSnapshotsLastOwnTurn.Clear();
+        PlayedSnapshotsLastOwnTurn.AddRange(src.PlayedSnapshotsLastOwnTurn);
+        FusedSnapshotsThisMatch.Clear();
+        FusedSnapshotsThisMatch.AddRange(src.FusedSnapshotsThisMatch);
+        DiscardedThisTurn.Clear();
+        DiscardedThisTurn.AddRange(src.DiscardedThisTurn);
+        AddedToDeckThisMatch.Clear();
+        AddedToDeckThisMatch.AddRange(src.AddedToDeckThisMatch);
+
+        EngagedEntityIdsThisTurn.Clear();
+        foreach (var id in src.EngagedEntityIdsThisTurn) EngagedEntityIdsThisTurn.Add(id);
+        FusedEntityIdsThisTurn.Clear();
+        foreach (var id in src.FusedEntityIdsThisTurn) FusedEntityIdsThisTurn.Add(id);
+    }
 
     public const int MaxBoard = 5;
     public const int MaxHand = 9;

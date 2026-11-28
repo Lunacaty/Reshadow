@@ -83,6 +83,61 @@ public enum CostKind
 /// <summary>一条能力 = 触发规格 + 条件 + 代价 + 动作。</summary>
 public sealed class AbilityDef
 {
+    /// <summary>
+    /// **首次授予**：产出全新独立身份。
+    ///
+    /// 同一张卡多次获得同一条能力时，每次授予都必须是独立个体 ——
+    /// 各自有自己的 DamageChargesRemaining、自己的每回合限次额度。
+    /// 因此这里把 GrantOrigin 清空：克隆体自己就是身份锚。
+    /// </summary>
+    internal AbilityDef NewGrantedInstance()
+    {
+        var copy = (AbilityDef)MemberwiseClone();
+        copy.GrantOrigin = null;
+        return copy;
+    }
+
+    /// <summary>
+    /// **决定化克隆**：只隔离可变字段（DamageChargesRemaining 等），
+    /// 但**保留身份**，让克隆体回指原实例。
+    ///
+    /// 为什么必须区分这两个动作：BattleState.CloneInternal 会给每条授予能力做
+    /// MemberwiseClone，目的是让搜索树里的推演不写脏真实对局的可变字段。
+    /// 但那同时换掉了对象引用，而两处「按身份记账」的表仍指向**原实例**：
+    ///   · CardVm._triggerCounts —— 键由 AbilityDef 的引用哈希算出，
+    ///     身份一换就查不到，grant_ability 里的 max=1 会在搜索树中失效
+    ///     （已消耗的额度被重置，同一回合可无限重复触发）；
+    ///   · RuntimeEntity.LostAbilities —— 按 AbilityInstance 判重，
+    ///     身份一换 lose_this_ability 就查不到，已失去的能力会死而复生。
+    /// 让克隆体保留身份，两张表才能在克隆后继续命中。
+    /// </summary>
+    internal AbilityDef CloneIsolatingMutableState()
+    {
+        var copy = (AbilityDef)MemberwiseClone();
+        copy.GrantOrigin = Identity;
+        return copy;
+    }
+
+    /// <summary>
+    /// 本能力的**稳定身份**：决定化克隆体一律回指首次授予时的原实例。
+    /// 首次授予的实例自身没有 GrantOrigin，它的身份就是自己。
+    /// </summary>
+    internal AbilityDef Identity => GrantOrigin ?? this;
+
+    /// <summary>本实例克隆自哪一条授予（null 表示它自己就是首次授予的原实例）。</summary>
+    internal AbilityDef GrantOrigin { get; set; }
+
+    internal int DamageChargesRemaining { get; set; }
+    internal string GrantKey { get; set; }
+    internal int ExpiresAtOwnTurn { get; set; }
+
+    internal bool IsOwnLastWords => Trigger is { } trigger
+        && (trigger.Event == Core.CoreEvent.OnDestroy || trigger.SecondaryEvent == Core.CoreEvent.OnDestroy)
+        && (trigger.SubjectFilter == null
+            || trigger.SubjectFilter is { SourceKind: TargetSourceKind.Slot, Slot: TargetSpec.SlotSelf });
+
+    internal bool IsImmediatePoolCounterRule { get; set; }
+
     public TriggerSpec Trigger { get; init; }
     public BoolExpr Condition { get; init; } = BoolExpr.True;
     public IReadOnlyList<CostSpec> Costs { get; init; } = Array.Empty<CostSpec>();
@@ -106,9 +161,28 @@ public sealed class AbilityDef
 /// </summary>
 public enum CardKind { Follower = 0, Spell, Amulet, Crest, Leader, Faith }
 
+public sealed record PlayVariant(int CardId, string CardName = "", BoolExpr Condition = null);
+
+public readonly record struct EvolutionStats(int Attack, int Life)
+{
+    public override string ToString() => $"{Attack}/{Life}";
+
+    public static bool TryParseOptional(string text, out EvolutionStats? stats)
+    {
+        stats = null;
+        if (string.IsNullOrWhiteSpace(text)) return true;
+        var parts = text.Split('/');
+        if (parts.Length != 2 || !int.TryParse(parts[0], out int attack) || attack < 0
+            || !int.TryParse(parts[1], out int life) || life < 1) return false;
+        stats = new EvolutionStats(attack, life);
+        return true;
+    }
+}
+
 /// <summary>一张卡。</summary>
 public sealed class CardDef
 {
+    public BoolExpr AlternatePlayCondition { get; init; }
     public int CardId { get; init; }
 
     /// <summary>
@@ -151,6 +225,8 @@ public sealed class CardDef
     public int BaseCost { get; init; }
     public int BaseAttack { get; init; }
     public int BaseLife { get; init; }
+    public EvolutionStats? EvolvedStats { get; init; }
+    public EvolutionStats? SuperEvolvedStats { get; init; }
 
     /// <summary>卡牌自带的常驻关键词（Ward / Rush / Storm）。
     /// V2 把裸关键词塞进 Ability.Body 冒充动作，V3 提到顶层。</summary>
@@ -162,6 +238,7 @@ public sealed class CardDef
         = new Dictionary<Core.SymbolId<Core.CounterTag>, int>();
 
     public IReadOnlyList<AbilityDef> Abilities { get; init; } = Array.Empty<AbilityDef>();
+    public IReadOnlyList<PlayVariant> PlayVariants { get; init; } = Array.Empty<PlayVariant>();
 
     /// <summary>
     /// 这张卡是否有 `Fuse: ...` 材料声明。
@@ -181,6 +258,13 @@ public sealed class CardDef
     /// 否则把任意一张手牌喂进去都能融合。
     /// </summary>
     public TargetSpec FuseMaterialFilter { get; init; }
+
+    /// <summary>「视为某张卡」的别名卡号列表（如改良型·悬丝傀儡视为悬丝傀儡）。</summary>
+    public List<int> TreatedAsCardIds { get; init; } = new();
+
+    public bool IsTreatedAs(int targetCardId)
+        => targetCardId > 0 && (CardId == targetCardId || ArtCardId == targetCardId
+           || (TreatedAsCardIds != null && TreatedAsCardIds.Contains(targetCardId)));
 
     /// <summary>原始英文文本（仅诊断用，不参与执行）。</summary>
     public string SourceText { get; init; } = "";
@@ -205,7 +289,20 @@ public sealed class CardDef
     /// 激奏（Accelerate）：本体费用不够时可以按这个**法术**打出。
     /// 与 Crest/Faith 不同，它不是独立实体，而是同一张卡的另一张脸。
     /// </summary>
-    public CardDef AccelerateDef { get; init; }
+    private IReadOnlyList<CardDef> _accelerateDefs = Array.Empty<CardDef>();
+
+    public IReadOnlyList<CardDef> AccelerateDefs
+    {
+        get => _accelerateDefs;
+        init => _accelerateDefs = value ?? Array.Empty<CardDef>();
+    }
+
+    /// <summary>兼容旧调用方的单档定义。</summary>
+    public CardDef AccelerateDef
+    {
+        get => _accelerateDefs.Count > 0 ? _accelerateDefs[0] : null;
+        init => _accelerateDefs = value == null ? Array.Empty<CardDef>() : new[] { value };
+    }
 
     /// <summary>
     /// 结晶（Crystallize）：本体费用不够时可以按这个**护符**打出。

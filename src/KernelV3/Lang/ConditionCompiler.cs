@@ -326,21 +326,22 @@ public static class ConditionCompiler
         // 补齐【狂乱 Wrath】状态判定（178 号文档 11）
         if (c.MatchWord("wrath") || c.MatchPhrase("in", "wrath")
             || c.MatchPhrase("you", "are", "in", "wrath") || c.MatchPhrase("you're", "in", "wrath"))
-            return new CompareExpr
-            {
-                Left = NumExpr.Ctr(lex.Counter("wrath")),
-                Op = CompareOp.Ge,
-                Right = NumExpr.Const(7),
-            };
+            return new HasStateExpr { State = UnitState.Wrath, Of = TargetSpec.SelfLeader };
+
+        if (c.MatchWord("avarice") || c.MatchPhrase("in", "avarice")
+            || c.MatchPhrase("you", "are", "in", "avarice") || c.MatchPhrase("you're", "in", "avarice"))
+            return new HasStateExpr { State = UnitState.Avarice, Of = TargetSpec.SelfLeader };
 
         if (c.MatchPhrase("you've", "unlocked") || c.MatchPhrase("you", "have", "unlocked"))
         {
-            c.TryMatchWord("super"); c.TryMatch(TokKind.Dash); c.TryMatchWord("evolution");
-            return new CompareExpr
+            bool isSuper = c.MatchWord("super");
+            if (isSuper) { c.TryMatch(TokKind.Dash); c.TryMatchWord("evolution"); }
+            else if (c.MatchWord("super-evolution")) isSuper = true;
+            else c.TryMatchWord("evolution");
+            return new HasStateExpr
             {
-                Left = NumExpr.Ctr(lex.Counter("sep")),
-                Op = CompareOp.Ge,
-                Right = NumExpr.Const(1),
+                State = isSuper ? UnitState.SuperEvolveUnlocked : UnitState.EvolveUnlocked,
+                Of = TargetSpec.SelfLeader,
             };
         }
 

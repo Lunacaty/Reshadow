@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using Godot;
 using ShadowverseFan.KernelV3.Ast;
 using ShadowverseFan.KernelV3.Lang;
@@ -112,7 +113,7 @@ public partial class CardInspectorModal : Control
         rightCol.AddChild(Section("卡面效果", printer.PrintCardBody(def), SvWbTheme.TextPrimary, 13));
 
         // 四类子卡分栏
-        AddSubCard(rightCol, "激奏", def.AccelerateDef, printer);
+        foreach (var tier in def.AccelerateDefs.OrderBy(a => a.BaseCost)) AddSubCard(rightCol, "激奏", tier, printer);
         AddSubCard(rightCol, "结晶", def.CrystallizeDef, printer);
         AddSubCard(rightCol, "关联纹章", def.CrestDef, printer);
         AddSubCard(rightCol, "关联信仰", def.FaithDef, printer);
@@ -156,6 +157,7 @@ public partial class CardInspectorModal : Control
         };
         body.AddThemeFontSizeOverride("normal_font_size", 12);
         body.AddThemeFontSizeOverride("bold_font_size", 12);
+        SvWbTheme.EnableCardRefLinks(body);
         v.AddChild(body);
         return box;
     }

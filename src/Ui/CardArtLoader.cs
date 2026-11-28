@@ -18,35 +18,54 @@ namespace ShadowverseFan.Ui;
 /// </summary>
 public static class CardArtLoader
 {
-    private static readonly Dictionary<int, Texture2D> _cache = new();
+    private static readonly Dictionary<(string PackId, int CardId), Texture2D> _cache = new();
 
     /// <summary>cardId -> 所属卡包（让 ResolveArtFile 优先查该包自己的 cards/）。</summary>
     private static readonly Dictionary<int, string> _cardPackId = new();
+
+    /// <summary>当前激活卡池启用的卡包列表（仅允许在当前卡池的依赖包内查找，绝不跨卡池串图）。</summary>
+    private static readonly List<string> _activePoolPacks = new();
 
     /// <summary>登记某张卡属于哪个卡包（卡池构建时调用，供查找立绘时优先定位）。</summary>
     public static void RegisterCardPack(int cardId, string packId)
     {
         if (cardId > 0 && !string.IsNullOrEmpty(packId)) _cardPackId[cardId] = packId;
     }
-    private static readonly HashSet<int> _missing = new();
+
+    /// <summary>切换当前激活卡池时，刷新卡包作用域与映射并清空缓存，防止跨卡池撞号串图。</summary>
+    public static void SetActivePool(IEnumerable<string> enabledPackIds, IReadOnlyDictionary<int, string> artPackMap)
+    {
+        _activePoolPacks.Clear();
+        if (enabledPackIds != null)
+            foreach (var pid in enabledPackIds)
+                if (!string.IsNullOrEmpty(pid)) _activePoolPacks.Add(pid);
+        if (artPackMap != null)
+            foreach (var kv in artPackMap)
+                if (kv.Key > 0 && !string.IsNullOrEmpty(kv.Value))
+                    _cardPackId[kv.Key] = kv.Value;
+        ClearCache();
+        ClearCircleCache();
+    }
+    private static readonly HashSet<(string PackId, int CardId)> _missing = new();
 
     /// <summary>
     /// 加载一张卡牌立绘：先读 exe 旁热加载的 png，再退回 pck 内的 res://。
     /// 都没有则返回 null，卡面自动回落到程序化星象魔法阵。
     /// </summary>
-    public static Texture2D Load(int cardId)
+    public static Texture2D Load(int cardId, string packId = null)
     {
         // 玩家切换过异画版本时走变体路径（一处切换，手牌/详情/棋子全生效）。
         // 默认 0 号变体仍走原来的 _cache 快路径，行为不变。
         int variant = GetPreferredVariant(cardId);
-        if (variant != 0) return LoadVariant(cardId, variant, evolved: false);
+        if (variant != 0) return LoadVariant(cardId, variant, evolved: false, packId: packId);
 
-        if (_cache.TryGetValue(cardId, out var cached)) return cached;
-        if (_missing.Contains(cardId)) return null;
+        var key = (packId ?? "", cardId);
+        if (_cache.TryGetValue(key, out var cached)) return cached;
+        if (_missing.Contains(key)) return null;
 
-        var tex = LoadUncached(cardId);
-        if (tex != null) _cache[cardId] = tex;
-        else _missing.Add(cardId);
+        var tex = LoadUncached(cardId, packId);
+        if (tex != null) _cache[key] = tex;
+        else _missing.Add(key);
         return tex;
     }
 
@@ -169,12 +188,12 @@ public static class CardArtLoader
     /// <summary>清空圆形立绘缓存（换素材后用）。</summary>
     public static void ClearCircleCache() => _circleCache.Clear();
 
-    private static Texture2D LoadUncached(int cardId)
+    private static Texture2D LoadUncached(int cardId, string packId = null)
     {
         try
         {
-            var abs = ContentPaths.CardArtPath(cardId);
-            if (File.Exists(abs))
+            var abs = ResolveArtFile(cardId, variant: 0, evolved: false, packId: packId);
+            if (!string.IsNullOrEmpty(abs) && File.Exists(abs))
             {
                 var img = Image.LoadFromFile(abs);
                 if (img != null && img.GetWidth() > 0 && img.GetHeight() > 0)
@@ -193,8 +212,8 @@ public static class CardArtLoader
         return null;
     }
 
-    private static readonly Dictionary<int, Texture2D> _evolvedCache = new();
-    private static readonly HashSet<int> _evolvedMissing = new();
+    private static readonly Dictionary<(string PackId, int CardId), Texture2D> _evolvedCache = new();
+    private static readonly HashSet<(string PackId, int CardId)> _evolvedMissing = new();
 
     /// <summary>
     /// 加载一张卡的**进化后**立绘（assets/cards/&lt;id&gt;_e.png）。
@@ -203,26 +222,27 @@ public static class CardArtLoader
     /// 落成 &lt;id&gt;_e.png。没有进化后立绘的卡返回 null，调用方继续用
     /// 进化前的图 —— 只换边框颜色也不影响可读性。
     /// </summary>
-    public static Texture2D LoadEvolved(int cardId)
+    public static Texture2D LoadEvolved(int cardId, string packId = null)
     {
         int variant = GetPreferredVariant(cardId);
-        if (variant != 0) return LoadVariant(cardId, variant, evolved: true);
+        if (variant != 0) return LoadVariant(cardId, variant, evolved: true, packId: packId);
 
-        if (_evolvedCache.TryGetValue(cardId, out var cached)) return cached;
-        if (_evolvedMissing.Contains(cardId)) return null;
+        var key = (packId ?? "", cardId);
+        if (_evolvedCache.TryGetValue(key, out var cached)) return cached;
+        if (_evolvedMissing.Contains(key)) return null;
 
-        var tex = LoadEvolvedUncached(cardId);
-        if (tex != null) _evolvedCache[cardId] = tex;
-        else _evolvedMissing.Add(cardId);
+        var tex = LoadEvolvedUncached(cardId, packId);
+        if (tex != null) _evolvedCache[key] = tex;
+        else _evolvedMissing.Add(key);
         return tex;
     }
 
-    private static Texture2D LoadEvolvedUncached(int cardId)
+    private static Texture2D LoadEvolvedUncached(int cardId, string packId = null)
     {
         try
         {
-            var abs = ContentPaths.CardArtPath(cardId, evolved: true);
-            if (File.Exists(abs))
+            var abs = ResolveArtFile(cardId, variant: 0, evolved: true, packId: packId);
+            if (!string.IsNullOrEmpty(abs) && File.Exists(abs))
             {
                 var img = Image.LoadFromFile(abs);
                 if (img != null && img.GetWidth() > 0 && img.GetHeight() > 0)
@@ -300,29 +320,29 @@ public static class CardArtLoader
     }
 
     /// <summary>探测某卡磁盘上可用的立绘档位（图鉴渲染切换按钮用）。</summary>
-    public static List<(int Code, string Label)> GetAvailableVariants(int cardId)
+    public static List<(int Code, string Label)> GetAvailableVariants(int cardId, string packId = null)
     {
         var list = new List<(int, string)> { (0, "原画") };
         int[] altCodes = { 3, 5, 7, 9 };
         string[] altNames = { "异画 I", "异画 II", "异画 III", "异画 IV" };
         for (int i = 0; i < altCodes.Length; i++)
-            if (ResolveArtFile(cardId, altCodes[i], evolved: false) != null)
+            if (ResolveArtFile(cardId, altCodes[i], evolved: false, packId: packId) != null)
                 list.Add((altCodes[i], altNames[i]));
         return list;
     }
 
-    public static Texture2D LoadVariant(int cardId, int variant, bool evolved)
+    public static Texture2D LoadVariant(int cardId, int variant, bool evolved, string packId = null)
     {
-        var key = (cardId, variant, evolved);
+        var key = (packId ?? "", cardId, variant, evolved);
         if (_variantCache.TryGetValue(key, out var hit)) return hit;
 
-        string path = ResolveArtFile(cardId, variant, evolved);
+        string path = ResolveArtFile(cardId, variant, evolved, packId: packId);
         // 异画往往只有进化前一张（只有末位3没有末位4）：进化后回落异画进化前。
         if (path == null && evolved && variant > 0)
-            path = ResolveArtFile(cardId, variant, evolved: false);
+            path = ResolveArtFile(cardId, variant, evolved: false, packId: packId);
         // 异画文件不存在整体回落原画。
         if (path == null && variant > 0)
-            path = ResolveArtFile(cardId, 0, evolved);
+            path = ResolveArtFile(cardId, 0, evolved, packId: packId);
 
         Texture2D tex = null;
         if (path != null)
@@ -339,32 +359,34 @@ public static class CardArtLoader
         return tex;
     }
 
-    private static readonly Dictionary<(int, int, bool), Texture2D> _variantCache = new();
+    private static readonly Dictionary<(string PackId, int CardId, int Variant, bool Evolved), Texture2D> _variantCache = new();
 
     /// <summary>
     /// 按优先级找立绘文件：卡包自包含目录 data/packs/&lt;packId&gt;/cards/ 优先，
     /// 全局 assets/cards/ 兜底；同时兼容 &lt;id&gt;_3.png 与源素材 9 位 &lt;id&gt;3.png。
     /// </summary>
-    private static string ResolveArtFile(int cardId, int variant, bool evolved)
+    private static string ResolveArtFile(int cardId, int variant, bool evolved, string packId = null)
     {
-        // 查找优先级（126 专题三「卡包自包含目录」）：
-        //   1. 本卡所属卡包自己的 cards/ —— 创作者发一个文件夹就能带走素材；
-        //   2. 其余卡包的 cards/（跨包引用/依赖链）；
-        //   3. 全局 assets/cards/ 兜底（官方基础图库）。
+        // 查找优先级（按卡包严格隔离，绝不跨卡池扫描）：
+        //   0. 调用方显式传入的卡包 data/packs/<explicitPackId>/cards/；
+        //   1. 本卡登记所属卡包 data/packs/<packId>/cards/；
+        //   2. 当前激活卡池启用的其余卡包的 cards/（同卡池内跨包衍生物引用）；
+        //   3. 全局 assets/cards/ 兜底（兼容旧版官方图库）。
         var dirs = new List<string>();
 
-        string packId = _cardPackId.TryGetValue(cardId, out var pid) ? pid : null;
         if (!string.IsNullOrEmpty(packId))
             dirs.Add(ContentPaths.FilePath("data", "packs", packId, "cards"));
 
-        var packsRoot = ContentPaths.FilePath("data", "packs");
-        try
+        string regPackId = _cardPackId.TryGetValue(cardId, out var pid) ? pid : null;
+        if (!string.IsNullOrEmpty(regPackId) && !string.Equals(regPackId, packId, System.StringComparison.OrdinalIgnoreCase))
+            dirs.Add(ContentPaths.FilePath("data", "packs", regPackId, "cards"));
+
+        foreach (var ap in _activePoolPacks)
         {
-            if (System.IO.Directory.Exists(packsRoot))
-                foreach (var d in System.IO.Directory.GetDirectories(packsRoot))
-                    dirs.Add(System.IO.Path.Combine(d, "cards"));
+            if (string.Equals(ap, packId, System.StringComparison.OrdinalIgnoreCase)
+                || string.Equals(ap, regPackId, System.StringComparison.OrdinalIgnoreCase)) continue;
+            dirs.Add(ContentPaths.FilePath("data", "packs", ap, "cards"));
         }
-        catch { }
         dirs.Add(ContentPaths.FilePath("assets", "cards"));
 
         // 末位映射：原画 0/1；异画 n 的进化前是 n、进化后是 n+1（3->3/4，5->5/6）。
@@ -386,6 +408,19 @@ public static class CardArtLoader
             }
         }
         return null;
+    }
+
+    /// <summary>仅清理单张卡的立绘缓存（导入/切换异画时避免把全库数千张缓存一并清空）。</summary>
+    public static void InvalidateCard(int cardId)
+    {
+        if (cardId <= 0) return;
+        foreach (var k in new List<(string, int)>(_cache.Keys)) if (k.Item2 == cardId) _cache.Remove(k);
+        foreach (var k in new List<(string, int)>(_missing)) if (k.Item2 == cardId) _missing.Remove(k);
+        foreach (var k in new List<(string, int)>(_evolvedCache.Keys)) if (k.Item2 == cardId) _evolvedCache.Remove(k);
+        foreach (var k in new List<(string, int)>(_evolvedMissing)) if (k.Item2 == cardId) _evolvedMissing.Remove(k);
+        foreach (var k in new List<(string, int, int, bool)>(_variantCache.Keys)) if (k.Item2 == cardId) _variantCache.Remove(k);
+        foreach (var k in new List<(int, bool)>(_circleCache.Keys)) if (k.Item1 == cardId) _circleCache.Remove(k);
+        ShadowverseFan.Ui.Battle.BoardUnitWidget.InvalidateArtCache(cardId);
     }
 
     /// <summary>清空缓存（换素材、热重载时调用）。</summary>

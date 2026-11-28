@@ -95,6 +95,7 @@ public sealed class GameSessionStore
     /// <summary>加载全部内容。已加载过则直接返回（幂等）。</summary>
     public void Initialize()
     {
+        Latest = this;
         if (Catalog != null) return;
 
         // 先把内容定位结果打出来 —— 打包后加载失败时这是唯一线索。
@@ -150,8 +151,20 @@ public sealed class GameSessionStore
             {
                 PoolRuntimes[cfg.PoolId] = built.Pool;
 
-                // 卡号被自动隔离的卡：把「原号 -> 所属卡包」喂给找图器，
-                // 让两张撞号的卡各自去自己的 cards/ 目录取立绘，绝不串图。
+                // 把卡池中全部卡片的中文名登记进 AuthoritativeNames，
+                // 让 ChineseCardPrinter 在渲染一代卡与 DIY 卡的 summon/add_to_hand/BaseCardId 时能反查出卡名，不再印成「同名卡牌」。
+                foreach (var cd in built.Pool.AllCards.Values)
+                {
+                    string zn = !string.IsNullOrWhiteSpace(cd.NameChs) ? cd.NameChs : cd.Name;
+                    if (!string.IsNullOrWhiteSpace(zn))
+                    {
+                        KernelV3.Packs.AuthoritativeNames.RegisterChinese(cd.CardId, zn);
+                        if (cd.ArtCardId > 0) KernelV3.Packs.AuthoritativeNames.RegisterChinese(cd.ArtCardId, zn);
+                    }
+                }
+                // 卡号被自动隔离的卡：把「原号 -> 所属卡包」按卡池分别保存，
+                // 切换卡池时由 EnsureArtPoolScope 切换作用域，绝不串图。
+                _poolArtMaps[cfg.PoolId] = built.ArtPackMap;
                 foreach (var kv in built.ArtPackMap)
                     CardArtLoader.RegisterCardPack(kv.Key, kv.Value);
             }
@@ -164,15 +177,33 @@ public sealed class GameSessionStore
         SavedDecks.AddRange(PoolConfigLoader.LoadAllDecks(decksDir));
     }
 
+    /// <summary>最近初始化的会话存储（供全局富文本《卡名》点击检视弹窗反查卡牌）。</summary>
+    public static GameSessionStore Latest { get; private set; }
+    private string _lastArtPoolId;
+    private readonly Dictionary<string, IReadOnlyDictionary<int, string>> _poolArtMaps = new();
+
+    private void EnsureArtPoolScope(string poolId)
+    {
+        if (string.IsNullOrEmpty(poolId) || _lastArtPoolId == poolId) return;
+        _lastArtPoolId = poolId;
+        var enabled = PoolConfigs.TryGetValue(poolId, out var cfg) ? cfg.EnabledPackIds : null;
+        _poolArtMaps.TryGetValue(poolId, out var map);
+        CardArtLoader.SetActivePool(enabled, map);
+    }
+
     /// <summary>取某个卡池的轻量视图；找不到时回落到第一个可用卡池。</summary>
     public CardPool GetPoolView(string poolId)
     {
         Initialize();
         if (!string.IsNullOrEmpty(poolId)
             && PoolRuntimes.TryGetValue(poolId, out var rt))
+        {
+            EnsureArtPoolScope(poolId);
             return rt.ToCardPoolView();
+        }
 
         var fallback = PoolRuntimes.Values.FirstOrDefault();
+        if (fallback != null) EnsureArtPoolScope(fallback.PoolId);
         return fallback?.ToCardPoolView()
                ?? new CardPool { PoolId = poolId ?? "standard", Catalog = Catalog };
     }
@@ -180,8 +211,14 @@ public sealed class GameSessionStore
     public CardPoolRuntime GetPoolRuntime(string poolId)
     {
         Initialize();
-        if (!string.IsNullOrEmpty(poolId) && PoolRuntimes.TryGetValue(poolId, out var rt)) return rt;
-        return PoolRuntimes.Values.FirstOrDefault();
+        if (!string.IsNullOrEmpty(poolId) && PoolRuntimes.TryGetValue(poolId, out var rt))
+        {
+            EnsureArtPoolScope(poolId);
+            return rt;
+        }
+        var fallback = PoolRuntimes.Values.FirstOrDefault();
+        if (fallback != null) EnsureArtPoolScope(fallback.PoolId);
+        return fallback;
     }
 
     /// <summary>新建一副牌组并登记（不落盘，由 SaveDeck 负责）。</summary>
@@ -321,6 +358,8 @@ public sealed class GameSessionStore
             Cost = card.BaseCost,
             Attack = card.BaseAttack,
             Life = card.BaseLife,
+            EvolvedStats = card.EvolvedStats,
+            SuperEvolvedStats = card.SuperEvolvedStats,
             // 204/206 号文档后，新存档统一写规范 AST 语法。
             // 旧 reshadow_script 只在**读取**旧卡包时保留兼容（见 GlobalCatalog / CardPool），
             // 不再作为写入格式。
@@ -397,6 +436,16 @@ public sealed class GameSessionStore
             sb.Append("      \"cost\": ").Append(c.Cost).Append(",\n");
             sb.Append("      \"attack\": ").Append(c.Attack).Append(",\n");
             sb.Append("      \"life\": ").Append(c.Life).Append(",\n");
+            if (c.EvolvedStats is { } evolved)
+            {
+                sb.Append("      \"evolved_attack\": ").Append(evolved.Attack).Append(",\n");
+                sb.Append("      \"evolved_life\": ").Append(evolved.Life).Append(",\n");
+            }
+            if (c.SuperEvolvedStats is { } super)
+            {
+                sb.Append("      \"super_evolved_attack\": ").Append(super.Attack).Append(",\n");
+                sb.Append("      \"super_evolved_life\": ").Append(super.Life).Append(",\n");
+            }
             // rarity：漏写这一行会把整个卡包里所有卡的稀有度清空。
             if (c.Rarity > 0)
                 sb.Append("      \"rarity\": ").Append(c.Rarity).Append(",\n");

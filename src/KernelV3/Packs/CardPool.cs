@@ -37,6 +37,8 @@ public enum CounterLifecycle
     ResetToMinOnTurnEnd,
     /// <summary>己方回合开始时自动 +1。</summary>
     IncrementOnTurnStart,
+    /// <summary>每个回合开始时将双方归最小值。</summary>
+    ResetBothToMinOnTurnStart,
 }
 
 /// <summary>卡池级主战者计数器定义。内置的那批在 UI 上锁死只读。</summary>
@@ -154,28 +156,19 @@ public sealed class CardPoolRuntime
 
     /// <summary>用本卡池的完整环境建一个全新对局状态。</summary>
     public BattleState CreateBattleState(int seed = 0)
+        => CreateBattleState(seed, ToCardPoolView(), loadInstalledContent: true, captureBattleLogs: true);
+
+    internal BattleState CreateBattleState(int seed, CardPool view, bool loadInstalledContent, bool captureBattleLogs)
     {
-        var state = new BattleState(Schema, seed, Rules)
+        var state = new BattleState(Schema, seed, Rules, loadInstalledContent)
         {
             // 卡池级主战者计数器随环境一起注入：
             // TurnRunner.StartTurn 按 Lifecycle 在回合边界驱动它们。
             PoolCounterDefs = LeaderCounters ?? new List<PoolCounterDef>(),
+            Pool = view,
+            CaptureBattleLogs = captureBattleLogs,
         };
-
-        // 必须把卡池视图挂上去。
-        // 不挂的话 state.Pool == null，EnumerateDiscoverPool 恒返回空集合 ——
-        // 表现为「发现类效果什么都没发生」，而卡面中文完全正常。
-        var catalog = new GlobalCatalog();
-        foreach (var card in _cardsById.Values) catalog.RegisterCompiledCard(card);
-        state.Pool = new CardPool
-        {
-            PoolId = PoolId,
-            Name = PoolId,
-            Catalog = catalog,
-            BaseRules = Rules,
-            EnabledPackIds = new HashSet<string>(EnabledPackIds, StringComparer.OrdinalIgnoreCase),
-        };
-
+        state.DeckDefs = DeckDefs ?? state.DeckDefs;
         foreach (var card in _cardsById.Values) state.RegisterCard(card);
         return state;
     }
@@ -305,11 +298,6 @@ public static class CardPoolBuilder
                 schema.Trait(t.Name);
                 lexicon.AddTrait(t.Name);
                 if (!string.IsNullOrEmpty(t.NameChs)) glossary.Add(t.Name, t.NameChs);
-                // 兵种英文名也要进词法表：官方英文原文写的是 "an allied Pixie
-                // follower"，而卡包里的兵种名是中文（"妖精"）。不补英文名，
-                // 整句「每当友方妖精随从进场…」编译直接失败（实测 30+ 张）。
-                var tEn = TraitEnOf(t.Name);
-                if (!string.IsNullOrEmpty(tEn)) lexicon.AddTrait(tEn);
             }
             foreach (var c in pack.Clans)
             {
@@ -394,20 +382,25 @@ public static class CardPoolBuilder
                 // 前两级在**单包内**已经由「名字只在本包的卡里出现」自然满足；
                 // 真正要拦的是第三级失败的情况：两个互不相关的包都定义了同名卡，
                 // 谁赢都是错的 —— 因为引用方没有表达偏好，引擎也不该替它猜。
-                if (nameOwnerPack.TryGetValue(c.NameEng, out var prevName) && prevName.cardId != effectiveId)
+                string canonicalName = !string.IsNullOrWhiteSpace(c.NameChs) ? c.NameChs.Trim() : (c.NameEng ?? "").Trim();
+                if (!string.IsNullOrEmpty(canonicalName)
+                    && nameOwnerPack.TryGetValue(canonicalName, out var prevName)
+                    && prevName.cardId != effectiveId)
                 {
-                    bool sameOwnerChain = IsDependencyRelated(pack.PackId, prevName.packId, packs)
-                                          || IsDependencyRelated(prevName.packId, pack.PackId, packs);
-                    if (!sameOwnerChain)
+                    res.Errors.Add("防重名拦截：卡包 [" + pack.PackId + "] 与 [" + prevName.packId
+                                   + "] 存在重名卡片《" + canonicalName + "》（id=" + effectiveId
+                                   + " 与 id=" + prevName.cardId + "），同一卡池内不允许重名卡片！"
+                                   + "");
+                }
+                else if (!string.IsNullOrEmpty(canonicalName))
+                {
+                    nameOwnerPack[canonicalName] = (pack.PackId, effectiveId);
+                }
+                if (false && nameOwnerPack.TryGetValue(c.NameEng, out var _unusedPrev))
+                {
+                    if (false)
                     {
-                        // 179 号文档 C5b：引擎现在以 #卡号 为权威引用，同名不同 ID
-                        // 完全可以合法共存。早先直接 Errors.Add 会让整个卡池拒绝启动，
-                        // 而玩家只是导入了两个不同作者的卡包而已。
-                        // 降级为 Notice：只有「某张卡用无 ID 的英文名模糊引用同名卡」
-                        // 时才真的无从消歧，那种情况在编译时报错即可。
-                        res.Notices.Add("同名卡共存：卡包 [" + pack.PackId + "] 与 [" + prevName.packId
-                                        + "] 都定义了同名卡 '" + c.NameEng + "'（id=" + c.CardId
-                                        + " 与 id=" + prevName.cardId + "）。"
+                        res.Notices.Add(""
                                         + "请用 #卡号 引用以明确指向。");
                         continue;
                     }
@@ -452,10 +445,13 @@ public static class CardPoolBuilder
             try
             {
                 var ctrParser = new Lang.AstCanonicalParser(schema, lexicon);
-                ctr.RulesAbilities = ctrParser.ParseAbilities(ctr.RulesScript);
+                var abilities = ctrParser.ParseAbilities(ctr.RulesScript);
+                ctr.RulesAbilities = ctrParser.Errors.Count == 0 ? abilities : Array.Empty<Ast.AbilityDef>();
                 foreach (var pe in ctrParser.Errors)
                     res.Notices.Add("计数器 [" + (ctr.NameChs ?? ctr.Name) + "(" + ctr.Name
                                     + ")] 规则脚本语法错误：" + pe);
+                foreach (var warning in ctrParser.Warnings)
+                    res.Notices.Add("计数器 [" + ctr.Name + "] 规则脚本：" + warning);
             }
             catch (Exception ex)
             {
@@ -526,7 +522,7 @@ public static class CardPoolBuilder
         foreach (var pack in packs)
             foreach (var c in pack.Cards)
             {
-                var card = CompileCard(pack, c, schema, comp, res.Errors,
+                var card = CompileCard(pack, c, schema, comp, res.Errors, res.Notices,
                                        idOf.TryGetValue(c, out var eid) ? eid : c.CardId,
                                        lexicon, glossary, nameOwnerPack, config.Rules,
                                        remappedIds);
@@ -547,16 +543,19 @@ public static class CardPoolBuilder
                             CardId = card.CardId, ArtCardId = fixedArt,
                             Name = card.Name, NameChs = card.NameChs, Kind = card.Kind,
                             BaseCost = card.BaseCost, BaseAttack = card.BaseAttack, BaseLife = card.BaseLife,
+                            EvolvedStats = card.EvolvedStats, SuperEvolvedStats = card.SuperEvolvedStats,
                             Clan = card.Clan, Traits = card.Traits, Abilities = card.Abilities,
                             InnateKeywords = card.InnateKeywords, DeckModifiers = card.DeckModifiers,
                             HasFuse = card.HasFuse, FuseMaterialFilter = card.FuseMaterialFilter,
+                            PlayVariants = card.PlayVariants,
                             CrestDef = card.CrestDef, FaithDef = card.FaithDef,
-                            AccelerateDef = card.AccelerateDef, CrystallizeDef = card.CrystallizeDef,
+                            AccelerateDefs = card.AccelerateDefs, CrystallizeDef = card.CrystallizeDef,
                             PackId = card.PackId, IsToken = card.IsToken, Rarity = card.Rarity,
                             SourceText = card.SourceText,
                         };
                         pool.RegisterCompiledCard(fixedCard);
                         allCardsLookupTable[fixedCard.CardId] = fixedCard;
+                        res.ArtPackMap[fixedArt] = pack.PackId;
                     }
                 }
             }
@@ -592,7 +591,7 @@ public static class CardPoolBuilder
 
     private static CardDef CompileCard(
         CardPackDef pack, CardRawEntry c, GameSchema schema,
-        EnglishCompiler comp, List<string> errors, int cardId,
+        EnglishCompiler comp, List<string> errors, List<string> notices, int cardId,
         Lexicon sharedLex = null, Glossary sharedGlossary = null,
         Dictionary<string, (string packId, int cardId)> sharedNames = null,
         MatchRules rules = null,
@@ -625,6 +624,7 @@ public static class CardPoolBuilder
                 CardId = cardId, Name = c.NameEng, NameChs = c.NameChs, Kind = c.Kind,
                 DeckModifiers = c.DeckModifiers ?? new List<DeckBuildModifier>(),
                 BaseCost = c.Cost, BaseAttack = c.Attack, BaseLife = c.Life,
+                EvolvedStats = c.EvolvedStats, SuperEvolvedStats = c.SuperEvolvedStats,
                 Traits = traits, Clan = clan,
                 // 无文本分支也必须带关键词：《守护魔像》《寂静骑士》的 text 是空串，
                 // 关键词只写在 "keywords" 里。漏了这一行，它们上场就是白板。
@@ -656,6 +656,8 @@ public static class CardPoolBuilder
             }
             foreach (var pe in pyParser.Errors)
                 errors.Add("卡包 [" + pack.PackId + "] 的卡 " + c.CardId + "《" + c.NameEng + "》PyAST：" + pe);
+            foreach (var warning in pyParser.Warnings)
+                notices.Add("卡包 [" + pack.PackId + "] 的卡 " + c.CardId + "《" + c.NameEng + "》PyAST：" + warning);
             if (pyDef == null)
             {
                 errors.Add("卡包 [" + pack.PackId + "] 的卡 " + c.CardId + "《" + c.NameEng + "》PyAST 解析为空");
@@ -677,6 +679,8 @@ public static class CardPoolBuilder
                 BaseCost = c.HasExplicitCost ? c.Cost : pyDef.BaseCost,
                 BaseAttack = pyDef.BaseAttack,
                 BaseLife = pyDef.BaseLife,
+                EvolvedStats = c.EvolvedStats ?? pyDef.EvolvedStats,
+                SuperEvolvedStats = c.SuperEvolvedStats ?? pyDef.SuperEvolvedStats,
                 Clan = string.IsNullOrEmpty(c.Clan) ? pyDef.Clan : schema.Clan(c.Clan),
                 Traits = (pyDef.Traits ?? Array.Empty<SymbolId<TraitTag>>()).ToList(),
                 Abilities = pyDef.Abilities ?? Array.Empty<AbilityDef>(),
@@ -684,7 +688,8 @@ public static class CardPoolBuilder
                 DeckModifiers = mergedModsPy,
                 HasFuse = pyDef.HasFuse,
                 FuseMaterialFilter = pyDef.FuseMaterialFilter,
-                AccelerateDef = pyDef.AccelerateDef,
+                PlayVariants = pyDef.PlayVariants,
+                AccelerateDefs = pyDef.AccelerateDefs,
                 CrystallizeDef = pyDef.CrystallizeDef,
                 CrestDef = pyDef.CrestDef,
                 FaithDef = pyDef.FaithDef,
@@ -712,6 +717,7 @@ public static class CardPoolBuilder
             // 立绘来源：与另外两个分支同口径。
             ArtCardId = c.ArtCardId > 0 ? c.ArtCardId : cardId,
             BaseCost = c.Cost, BaseAttack = c.Attack, BaseLife = c.Life,
+            EvolvedStats = c.EvolvedStats, SuperEvolvedStats = c.SuperEvolvedStats,
             Abilities = result.Abilities,
             Traits = traits, Clan = clan,
             // 卡包 JSON 的 keywords 与卡面原文解析出的裸关键词必须合并：
@@ -722,38 +728,11 @@ public static class CardPoolBuilder
                 .Distinct().ToList(),
             HasFuse = result.HasFuse, FuseMaterialFilter = result.FuseMaterialFilter,
             CrestDef = result.CrestDef, FaithDef = result.FaithDef,
-            AccelerateDef = result.AccelerateDef, CrystallizeDef = result.CrystallizeDef,
+            AccelerateDefs = result.AccelerateDefs, CrystallizeDef = result.CrystallizeDef,
             PackId = pack.PackId, IsToken = c.IsToken, Rarity = c.Rarity,
             SourceText = c.Text,
         };
     }
-    /// <summary>
-    /// 兵种中文名 -> 官方英文名（16 对，来源见 132-权威数据源）。
-    ///
-    /// 卡包的 traits 只存中文名，而英文 CNL 原文按英文兵种名书写，
-    /// 两者必须能互通，否则「an allied Pixie follower」这类触发器
-    /// 在重建管线里全部编译失败。
-    /// </summary>
-    private static string TraitEnOf(string zh) => zh switch
-    {
-        "士兵" => "Officer",
-        "鲁米那斯" => "Luminous",
-        "雷维翁" => "Levin",
-        "妖精" => "Pixie",
-        "亡者" => "Departed",
-        "土之印" => "Earth Sigil",
-        "玛纳利亚" => "Mysteria",
-        "巨像" => "Golem",
-        "式神" => "Shikigami",
-        "创造物" => "Artifact",
-        "人偶" => "Puppetry",
-        "海洋" => "Marine",
-        "财宝" => "Loot",
-        "侵蚀者" => "Encroacher",
-        "安纳提玛" => "Anathema",
-        "证据" => "Clue",
-        _ => null,
-    };
     /// <summary>
     /// 职业中文名 -> 英文别名（新旧两套称呼都返回）。
     /// 英文 CNL 原文里 "Swordcraft" 与 "Royal"、"Dragoncraft" 与 "Dragon"

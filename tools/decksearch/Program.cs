@@ -1,0 +1,163 @@
+using System.Text.Json;
+
+namespace ShadowverseFan.DeckSearch;
+
+internal static class Program
+{
+    private static int Main(string[] args)
+    {
+        try
+        {
+            if (args.Length > 0 && args[0] == "--web") return Dashboard.Start(args[1..]);
+            if (args is ["--self-test"])
+            {
+                SelfTest.Run();
+                return 0;
+            }
+            if (args is ["--puzzle-test"])
+            {
+                TacticalBenchmarkSuite.RunAndRequireAll(verbose: true);
+                return 0;
+            }
+            if (args is ["--puzzle-omega"])
+            {
+                string gameRoot = Stage1SelfTest.FindGameRoot();
+                var pool = Omega.OmegaTrainingPipeline.CreateStandardSubsetSettings(gameRoot).LoadPool(gameRoot);
+                var enc = new Omega.OmegaEncoder(pool);
+                // 走统一入口而不是直接 new NativeSimdInferencer(旧路径)：
+                // 该入口会先校验 RNET 魔数/维度契约/卡序，必要时从 .pt 重新导出适配权重。
+                // 直接读旧 .rnet 会在格式升级后抛异常，或在维度变更时静默读错权重。
+                string modelsDir = Path.Combine(gameRoot, "tools", "decksearch", "models");
+                string workDir = Path.Combine(gameRoot, ".omega-work");
+                Directory.CreateDirectory(workDir);
+                string astBank = Path.Combine(workDir, "sv2_01_ast_bank.json");
+                enc.SaveAstBankJson(astBank);
+                using var inf = Omega.ManagedCudaInferencer.CreateBestAvailable(
+                    Directory.GetParent(gameRoot)!.FullName, astBank,
+                    Path.Combine(modelsDir, "sv2_01_omega.pt"),
+                    Path.Combine(modelsDir, "sv2_01_omega.rnet"),
+                    enc.NumCards, preferCuda: false, encoder: enc);
+                var res = TacticalBenchmarkSuite.EvaluateAll(pool,
+                    (rt, d) => new Omega.GumbelSearchPilot(rt, enc, inf, d, simulationBudget: 16, enableExactLethalVerifier: true),
+                    verbose: true);
+                Console.WriteLine($"[Omega Puzzle Result] {res.Count(x => x.Passed)}/{res.Count}");
+                return res.All(x => x.Passed) ? 0 : 1;
+            }
+            if (args is ["--stage3-test"])
+            {
+                Stage3SelfTest.Run(verbose: true);
+                return 0;
+            }
+            if (args is ["--train-omega"])
+            {
+                Omega.OmegaTrainingPipeline.RunFullCurriculum(verbose: true);
+                return 0;
+            }
+            if (args is ["--refine-v6"])
+            {
+                Omega.OmegaTrainingPipeline.RunCleanStage5Refinement(verbose: true);
+                return 0;
+            }
+            if (args.Length >= 1 && args[0] == "--verify-and-meta")
+            {
+                int gens = args.Length >= 2 && int.TryParse(args[1], out int g) ? g : 6;
+                Omega.OmegaTrainingPipeline.VerifySavedModelAndRunMeta(gens);
+                return 0;
+            }
+            if (args.Length >= 1 && args[0] == "--run-sv2-01-meta")
+            {
+                int gens = args.Length >= 2 && int.TryParse(args[1], out int g) ? g : 6;
+                Omega.OmegaEcologyLab.RunLegendsRiseTabulaRasa(metaGenerations: gens, verbose: true);
+                return 0;
+            }
+            if (args.Length is < 1 or > 2 || args[0] is "-h" or "--help")
+            {
+                Console.Error.WriteLine("用法：DeckSearch <配置.json> [结果.json]");
+                Console.Error.WriteLine("自测：DeckSearch --self-test | --stage3-test | --puzzle-test | --puzzle-omega");
+                Console.Error.WriteLine("训练：DeckSearch --train-omega | --refine-v6 | --verify-and-meta [代数]");
+                Console.Error.WriteLine("演化：DeckSearch --run-sv2-01-meta [代数]");
+                Console.Error.WriteLine("实验台：DeckSearch --web [端口]");
+                return args.Length == 1 ? 0 : 2;
+            }
+            string configPath = Path.GetFullPath(args[0]);
+            string folder = Path.GetDirectoryName(configPath)!;
+            var settings = JsonSerializer.Deserialize<SearchSettings>(File.ReadAllText(configPath), SearchSettings.JsonOptions)
+                ?? throw new ArgumentException("配置不能为空。");
+            settings.Validate();
+            string output = args.Length == 2 ? Path.GetFullPath(args[1])
+                : Path.Combine(folder, Path.GetFileNameWithoutExtension(configPath) + ".result.json");
+            if (string.Equals(configPath, output, OperatingSystem.IsWindows()
+                    ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                throw new ArgumentException("结果文件应与配置文件使用不同路径。");
+
+            using var cancellation = new CancellationTokenSource();
+            Console.CancelKeyPress += (_, ev) => { ev.Cancel = true; cancellation.Cancel(); };
+            var started = System.Diagnostics.Stopwatch.StartNew();
+            string destination = Path.GetDirectoryName(output)!;
+            Directory.CreateDirectory(destination);
+            string pending = Path.Combine(destination, $".tmp-decksearch-{Guid.NewGuid():N}");
+            string rootDir = Stage1SelfTest.FindGameRoot();
+
+            if (settings.ShouldUseOmega(rootDir))
+            {
+                Omega.OmegaMetaReport omegaReport;
+                try
+                {
+                    var (omega, compat) = Omega.OmegaEcologyLab.RunFromCli(
+                        rootDir, folder, settings, Console.Error.WriteLine, cancellation.Token);
+                    omegaReport = omega;
+                    using (var resultFile = File.Open(pending, FileMode.CreateNew, FileAccess.Write))
+                        JsonSerializer.Serialize(resultFile, compat, SearchSettings.JsonOptions);
+                    File.Move(pending, output, overwrite: true);
+                }
+                finally { File.Delete(pending); }
+
+                Console.WriteLine($"[Reshadow-Omega] 对局 {omegaReport.TotalGamesPlayed} 局，耗时 {started.Elapsed.TotalSeconds:F1} 秒。报告 {output}");
+                foreach (var profile in settings.Ais)
+                {
+                    var best = omegaReport.RankedArchetypes.FirstOrDefault(x =>
+                            x.Id.StartsWith(profile.Id + "·", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(x.Id, profile.Id, StringComparison.OrdinalIgnoreCase))
+                        ?? omegaReport.RankedArchetypes.FirstOrDefault(x =>
+                            string.Equals(x.Clan, profile.LeaderClan, StringComparison.OrdinalIgnoreCase));
+                    Console.WriteLine(best == null
+                        ? $"{profile.Id} 没有入围构筑"
+                        : $"{profile.Id} 代表流派 {best.Id} 环境胜率 {best.ExpectedMetaWinRate:P1}，稳态占比 {best.MetaShare:P1}");
+                }
+                return omegaReport.InvalidPairs == 0 ? 0 : 1;
+            }
+
+            SearchReport report;
+            try
+            {
+                using (var resultFile = File.Open(pending, FileMode.CreateNew, FileAccess.Write))
+                {
+                    var search = new Tournament(settings, () => settings.LoadPool(folder));
+                    report = search.Run(Console.Error.WriteLine, cancellation.Token);
+                    JsonSerializer.Serialize(resultFile, report, SearchSettings.JsonOptions);
+                }
+                File.Move(pending, output, overwrite: true);
+            }
+            finally { File.Delete(pending); }
+            Console.WriteLine($"对局 {report.GamesPlayed} 局，耗时 {started.Elapsed.TotalSeconds:F1} 秒。报告 {output}");
+            foreach (var profile in settings.Ais)
+            {
+                var best = report.Finalists.FirstOrDefault(x => x.Ai == profile.Id && x.Result.InvalidPairs == 0);
+                Console.WriteLine(best == null
+                    ? $"{profile.Id} 没有通过完整复验的构筑"
+                    : $"{profile.Id} 最佳复验得分 {best.Result.Score:P1}，{best.Result.ValidPairs * 2} 局");
+            }
+            return settings.Ais.All(ai => report.Finalists.Any(x => x.Ai == ai.Id && x.Result.InvalidPairs == 0)) ? 0 : 1;
+        }
+        catch (OperationCanceledException)
+        {
+            Console.Error.WriteLine("已取消搜索。");
+            return 130;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine(ex.Message);
+            return 2;
+        }
+    }
+}

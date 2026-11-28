@@ -702,7 +702,8 @@ public partial class DeckBuilderView : Control
         var list = new VBoxContainer();
         dlg.AddChild(list);
 
-        foreach (var clan in AllClans)
+        var poolClans = CardGalleryQuery.GetClanOptions(_store, _vm?.CurrentPool?.PoolId);
+        foreach (var clan in (poolClans is { Count: > 0 } ? (IEnumerable<string>)poolClans : AllClans))
         {
             if (string.Equals(clan, _vm.WorkingDeck.LeaderClan, StringComparison.OrdinalIgnoreCase))
                 continue;

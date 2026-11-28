@@ -21,11 +21,21 @@ namespace ShadowverseFan.KernelV3.Vm;
 // ============================================================================
 
 /// <summary>一份拷下来的实体状态。</summary>
+public readonly record struct AuraGrantSource(int EntityId, int EntrySerial, Ast.AbilityDef Aura);
+
+internal readonly record struct AbilityInstance(Ast.AbilityDef Definition, AuraGrantSource? AuraSource);
+
 public sealed class EntitySnapshot
 {
+    public SymbolId<ClanTag> ClanOverride { get; init; } = SymbolId<ClanTag>.Invalid;
+    public SymbolId<ClanTag> Clan => ClanOverride.IsValid ? ClanOverride : Def?.Clan ?? SymbolId<ClanTag>.Invalid;
+    public bool LastWordsRemoved { get; init; }
+    internal IReadOnlyCollection<AbilityInstance> LostAbilities { get; init; } = Array.Empty<AbilityInstance>();
     public int EntityId { get; init; }
     public int EntrySerial { get; init; }
+    public long BoardEntryOrder { get; init; }
     public int CardId { get; init; }
+    public int BaseCardId { get; init; }
     public string Name { get; init; } = "";
 
     /// <summary>
@@ -54,6 +64,7 @@ public sealed class EntitySnapshot
     public int Attack { get; init; }
     public int Life { get; init; }
     public int MaxLife { get; init; }
+    public int LifeBeforeDestruction { get; init; }
     public int Cost { get; init; }
     public int BaseAttack { get; init; }
     public int BaseLife { get; init; }
@@ -61,6 +72,7 @@ public sealed class EntitySnapshot
     public bool IsEvolved { get; init; }
     public bool IsSuperEvolved { get; init; }
     public bool IsSilenced { get; init; }
+    public bool IsBuffed { get; init; }
     public bool PlayedWithEnhance { get; init; }
     public IReadOnlyCollection<SymbolId<KeywordTag>> Keywords { get; init; }
         = Array.Empty<SymbolId<KeywordTag>>();
@@ -110,6 +122,8 @@ public sealed record AppliedEffectRecord
 /// <summary>运行时实体。</summary>
 public sealed class RuntimeEntity
 {
+    public SymbolId<ClanTag> ClanOverride { get; set; } = SymbolId<ClanTag>.Invalid;
+    public SymbolId<ClanTag> Clan => ClanOverride.IsValid ? ClanOverride : Def?.Clan ?? SymbolId<ClanTag>.Invalid;
     /// <summary>
     /// 本实体最近一次通过 SpawnCard 生成的实体引用。
     ///
@@ -150,6 +164,8 @@ public sealed class RuntimeEntity
     /// </summary>
     public int EntityId { get; set; }
     public int EntrySerial { get; set; }
+    /// <summary>本次进入战场的顺序，变身保留，重新进场时重新分配。</summary>
+    public long BoardEntryOrder { get; set; }
     public Ast.CardDef Def { get; set; }
     /// <summary>绝对玩家编号（0 = 先手，1 = 后手）。</summary>
     public int PlayerId { get; set; }
@@ -158,11 +174,82 @@ public sealed class RuntimeEntity
     public int Attack { get; set; }
     public int Life { get; set; }
     public int MaxLife { get; set; }
+    /// <summary>被破坏或生命归零瞬间的破坏前生命值快照。</summary>
+    public int LifeBeforeDestruction { get; set; }
+    /// <summary>是否曾因永久能力获得正向攻防加成。</summary>
+    public bool HasAbilityBuff { get; set; }
+
+    /// <summary>当前是否因能力（永久增益 / 限时增益 / 光环）获得正向攻防加成。</summary>
+    public bool HasEffectiveAbilityBuff()
+    {
+        if (HasAbilityBuff || AppliedAuraAtk > 0 || AppliedAuraLife > 0) return true;
+        foreach (var m in TempModifiers)
+            if (!m.IsKeywordGrant && !m.IsCostMod && !m.IsCounterMod && !m.IsStatSet
+                && (m.Attack > 0 || m.Life > 0))
+                return true;
+        return false;
+    }
     public int Cost { get; set; }
+    internal int? NetHandCost { get; set; }
 
     public bool IsEvolved { get; set; }
     public bool IsSuperEvolved { get; set; }
     public bool IsSilenced { get; set; }
+
+    public bool IsManeuvering { get; internal set; }
+
+    internal void ApplyEvolution(MatchRules rules, bool super)
+    {
+        var delta = rules.EvolutionDelta(Def, super);
+        IsEvolved = true;
+        IsSuperEvolved = super;
+        Attack += delta.Attack;
+        Life += delta.Life;
+        MaxLife += delta.Life;
+    }
+
+    internal void RestoreTemporaryStatSet(TemporaryModifier modifier, MatchRules rules)
+    {
+        // The saved values already include evolution if the modifier was applied afterward.
+        var delta = IsEvolved && !modifier.WasEvolved ? rules.EvolutionDelta(Def, IsSuperEvolved) : default;
+        if (modifier.SetAttack) Attack = modifier.Attack + delta.Attack;
+        if (modifier.SetLife)
+        {
+            Life = modifier.Life + delta.Life;
+            MaxLife = modifier.PrevMaxLife + delta.Life;
+        }
+    }
+
+    internal void ResetToPrintedValues()
+    {
+        Def = OriginalDef ?? Def;
+        OriginalDef = null;
+        Attack = Def?.BaseAttack ?? Attack;
+        Life = Def?.BaseLife ?? Life;
+        MaxLife = Life;
+        Cost = Def?.BaseCost ?? Cost;
+        IsEvolved = IsSuperEvolved = IsSilenced = LastWordsRemoved = false;
+        LostAbilities.Clear();
+        ClanOverride = SymbolId<ClanTag>.Invalid;
+        AppliedAuraAtk = AppliedAuraLife = 0;
+        AttacksThisTurn = 0;
+        AttackedThisTurn = CurrentAttackHitLeader = PlayedWithEnhance = false;
+        EngagedThisTurn = FusedThisTurn = false;
+        LastSpawnedCardId = 0;
+        LastCreatedRefs.Clear();
+        LastSelectedRefs.Clear();
+        LastChooseRefs.Clear();
+        EffectHistory.Clear();
+        TempModifiers.Clear();
+        Traits.Clear();
+        Keywords.Clear();
+        KeywordValues.Clear();
+        Counters.Clear();
+        FusedKinds.Clear();
+        LifeBeforeDestruction = 0;
+        HasAbilityBuff = false;
+    }
+
     public bool AttackedThisTurn { get; set; }
 
     /// <summary>
@@ -235,6 +322,12 @@ public sealed class RuntimeEntity
     /// </summary>
     public bool LastWordsRemoved { get; set; }
 
+    internal HashSet<AbilityInstance> LostAbilities { get; } = new();
+
+    internal bool IsAbilityLost(Ast.AbilityDef ability, AuraGrantSource? auraSource = null)
+        => ability != null
+           && LostAbilities.Contains(new AbilityInstance(ability.Identity, auraSource));
+
     /// <summary>
     /// 这是否是一个信仰实体（住在纹章区，但不算纹章）。
     /// 纹章相关的效果必须按这个标志排除信仰。
@@ -280,6 +373,66 @@ public sealed class RuntimeEntity
     /// </summary>
     public bool IsRevealed { get; set; }
 
+    /// <summary>记录该实体从已被替换的牌库中抽上手时的牌库替换代数（0 表示从未自替换牌库抽出，或已重新洗回牌库）。</summary>
+    public int DrawnFromReplacedDeckEpoch { get; set; }
+
+    internal RuntimeEntity CloneDetached()
+    {
+        var copy = new RuntimeEntity
+        {
+            ClanOverride = ClanOverride,
+            EntityId = EntityId,
+            EntrySerial = EntrySerial,
+            BoardEntryOrder = BoardEntryOrder,
+            Def = Def,
+            PlayerId = PlayerId,
+            Zone = Zone,
+            Attack = Attack,
+            Life = Life,
+            MaxLife = MaxLife,
+            LifeBeforeDestruction = LifeBeforeDestruction,
+            HasAbilityBuff = HasAbilityBuff,
+            Cost = Cost,
+            NetHandCost = NetHandCost,
+            IsEvolved = IsEvolved,
+            IsSuperEvolved = IsSuperEvolved,
+            IsSilenced = IsSilenced,
+            IsManeuvering = IsManeuvering,
+            AttackedThisTurn = AttackedThisTurn,
+            LastSpawnedCardId = LastSpawnedCardId,
+            AppliedAuraAtk = AppliedAuraAtk,
+            AppliedAuraLife = AppliedAuraLife,
+            AttacksThisTurn = AttacksThisTurn,
+            CurrentAttackHitLeader = CurrentAttackHitLeader,
+            PlayedWithEnhance = PlayedWithEnhance,
+            EnteredTurn = EnteredTurn,
+            EngagedThisTurn = EngagedThisTurn,
+            FusedThisTurn = FusedThisTurn,
+            FusedIntoId = FusedIntoId,
+            OriginalDef = OriginalDef,
+            LastFieldDef = LastFieldDef,
+            LastWordsRemoved = LastWordsRemoved,
+            IsFaith = IsFaith,
+            FaithOwner = FaithOwner,
+            IsRevealed = IsRevealed,
+            DrawnFromReplacedDeckEpoch = DrawnFromReplacedDeckEpoch,
+        };
+        copy.LastCreatedRefs.AddRange(LastCreatedRefs);
+        copy.LastSelectedRefs.AddRange(LastSelectedRefs);
+        foreach (var list in LastChooseRefs)
+            copy.LastChooseRefs.Add(new List<EntityRef>(list));
+        foreach (var k in FusedKinds) copy.FusedKinds.Add(k);
+        foreach (var la in LostAbilities) copy.LostAbilities.Add(la);
+        foreach (var kw in Keywords) copy.Keywords.Add(kw);
+        foreach (var kv in KeywordValues) copy.KeywordValues[kv.Key] = kv.Value;
+        foreach (var tr in Traits) copy.Traits.Add(tr);
+        foreach (var ct in Counters) copy.Counters[ct.Key] = ct.Value;
+        copy.TempModifiers.AddRange(TempModifiers);
+        if (PreCommittedChoices is { Count: > 0 })
+            copy.PreCommittedChoices = new Queue<IReadOnlyList<int>>(PreCommittedChoices);
+        return copy;
+    }
+
     /// <summary>
     /// 拍快照。<paramref name="extraTraits"/> 用于「先贴兵种再拍快照」的场景 ——
     /// 亡者召还要在 CreateEntity 之后才能确定「亡者」兵种，
@@ -295,9 +448,14 @@ public sealed class RuntimeEntity
 
         return new EntitySnapshot
         {
+            ClanOverride = ClanOverride,
+            LastWordsRemoved = LastWordsRemoved,
+            LostAbilities = new List<AbilityInstance>(LostAbilities),
             EntityId = EntityId,
             EntrySerial = EntrySerial,
+            BoardEntryOrder = BoardEntryOrder,
             CardId = Def?.CardId ?? 0,
+            BaseCardId = OriginalDef?.CardId ?? Def?.CardId ?? 0,
             Def = Def,
             Name = Def?.Name ?? "",
             Kind = Def?.Kind ?? Ast.CardKind.Follower,
@@ -306,6 +464,7 @@ public sealed class RuntimeEntity
             Attack = Attack,
             Life = Life,
             MaxLife = MaxLife,
+            LifeBeforeDestruction = LifeBeforeDestruction,
             Cost = Cost,
             BaseAttack = Def?.BaseAttack ?? 0,
             BaseLife = Def?.BaseLife ?? 0,
@@ -313,6 +472,7 @@ public sealed class RuntimeEntity
             IsEvolved = IsEvolved,
             IsSuperEvolved = IsSuperEvolved,
             IsSilenced = IsSilenced,
+            IsBuffed = HasEffectiveAbilityBuff(),
             PlayedWithEnhance = PlayedWithEnhance,
             Keywords = new List<SymbolId<KeywordTag>>(Keywords),
             Traits = traits,
@@ -329,6 +489,7 @@ public sealed class RuntimeEntity
 /// </summary>
 public readonly record struct EntityRef(int EntityId, int EntrySerial, EntitySnapshot Snapshot)
 {
+    internal bool IsBoardEntrySnapshot { get; init; }
     public static EntityRef From(RuntimeEntity e) => new(e.EntityId, e.EntrySerial, e.TakeSnapshot());
 }
 
@@ -336,6 +497,7 @@ public readonly record struct EntityRef(int EntityId, int EntrySerial, EntitySna
 public sealed class TemporaryModifier
 {
     public Ast.DurationKind Duration { get; init; }
+    public int ExpiresAtOwnTurn { get; init; }
     public int Attack { get; init; }
     public int Life { get; init; }
     public Core.SymbolId<Core.KeywordTag> Keyword { get; init; }
@@ -359,6 +521,7 @@ public sealed class TemporaryModifier
     public bool SetLife { get; init; }
     /// <summary>Set 型：改之前的生命上限（Life 被改时同步还原）。</summary>
     public int PrevMaxLife { get; init; }
+    public bool WasEvolved { get; init; }
     /// <summary>施法者编号。UntilEndOfOpponentTurn 的「对手」是相对施法者而言的。</summary>
     public int CasterPlayerId { get; init; } = -1;
 }

@@ -56,6 +56,7 @@ public partial class TopLeftCardActionPanel : Control
     private AppliedEffectRecord _activeRecord;
 
     public event Action<RuntimeEntity> OnEntityChanged;
+    public event Action OnSelectionChanged;
 
     public void Setup(BattleSessionController ctrl)
     {
@@ -116,6 +117,7 @@ public partial class TopLeftCardActionPanel : Control
         };
         _effectRich.AddThemeFontSizeOverride("normal_font_size", 12);
         _effectRich.AddThemeFontSizeOverride("bold_font_size", 12);
+        SvWbTheme.EnableCardRefLinks(_effectRich);
         _mainCardInner.AddChild(_effectRich);
 
         _actionRow = new HBoxContainer();
@@ -169,9 +171,10 @@ public partial class TopLeftCardActionPanel : Control
             + (entity.IsSuperEvolved ? " 【超进化】" : entity.IsEvolved ? " 【进化】" : "")
             + silPart;
 
+        int currentCost = _ctrl.State.EffectiveCost(entity);
         string stat = def.Kind == CardKind.Follower
-            ? $"费用 {entity.Cost}  |  ⚔ {entity.Attack}  |  【盾】{entity.Life}/{entity.MaxLife}"
-            : $"费用 {entity.Cost}  |  {def.Kind}";
+            ? $"费用 {currentCost}  |  ⚔ {entity.Attack}  |  【盾】{entity.Life}/{entity.MaxLife}"
+            : $"费用 {currentCost}  |  {def.Kind}";
 
         // 兵种显示**运行时实体**的完整列表，不是卡面印刷的那一个。
         // 被亡者召还的随从同时拥有原兵种与「亡者」，只看 def.Traits 会完全漏掉。
@@ -202,6 +205,7 @@ public partial class TopLeftCardActionPanel : Control
             {
                 "spellboost" => $"⚡魔力增幅: {kv.Value}",
                 "skybound_gauge" => $"⚔奥义槽: {kv.Value}",
+                "union_burst_gauge" => $"连结爆发提前 {kv.Value} 回合",
                 "fuse_count" => $"◆融合数: {kv.Value}",
                 // 179 号文档 D4：漏了这两项，玩家看不到已融合的**种类数**与总费，
                 // 而融合变身表正是按总费决定变出哪一档。
@@ -306,6 +310,7 @@ public partial class TopLeftCardActionPanel : Control
 
         // 历史区随实体切换重建；二级弹窗在 RebuildHistory 里先收起。
         RebuildHistory(entity);
+        OnSelectionChanged?.Invoke();
     }
 
     // ---------------------------------------------------------------- 历史溯源
@@ -542,6 +547,7 @@ public partial class TopLeftCardActionPanel : Control
         if (_secondaryPopup != null) _secondaryPopup.Visible = false;
         _activeRecord = null;
         Visible = false;
+        OnSelectionChanged?.Invoke();
     }
 
     public RuntimeEntity BoundEntity => _bound;

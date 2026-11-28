@@ -42,6 +42,8 @@ public static class PoolConfigLoader
                 ExtraPpEarlyPhaseLastTurn = I2(ru, "extra_pp_last_turn", "extra_pp_early_phase_last_turn", rules.ExtraPpEarlyPhaseLastTurn),
                 StartingHandSize = I(ru, "starting_hand_size", rules.StartingHandSize),
                 CardsDrawnPerTurn = I(ru, "cards_drawn_per_turn", rules.CardsDrawnPerTurn),
+                FirstTurnDrawCountFirstPlayer = I(ru, "first_turn_draw_count_first_player", rules.FirstTurnDrawCountFirstPlayer),
+                FirstTurnDrawCountSecondPlayer = I(ru, "first_turn_draw_count_second_player", rules.FirstTurnDrawCountSecondPlayer),
                 FirstPlayerDrawsOnTurn1 = B2(ru, "first_player_draws_turn1", "first_player_draws_on_turn1", rules.FirstPlayerDrawsOnTurn1),
                 EvolveUnlockTurnFirstPlayer = I2(ru, "evolve_unlock_p0", "evolve_unlock_turn_first_player", rules.EvolveUnlockTurnFirstPlayer),
                 EvolveUnlockTurnSecondPlayer = I2(ru, "evolve_unlock_p1", "evolve_unlock_turn_second_player", rules.EvolveUnlockTurnSecondPlayer),
@@ -66,6 +68,11 @@ public static class PoolConfigLoader
                 SuperEvolveOverflowDamage = I(ru, "super_evolve_overflow_damage", rules.SuperEvolveOverflowDamage),
                 SkyboundArtThreshold = I(ru, "skybound_art_threshold", rules.SkyboundArtThreshold),
                 SuperSkyboundArtThreshold = I(ru, "super_skybound_art_threshold", rules.SuperSkyboundArtThreshold),
+                ReanimateGrantsDepartedTrait = B(ru, "reanimate_grants_departed_trait", rules.ReanimateGrantsDepartedTrait),
+                EarthSigilStackBanishes = B(ru, "earth_sigil_stack_banishes", rules.EarthSigilStackBanishes),
+                ResetCardsReturnedToDeck = B(ru, "reset_cards_returned_to_deck", rules.ResetCardsReturnedToDeck),
+                AllowZeroDamageAttacks = B(ru, "allow_zero_damage_attacks", rules.AllowZeroDamageAttacks),
+                ResolveZeroDamageEvents = B(ru, "resolve_zero_damage_events", rules.ResolveZeroDamageEvents),
             };
         }
 

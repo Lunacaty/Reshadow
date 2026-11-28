@@ -53,6 +53,11 @@ public enum NumOp
     DistinctCount,
     /// <summary>目标池中同费用的最大张数（"cards with the same cost"）。</summary>
     MaxGroupSize,
+    /// <summary>对目标集合的某个属性求最大值或最小值。</summary>
+    ExtremeOf,
+    /// <summary>当前触发事件携带的数值。</summary>
+    EventAmount,
+    EventSecondaryAmount,
 }
 
 public enum ArithOp { Add = 0, Sub, Mul, Div, Mod }
@@ -84,7 +89,7 @@ public sealed class NumExpr
     public NumExpr? Then { get; init; }
     public NumExpr? Else { get; init; }
 
-    /// <summary>Extreme 时：true 取最大，false 取最小。</summary>
+    /// <summary>Extreme / ExtremeOf 时：true 取最大，false 取最小。</summary>
     public bool TakeMax { get; init; }
 
     /// <summary>
@@ -92,6 +97,8 @@ public sealed class NumExpr
     /// 同一次结算内同编号只掷一次骰，保证多处引用读到同一个数。
     /// </summary>
     public int RollId { get; init; }
+
+    public int SplitCount { get; init; } = 3;
 
     /// <summary>构造一个「同作用域内锁定」的随机整数表达式。</summary>
     public static NumExpr RandRange(int min, int max, int rollId = 0) => new()
@@ -127,9 +134,12 @@ public sealed class NumExpr
     public static NumExpr SumOf(TargetSpec target, Core.StatKey key)
         => new() { Op = NumOp.Sum, Of = target, Stat = key };
 
-    /// <summary>把计数器随机拆成 3 份并取第 index 份（0=X, 1=Y, 2=Z）。</summary>
-    public static NumExpr SplitOf(Core.SymbolId<Core.CounterTag> counter, int index, TargetSpec of = null)
-        => new() { Op = NumOp.SplitOf, Counter = counter, Value = index, Of = of };
+    public static NumExpr ExtremeOf(TargetSpec target, Core.StatKey key, bool takeMax)
+        => new() { Op = NumOp.ExtremeOf, Of = target, Stat = key, TakeMax = takeMax };
+
+    /// <summary>把计数器随机拆成指定份数并取第 index 份（从 0 开始）。</summary>
+    public static NumExpr SplitOf(Core.SymbolId<Core.CounterTag> counter, int index, TargetSpec of = null, int parts = 3)
+        => new() { Op = NumOp.SplitOf, Counter = counter, Value = index, Of = of, SplitCount = parts };
 
     /// <summary>读一个具名计数器。调用方必须传入带真实 Id 的 SymbolId（禁止 FromName）。</summary>
     public static NumExpr Var(Core.SymbolId<Core.CounterTag> counter, TargetSpec of = null)

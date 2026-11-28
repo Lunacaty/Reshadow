@@ -1,0 +1,2939 @@
+{
+  "candidate": "\u68A6\u9B47\u00B7\u8282\u594F\u94FA\u573A",
+  "opponent": "\u7687\u5BB6\u62A4\u536B\u00B7\u8282\u594F\u94FA\u573A",
+  "seed": 20260888,
+  "winner": 1,
+  "error": null,
+  "frames": [
+    {
+      "turn": 1,
+      "player": 0,
+      "action": "Opening",
+      "source": null,
+      "target": null,
+      "activeWinProb": 0.5,
+      "opponentBeliefTopCards": [],
+      "sides": [
+        {
+          "life": 20,
+          "pp": 1,
+          "hand": 5,
+          "deck": 35,
+          "board": []
+        },
+        {
+          "life": 20,
+          "pp": 0,
+          "hand": 4,
+          "deck": 36,
+          "board": []
+        }
+      ]
+    },
+    {
+      "turn": 1,
+      "player": 0,
+      "action": "EndTurn",
+      "source": null,
+      "target": null,
+      "activeWinProb": 0.5,
+      "opponentBeliefTopCards": [],
+      "sides": [
+        {
+          "life": 20,
+          "pp": 1,
+          "hand": 5,
+          "deck": 35,
+          "board": []
+        },
+        {
+          "life": 20,
+          "pp": 1,
+          "hand": 5,
+          "deck": 35,
+          "board": []
+        }
+      ]
+    },
+    {
+      "turn": 1,
+      "player": 1,
+      "action": "UseExtraPp",
+      "source": null,
+      "target": null,
+      "activeWinProb": 0.53,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(3.0)",
+        "\u71C3\u70E7\u9B54\u5251\u00B7\u6B27\u7279\u9C81\u65AF(3.0)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u591A\u60C5\u7684\u5524\u7075\u5E08(2.8)"
+      ],
+      "sides": [
+        {
+          "life": 20,
+          "pp": 1,
+          "hand": 5,
+          "deck": 35,
+          "board": []
+        },
+        {
+          "life": 20,
+          "pp": 2,
+          "hand": 5,
+          "deck": 35,
+          "board": []
+        }
+      ]
+    },
+    {
+      "turn": 1,
+      "player": 1,
+      "action": "PlayCard",
+      "source": "\u52C7\u731B\u7684\u9C81\u7C73\u90A3\u65AF\u67AA\u58EB",
+      "target": null,
+      "activeWinProb": 0.5,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(3.0)",
+        "\u71C3\u70E7\u9B54\u5251\u00B7\u6B27\u7279\u9C81\u65AF(3.0)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u591A\u60C5\u7684\u5524\u7075\u5E08(2.8)"
+      ],
+      "sides": [
+        {
+          "life": 20,
+          "pp": 1,
+          "hand": 5,
+          "deck": 35,
+          "board": []
+        },
+        {
+          "life": 20,
+          "pp": 0,
+          "hand": 4,
+          "deck": 35,
+          "board": [
+            {
+              "name": "\u52C7\u731B\u7684\u9C81\u7C73\u90A3\u65AF\u67AA\u58EB",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u9A91\u58EB",
+              "follower": true,
+              "attack": 1,
+              "life": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 2,
+      "player": 1,
+      "action": "EndTurn",
+      "source": null,
+      "target": null,
+      "activeWinProb": 0.5,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(3.0)",
+        "\u71C3\u70E7\u9B54\u5251\u00B7\u6B27\u7279\u9C81\u65AF(3.0)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u591A\u60C5\u7684\u5524\u7075\u5E08(2.8)"
+      ],
+      "sides": [
+        {
+          "life": 20,
+          "pp": 2,
+          "hand": 6,
+          "deck": 34,
+          "board": []
+        },
+        {
+          "life": 20,
+          "pp": 0,
+          "hand": 4,
+          "deck": 35,
+          "board": [
+            {
+              "name": "\u52C7\u731B\u7684\u9C81\u7C73\u90A3\u65AF\u67AA\u58EB",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u9A91\u58EB",
+              "follower": true,
+              "attack": 1,
+              "life": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 2,
+      "player": 0,
+      "action": "PlayCard",
+      "source": "\u71C3\u70E7\u9B54\u5251\u00B7\u6B27\u7279\u9C81\u65AF",
+      "target": null,
+      "activeWinProb": 0.376,
+      "opponentBeliefTopCards": [
+        "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179(2.9)",
+        "\u9B54\u714C\u7684\u8BE1\u8C32\u8005\u00B7\u62C9\u65AF\u63D0(2.9)",
+        "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9(2.6)",
+        "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A(2.4)",
+        "\u987B\u81FE\u5251\u58EB(2.3)"
+      ],
+      "sides": [
+        {
+          "life": 20,
+          "pp": 0,
+          "hand": 5,
+          "deck": 34,
+          "board": [
+            {
+              "name": "\u71C3\u70E7\u9B54\u5251\u00B7\u6B27\u7279\u9C81\u65AF",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        },
+        {
+          "life": 20,
+          "pp": 0,
+          "hand": 4,
+          "deck": 35,
+          "board": [
+            {
+              "name": "\u52C7\u731B\u7684\u9C81\u7C73\u90A3\u65AF\u67AA\u58EB",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u9A91\u58EB",
+              "follower": true,
+              "attack": 1,
+              "life": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 2,
+      "player": 0,
+      "action": "EndTurn",
+      "source": null,
+      "target": null,
+      "activeWinProb": 0.376,
+      "opponentBeliefTopCards": [
+        "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179(2.9)",
+        "\u9B54\u714C\u7684\u8BE1\u8C32\u8005\u00B7\u62C9\u65AF\u63D0(2.9)",
+        "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9(2.6)",
+        "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A(2.4)",
+        "\u987B\u81FE\u5251\u58EB(2.3)"
+      ],
+      "sides": [
+        {
+          "life": 20,
+          "pp": 0,
+          "hand": 5,
+          "deck": 34,
+          "board": [
+            {
+              "name": "\u71C3\u70E7\u9B54\u5251\u00B7\u6B27\u7279\u9C81\u65AF",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        },
+        {
+          "life": 20,
+          "pp": 2,
+          "hand": 5,
+          "deck": 34,
+          "board": [
+            {
+              "name": "\u52C7\u731B\u7684\u9C81\u7C73\u90A3\u65AF\u67AA\u58EB",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u9A91\u58EB",
+              "follower": true,
+              "attack": 1,
+              "life": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 2,
+      "player": 1,
+      "action": "Attack",
+      "source": "\u9A91\u58EB",
+      "target": "\u71C3\u70E7\u9B54\u5251\u00B7\u6B27\u7279\u9C81\u65AF",
+      "activeWinProb": 0.237,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(3.0)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u7791\u5730\u7684\u5929\u5BAB\u00B7\u7A46\u7518(2.7)",
+        "\u591A\u60C5\u7684\u5524\u7075\u5E08(2.5)"
+      ],
+      "sides": [
+        {
+          "life": 20,
+          "pp": 0,
+          "hand": 5,
+          "deck": 34,
+          "board": [
+            {
+              "name": "\u71C3\u70E7\u9B54\u5251\u00B7\u6B27\u7279\u9C81\u65AF",
+              "follower": true,
+              "attack": 2,
+              "life": 1
+            }
+          ]
+        },
+        {
+          "life": 20,
+          "pp": 2,
+          "hand": 5,
+          "deck": 34,
+          "board": [
+            {
+              "name": "\u52C7\u731B\u7684\u9C81\u7C73\u90A3\u65AF\u67AA\u58EB",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 2,
+      "player": 1,
+      "action": "Attack",
+      "source": "\u52C7\u731B\u7684\u9C81\u7C73\u90A3\u65AF\u67AA\u58EB",
+      "target": "\u71C3\u70E7\u9B54\u5251\u00B7\u6B27\u7279\u9C81\u65AF",
+      "activeWinProb": 0.266,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(3.0)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u7791\u5730\u7684\u5929\u5BAB\u00B7\u7A46\u7518(2.7)",
+        "\u591A\u60C5\u7684\u5524\u7075\u5E08(2.5)"
+      ],
+      "sides": [
+        {
+          "life": 20,
+          "pp": 0,
+          "hand": 5,
+          "deck": 34,
+          "board": []
+        },
+        {
+          "life": 20,
+          "pp": 2,
+          "hand": 5,
+          "deck": 34,
+          "board": []
+        }
+      ]
+    },
+    {
+      "turn": 3,
+      "player": 1,
+      "action": "EndTurn",
+      "source": null,
+      "target": null,
+      "activeWinProb": 0.266,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(3.0)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u7791\u5730\u7684\u5929\u5BAB\u00B7\u7A46\u7518(2.7)",
+        "\u591A\u60C5\u7684\u5524\u7075\u5E08(2.5)"
+      ],
+      "sides": [
+        {
+          "life": 20,
+          "pp": 3,
+          "hand": 6,
+          "deck": 33,
+          "board": []
+        },
+        {
+          "life": 20,
+          "pp": 2,
+          "hand": 5,
+          "deck": 34,
+          "board": []
+        }
+      ]
+    },
+    {
+      "turn": 3,
+      "player": 0,
+      "action": "PlayCard",
+      "source": "\u8FF8\u53D1\u7684\u5149\u660E\u00B7\u963F\u6CE2\u7F57",
+      "target": null,
+      "activeWinProb": 0.571,
+      "opponentBeliefTopCards": [
+        "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179(2.9)",
+        "\u9B54\u714C\u7684\u8BE1\u8C32\u8005\u00B7\u62C9\u65AF\u63D0(2.9)",
+        "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9(2.6)",
+        "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A(2.4)",
+        "\u987B\u81FE\u5251\u58EB(2.3)"
+      ],
+      "sides": [
+        {
+          "life": 20,
+          "pp": 0,
+          "hand": 5,
+          "deck": 33,
+          "board": [
+            {
+              "name": "\u8FF8\u53D1\u7684\u5149\u660E\u00B7\u963F\u6CE2\u7F57",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            }
+          ]
+        },
+        {
+          "life": 20,
+          "pp": 2,
+          "hand": 5,
+          "deck": 34,
+          "board": []
+        }
+      ]
+    },
+    {
+      "turn": 3,
+      "player": 0,
+      "action": "EndTurn",
+      "source": null,
+      "target": null,
+      "activeWinProb": 0.571,
+      "opponentBeliefTopCards": [
+        "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179(2.9)",
+        "\u9B54\u714C\u7684\u8BE1\u8C32\u8005\u00B7\u62C9\u65AF\u63D0(2.9)",
+        "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9(2.6)",
+        "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A(2.4)",
+        "\u987B\u81FE\u5251\u58EB(2.3)"
+      ],
+      "sides": [
+        {
+          "life": 20,
+          "pp": 0,
+          "hand": 5,
+          "deck": 33,
+          "board": [
+            {
+              "name": "\u8FF8\u53D1\u7684\u5149\u660E\u00B7\u963F\u6CE2\u7F57",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            }
+          ]
+        },
+        {
+          "life": 20,
+          "pp": 3,
+          "hand": 6,
+          "deck": 33,
+          "board": []
+        }
+      ]
+    },
+    {
+      "turn": 3,
+      "player": 1,
+      "action": "PlayCard",
+      "source": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+      "target": null,
+      "activeWinProb": 0.188,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u591A\u60C5\u7684\u5524\u7075\u5E08(3.0)",
+        "\u86C7\u795E\u4E4B\u6012(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u7791\u5730\u7684\u5929\u5BAB\u00B7\u7A46\u7518(2.7)"
+      ],
+      "sides": [
+        {
+          "life": 20,
+          "pp": 0,
+          "hand": 5,
+          "deck": 33,
+          "board": [
+            {
+              "name": "\u8FF8\u53D1\u7684\u5149\u660E\u00B7\u963F\u6CE2\u7F57",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            }
+          ]
+        },
+        {
+          "life": 20,
+          "pp": 0,
+          "hand": 5,
+          "deck": 33,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 4,
+      "player": 1,
+      "action": "EndTurn",
+      "source": null,
+      "target": null,
+      "activeWinProb": 0.188,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u591A\u60C5\u7684\u5524\u7075\u5E08(3.0)",
+        "\u86C7\u795E\u4E4B\u6012(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u7791\u5730\u7684\u5929\u5BAB\u00B7\u7A46\u7518(2.7)"
+      ],
+      "sides": [
+        {
+          "life": 20,
+          "pp": 4,
+          "hand": 6,
+          "deck": 32,
+          "board": [
+            {
+              "name": "\u8FF8\u53D1\u7684\u5149\u660E\u00B7\u963F\u6CE2\u7F57",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            }
+          ]
+        },
+        {
+          "life": 20,
+          "pp": 0,
+          "hand": 5,
+          "deck": 33,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 4,
+      "player": 0,
+      "action": "PlayCard",
+      "source": "\u714C\u54CD\u4F7F\u8005\u00B7\u4EA8\u8389\u96C5\u59B2",
+      "target": null,
+      "activeWinProb": 0.428,
+      "opponentBeliefTopCards": [
+        "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179(3.0)",
+        "\u9B54\u714C\u7684\u8BE1\u8C32\u8005\u00B7\u62C9\u65AF\u63D0(2.9)",
+        "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A(2.8)",
+        "\u4EBA\u9A6C\u9A91\u58EB(2.7)",
+        "\u738B\u65AD\u7684\u5929\u5BAB\u00B7\u65AF\u5854\u5947\u4E4C\u59C6(2.7)"
+      ],
+      "sides": [
+        {
+          "life": 20,
+          "pp": 1,
+          "hand": 5,
+          "deck": 32,
+          "board": [
+            {
+              "name": "\u8FF8\u53D1\u7684\u5149\u660E\u00B7\u963F\u6CE2\u7F57",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u714C\u54CD\u4F7F\u8005\u00B7\u4EA8\u8389\u96C5\u59B2",
+              "follower": true,
+              "attack": 3,
+              "life": 3
+            }
+          ]
+        },
+        {
+          "life": 20,
+          "pp": 0,
+          "hand": 5,
+          "deck": 33,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 4,
+      "player": 0,
+      "action": "Attack",
+      "source": "\u8FF8\u53D1\u7684\u5149\u660E\u00B7\u963F\u6CE2\u7F57",
+      "target": "\u4E3B\u6218\u8005",
+      "activeWinProb": 0.494,
+      "opponentBeliefTopCards": [
+        "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179(3.0)",
+        "\u9B54\u714C\u7684\u8BE1\u8C32\u8005\u00B7\u62C9\u65AF\u63D0(2.9)",
+        "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A(2.8)",
+        "\u4EBA\u9A6C\u9A91\u58EB(2.7)",
+        "\u738B\u65AD\u7684\u5929\u5BAB\u00B7\u65AF\u5854\u5947\u4E4C\u59C6(2.7)"
+      ],
+      "sides": [
+        {
+          "life": 20,
+          "pp": 1,
+          "hand": 5,
+          "deck": 32,
+          "board": [
+            {
+              "name": "\u8FF8\u53D1\u7684\u5149\u660E\u00B7\u963F\u6CE2\u7F57",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u714C\u54CD\u4F7F\u8005\u00B7\u4EA8\u8389\u96C5\u59B2",
+              "follower": true,
+              "attack": 3,
+              "life": 3
+            }
+          ]
+        },
+        {
+          "life": 19,
+          "pp": 0,
+          "hand": 5,
+          "deck": 33,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 4,
+      "player": 0,
+      "action": "EndTurn",
+      "source": null,
+      "target": null,
+      "activeWinProb": 0.494,
+      "opponentBeliefTopCards": [
+        "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179(3.0)",
+        "\u9B54\u714C\u7684\u8BE1\u8C32\u8005\u00B7\u62C9\u65AF\u63D0(2.9)",
+        "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A(2.8)",
+        "\u4EBA\u9A6C\u9A91\u58EB(2.7)",
+        "\u738B\u65AD\u7684\u5929\u5BAB\u00B7\u65AF\u5854\u5947\u4E4C\u59C6(2.7)"
+      ],
+      "sides": [
+        {
+          "life": 20,
+          "pp": 1,
+          "hand": 5,
+          "deck": 32,
+          "board": [
+            {
+              "name": "\u8FF8\u53D1\u7684\u5149\u660E\u00B7\u963F\u6CE2\u7F57",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u714C\u54CD\u4F7F\u8005\u00B7\u4EA8\u8389\u96C5\u59B2",
+              "follower": true,
+              "attack": 3,
+              "life": 3
+            }
+          ]
+        },
+        {
+          "life": 19,
+          "pp": 4,
+          "hand": 6,
+          "deck": 32,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 4,
+      "player": 1,
+      "action": "PlayCard",
+      "source": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+      "target": null,
+      "activeWinProb": 0.113,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u591A\u60C5\u7684\u5524\u7075\u5E08(2.9)",
+        "\u5730\u4E0B\u8D4F\u91D1\u730E\u4EBA\u00B7\u5DF4\u5C14\u7279(2.8)"
+      ],
+      "sides": [
+        {
+          "life": 20,
+          "pp": 1,
+          "hand": 5,
+          "deck": 32,
+          "board": [
+            {
+              "name": "\u8FF8\u53D1\u7684\u5149\u660E\u00B7\u963F\u6CE2\u7F57",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u714C\u54CD\u4F7F\u8005\u00B7\u4EA8\u8389\u96C5\u59B2",
+              "follower": true,
+              "attack": 3,
+              "life": 3
+            }
+          ]
+        },
+        {
+          "life": 19,
+          "pp": 4,
+          "hand": 6,
+          "deck": 32,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 4,
+      "player": 1,
+      "action": "Choice",
+      "source": null,
+      "target": null,
+      "activeWinProb": 0.113,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u591A\u60C5\u7684\u5524\u7075\u5E08(2.9)",
+        "\u5730\u4E0B\u8D4F\u91D1\u730E\u4EBA\u00B7\u5DF4\u5C14\u7279(2.8)"
+      ],
+      "sides": [
+        {
+          "life": 20,
+          "pp": 1,
+          "hand": 5,
+          "deck": 32,
+          "board": [
+            {
+              "name": "\u8FF8\u53D1\u7684\u5149\u660E\u00B7\u963F\u6CE2\u7F57",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            }
+          ]
+        },
+        {
+          "life": 19,
+          "pp": 1,
+          "hand": 5,
+          "deck": 32,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            },
+            {
+              "name": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+              "follower": true,
+              "attack": 2,
+              "life": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 4,
+      "player": 1,
+      "action": "Evolve",
+      "source": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+      "target": null,
+      "activeWinProb": 0.161,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u591A\u60C5\u7684\u5524\u7075\u5E08(2.9)",
+        "\u5730\u4E0B\u8D4F\u91D1\u730E\u4EBA\u00B7\u5DF4\u5C14\u7279(2.8)"
+      ],
+      "sides": [
+        {
+          "life": 20,
+          "pp": 1,
+          "hand": 5,
+          "deck": 32,
+          "board": [
+            {
+              "name": "\u8FF8\u53D1\u7684\u5149\u660E\u00B7\u963F\u6CE2\u7F57",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            }
+          ]
+        },
+        {
+          "life": 19,
+          "pp": 1,
+          "hand": 5,
+          "deck": 32,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            },
+            {
+              "name": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+              "follower": true,
+              "attack": 4,
+              "life": 3
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 4,
+      "player": 1,
+      "action": "Attack",
+      "source": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+      "target": "\u4E3B\u6218\u8005",
+      "activeWinProb": 0.113,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u591A\u60C5\u7684\u5524\u7075\u5E08(2.9)",
+        "\u5730\u4E0B\u8D4F\u91D1\u730E\u4EBA\u00B7\u5DF4\u5C14\u7279(2.8)"
+      ],
+      "sides": [
+        {
+          "life": 19,
+          "pp": 1,
+          "hand": 5,
+          "deck": 32,
+          "board": [
+            {
+              "name": "\u8FF8\u53D1\u7684\u5149\u660E\u00B7\u963F\u6CE2\u7F57",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            }
+          ]
+        },
+        {
+          "life": 19,
+          "pp": 1,
+          "hand": 5,
+          "deck": 32,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            },
+            {
+              "name": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+              "follower": true,
+              "attack": 4,
+              "life": 3
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 4,
+      "player": 1,
+      "action": "Attack",
+      "source": "\u94C1\u7532\u9A91\u58EB",
+      "target": "\u4E3B\u6218\u8005",
+      "activeWinProb": 0.093,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u591A\u60C5\u7684\u5524\u7075\u5E08(2.9)",
+        "\u5730\u4E0B\u8D4F\u91D1\u730E\u4EBA\u00B7\u5DF4\u5C14\u7279(2.8)"
+      ],
+      "sides": [
+        {
+          "life": 17,
+          "pp": 1,
+          "hand": 5,
+          "deck": 32,
+          "board": [
+            {
+              "name": "\u8FF8\u53D1\u7684\u5149\u660E\u00B7\u963F\u6CE2\u7F57",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            }
+          ]
+        },
+        {
+          "life": 19,
+          "pp": 1,
+          "hand": 5,
+          "deck": 32,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            },
+            {
+              "name": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+              "follower": true,
+              "attack": 4,
+              "life": 3
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 4,
+      "player": 1,
+      "action": "Attack",
+      "source": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+      "target": "\u8FF8\u53D1\u7684\u5149\u660E\u00B7\u963F\u6CE2\u7F57",
+      "activeWinProb": 0.088,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u591A\u60C5\u7684\u5524\u7075\u5E08(2.9)",
+        "\u5730\u4E0B\u8D4F\u91D1\u730E\u4EBA\u00B7\u5DF4\u5C14\u7279(2.8)"
+      ],
+      "sides": [
+        {
+          "life": 17,
+          "pp": 1,
+          "hand": 5,
+          "deck": 32,
+          "board": []
+        },
+        {
+          "life": 19,
+          "pp": 1,
+          "hand": 5,
+          "deck": 32,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            },
+            {
+              "name": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+              "follower": true,
+              "attack": 4,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 5,
+      "player": 1,
+      "action": "EndTurn",
+      "source": null,
+      "target": null,
+      "activeWinProb": 0.088,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u591A\u60C5\u7684\u5524\u7075\u5E08(2.9)",
+        "\u5730\u4E0B\u8D4F\u91D1\u730E\u4EBA\u00B7\u5DF4\u5C14\u7279(2.8)"
+      ],
+      "sides": [
+        {
+          "life": 17,
+          "pp": 5,
+          "hand": 6,
+          "deck": 31,
+          "board": []
+        },
+        {
+          "life": 19,
+          "pp": 1,
+          "hand": 5,
+          "deck": 32,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            },
+            {
+              "name": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+              "follower": true,
+              "attack": 4,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 5,
+      "player": 0,
+      "action": "PlayCard",
+      "source": "\u68A6\u9B47\u00B7\u7EF4\u8389",
+      "target": null,
+      "activeWinProb": 0.18,
+      "opponentBeliefTopCards": [
+        "\u9B54\u714C\u7684\u8BE1\u8C32\u8005\u00B7\u62C9\u65AF\u63D0(3.0)",
+        "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A(2.8)",
+        "\u738B\u65AD\u7684\u5929\u5BAB\u00B7\u65AF\u5854\u5947\u4E4C\u59C6(2.7)",
+        "\u4EBA\u9A6C\u9A91\u58EB(2.6)",
+        "\u70BD\u5929\u4F7F\u7684\u798F\u97F3(2.5)"
+      ],
+      "sides": [
+        {
+          "life": 14,
+          "pp": 3,
+          "hand": 5,
+          "deck": 31,
+          "board": [
+            {
+              "name": "\u68A6\u9B47\u00B7\u7EF4\u8389",
+              "follower": true,
+              "attack": 3,
+              "life": 3
+            }
+          ]
+        },
+        {
+          "life": 19,
+          "pp": 1,
+          "hand": 5,
+          "deck": 32,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            },
+            {
+              "name": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+              "follower": true,
+              "attack": 4,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 5,
+      "player": 0,
+      "action": "PlayCard",
+      "source": "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A",
+      "target": null,
+      "activeWinProb": 0.162,
+      "opponentBeliefTopCards": [
+        "\u9B54\u714C\u7684\u8BE1\u8C32\u8005\u00B7\u62C9\u65AF\u63D0(3.0)",
+        "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A(2.8)",
+        "\u738B\u65AD\u7684\u5929\u5BAB\u00B7\u65AF\u5854\u5947\u4E4C\u59C6(2.7)",
+        "\u4EBA\u9A6C\u9A91\u58EB(2.6)",
+        "\u70BD\u5929\u4F7F\u7684\u798F\u97F3(2.5)"
+      ],
+      "sides": [
+        {
+          "life": 14,
+          "pp": 1,
+          "hand": 4,
+          "deck": 31,
+          "board": [
+            {
+              "name": "\u68A6\u9B47\u00B7\u7EF4\u8389",
+              "follower": true,
+              "attack": 3,
+              "life": 3
+            },
+            {
+              "name": "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        },
+        {
+          "life": 19,
+          "pp": 1,
+          "hand": 5,
+          "deck": 32,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            },
+            {
+              "name": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+              "follower": true,
+              "attack": 4,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 5,
+      "player": 0,
+      "action": "Evolve",
+      "source": "\u68A6\u9B47\u00B7\u7EF4\u8389",
+      "target": null,
+      "activeWinProb": 0.251,
+      "opponentBeliefTopCards": [
+        "\u9B54\u714C\u7684\u8BE1\u8C32\u8005\u00B7\u62C9\u65AF\u63D0(3.0)",
+        "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A(2.8)",
+        "\u738B\u65AD\u7684\u5929\u5BAB\u00B7\u65AF\u5854\u5947\u4E4C\u59C6(2.7)",
+        "\u4EBA\u9A6C\u9A91\u58EB(2.6)",
+        "\u70BD\u5929\u4F7F\u7684\u798F\u97F3(2.5)"
+      ],
+      "sides": [
+        {
+          "life": 19,
+          "pp": 1,
+          "hand": 4,
+          "deck": 31,
+          "board": [
+            {
+              "name": "\u68A6\u9B47\u00B7\u7EF4\u8389",
+              "follower": true,
+              "attack": 5,
+              "life": 5
+            },
+            {
+              "name": "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        },
+        {
+          "life": 19,
+          "pp": 1,
+          "hand": 5,
+          "deck": 32,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            },
+            {
+              "name": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+              "follower": true,
+              "attack": 4,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 5,
+      "player": 0,
+      "action": "Attack",
+      "source": "\u68A6\u9B47\u00B7\u7EF4\u8389",
+      "target": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+      "activeWinProb": 0.499,
+      "opponentBeliefTopCards": [
+        "\u9B54\u714C\u7684\u8BE1\u8C32\u8005\u00B7\u62C9\u65AF\u63D0(3.0)",
+        "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A(2.8)",
+        "\u738B\u65AD\u7684\u5929\u5BAB\u00B7\u65AF\u5854\u5947\u4E4C\u59C6(2.7)",
+        "\u4EBA\u9A6C\u9A91\u58EB(2.6)",
+        "\u70BD\u5929\u4F7F\u7684\u798F\u97F3(2.5)"
+      ],
+      "sides": [
+        {
+          "life": 19,
+          "pp": 1,
+          "hand": 4,
+          "deck": 31,
+          "board": [
+            {
+              "name": "\u68A6\u9B47\u00B7\u7EF4\u8389",
+              "follower": true,
+              "attack": 5,
+              "life": 1
+            },
+            {
+              "name": "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        },
+        {
+          "life": 19,
+          "pp": 1,
+          "hand": 5,
+          "deck": 32,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 5,
+      "player": 0,
+      "action": "EndTurn",
+      "source": null,
+      "target": null,
+      "activeWinProb": 0.499,
+      "opponentBeliefTopCards": [
+        "\u9B54\u714C\u7684\u8BE1\u8C32\u8005\u00B7\u62C9\u65AF\u63D0(3.0)",
+        "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A(2.8)",
+        "\u738B\u65AD\u7684\u5929\u5BAB\u00B7\u65AF\u5854\u5947\u4E4C\u59C6(2.7)",
+        "\u4EBA\u9A6C\u9A91\u58EB(2.6)",
+        "\u70BD\u5929\u4F7F\u7684\u798F\u97F3(2.5)"
+      ],
+      "sides": [
+        {
+          "life": 19,
+          "pp": 1,
+          "hand": 4,
+          "deck": 31,
+          "board": [
+            {
+              "name": "\u68A6\u9B47\u00B7\u7EF4\u8389",
+              "follower": true,
+              "attack": 5,
+              "life": 1
+            },
+            {
+              "name": "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        },
+        {
+          "life": 19,
+          "pp": 5,
+          "hand": 6,
+          "deck": 31,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 5,
+      "player": 1,
+      "action": "PlayCard",
+      "source": "\u5251\u58EB\u7684\u65A9\u51FB",
+      "target": null,
+      "activeWinProb": 0.304,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u591A\u60C5\u7684\u5524\u7075\u5E08(2.9)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u5730\u4E0B\u8D4F\u91D1\u730E\u4EBA\u00B7\u5DF4\u5C14\u7279(2.9)"
+      ],
+      "sides": [
+        {
+          "life": 19,
+          "pp": 1,
+          "hand": 4,
+          "deck": 31,
+          "board": [
+            {
+              "name": "\u68A6\u9B47\u00B7\u7EF4\u8389",
+              "follower": true,
+              "attack": 5,
+              "life": 1
+            },
+            {
+              "name": "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        },
+        {
+          "life": 19,
+          "pp": 5,
+          "hand": 6,
+          "deck": 31,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 5,
+      "player": 1,
+      "action": "Choice",
+      "source": null,
+      "target": null,
+      "activeWinProb": 0.304,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u591A\u60C5\u7684\u5524\u7075\u5E08(2.9)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u5730\u4E0B\u8D4F\u91D1\u730E\u4EBA\u00B7\u5DF4\u5C14\u7279(2.9)"
+      ],
+      "sides": [
+        {
+          "life": 19,
+          "pp": 1,
+          "hand": 4,
+          "deck": 31,
+          "board": [
+            {
+              "name": "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        },
+        {
+          "life": 20,
+          "pp": 1,
+          "hand": 5,
+          "deck": 31,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 1,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 5,
+      "player": 1,
+      "action": "Evolve",
+      "source": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+      "target": null,
+      "activeWinProb": 0.136,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u591A\u60C5\u7684\u5524\u7075\u5E08(2.9)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u5730\u4E0B\u8D4F\u91D1\u730E\u4EBA\u00B7\u5DF4\u5C14\u7279(2.9)"
+      ],
+      "sides": [
+        {
+          "life": 19,
+          "pp": 1,
+          "hand": 4,
+          "deck": 31,
+          "board": [
+            {
+              "name": "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        },
+        {
+          "life": 20,
+          "pp": 1,
+          "hand": 5,
+          "deck": 31,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 3,
+              "life": 4
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 5,
+      "player": 1,
+      "action": "Attack",
+      "source": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+      "target": "\u4E3B\u6218\u8005",
+      "activeWinProb": 0.224,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u591A\u60C5\u7684\u5524\u7075\u5E08(2.9)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u5730\u4E0B\u8D4F\u91D1\u730E\u4EBA\u00B7\u5DF4\u5C14\u7279(2.9)"
+      ],
+      "sides": [
+        {
+          "life": 16,
+          "pp": 1,
+          "hand": 4,
+          "deck": 31,
+          "board": [
+            {
+              "name": "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        },
+        {
+          "life": 20,
+          "pp": 1,
+          "hand": 5,
+          "deck": 31,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 3,
+              "life": 4
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 5,
+      "player": 1,
+      "action": "Attack",
+      "source": "\u94C1\u7532\u9A91\u58EB",
+      "target": "\u4E3B\u6218\u8005",
+      "activeWinProb": 0.179,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u591A\u60C5\u7684\u5524\u7075\u5E08(2.9)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u5730\u4E0B\u8D4F\u91D1\u730E\u4EBA\u00B7\u5DF4\u5C14\u7279(2.9)"
+      ],
+      "sides": [
+        {
+          "life": 14,
+          "pp": 1,
+          "hand": 4,
+          "deck": 31,
+          "board": [
+            {
+              "name": "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        },
+        {
+          "life": 20,
+          "pp": 1,
+          "hand": 5,
+          "deck": 31,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 3,
+              "life": 4
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 6,
+      "player": 1,
+      "action": "EndTurn",
+      "source": null,
+      "target": null,
+      "activeWinProb": 0.179,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u591A\u60C5\u7684\u5524\u7075\u5E08(2.9)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u5730\u4E0B\u8D4F\u91D1\u730E\u4EBA\u00B7\u5DF4\u5C14\u7279(2.9)"
+      ],
+      "sides": [
+        {
+          "life": 14,
+          "pp": 6,
+          "hand": 5,
+          "deck": 30,
+          "board": [
+            {
+              "name": "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        },
+        {
+          "life": 20,
+          "pp": 1,
+          "hand": 5,
+          "deck": 31,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 3,
+              "life": 4
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 6,
+      "player": 0,
+      "action": "Evolve",
+      "source": "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A",
+      "target": null,
+      "activeWinProb": 0.291,
+      "opponentBeliefTopCards": [
+        "\u9B54\u714C\u7684\u8BE1\u8C32\u8005\u00B7\u62C9\u65AF\u63D0(2.9)",
+        "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A(2.5)",
+        "\u4E0D\u5C48\u7684\u5251\u6597\u58EB(2.4)",
+        "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179(2.0)",
+        "\u52C7\u731B\u7684\u9C81\u7C73\u90A3\u65AF\u67AA\u58EB(2.0)"
+      ],
+      "sides": [
+        {
+          "life": 14,
+          "pp": 6,
+          "hand": 5,
+          "deck": 30,
+          "board": [
+            {
+              "name": "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        },
+        {
+          "life": 20,
+          "pp": 1,
+          "hand": 5,
+          "deck": 31,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 3,
+              "life": 4
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 6,
+      "player": 0,
+      "action": "Choice",
+      "source": null,
+      "target": null,
+      "activeWinProb": 0.291,
+      "opponentBeliefTopCards": [
+        "\u9B54\u714C\u7684\u8BE1\u8C32\u8005\u00B7\u62C9\u65AF\u63D0(2.9)",
+        "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A(2.5)",
+        "\u4E0D\u5C48\u7684\u5251\u6597\u58EB(2.4)",
+        "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179(2.0)",
+        "\u52C7\u731B\u7684\u9C81\u7C73\u90A3\u65AF\u67AA\u58EB(2.0)"
+      ],
+      "sides": [
+        {
+          "life": 14,
+          "pp": 6,
+          "hand": 5,
+          "deck": 30,
+          "board": [
+            {
+              "name": "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            }
+          ]
+        },
+        {
+          "life": 20,
+          "pp": 1,
+          "hand": 5,
+          "deck": 31,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 3,
+              "life": 4
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 6,
+      "player": 0,
+      "action": "PlayCard",
+      "source": "\u7981\u7EA6\u6076\u9B54",
+      "target": null,
+      "activeWinProb": 0.278,
+      "opponentBeliefTopCards": [
+        "\u9B54\u714C\u7684\u8BE1\u8C32\u8005\u00B7\u62C9\u65AF\u63D0(2.9)",
+        "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A(2.5)",
+        "\u4E0D\u5C48\u7684\u5251\u6597\u58EB(2.4)",
+        "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179(2.0)",
+        "\u52C7\u731B\u7684\u9C81\u7C73\u90A3\u65AF\u67AA\u58EB(2.0)"
+      ],
+      "sides": [
+        {
+          "life": 12,
+          "pp": 1,
+          "hand": 6,
+          "deck": 28,
+          "board": [
+            {
+              "name": "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            },
+            {
+              "name": "\u7981\u7EA6\u6076\u9B54",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            }
+          ]
+        },
+        {
+          "life": 20,
+          "pp": 1,
+          "hand": 5,
+          "deck": 31,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 3,
+              "life": 4
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 6,
+      "player": 0,
+      "action": "Attack",
+      "source": "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A",
+      "target": "\u4E3B\u6218\u8005",
+      "activeWinProb": 0.149,
+      "opponentBeliefTopCards": [
+        "\u9B54\u714C\u7684\u8BE1\u8C32\u8005\u00B7\u62C9\u65AF\u63D0(2.9)",
+        "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A(2.5)",
+        "\u4E0D\u5C48\u7684\u5251\u6597\u58EB(2.4)",
+        "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179(2.0)",
+        "\u52C7\u731B\u7684\u9C81\u7C73\u90A3\u65AF\u67AA\u58EB(2.0)"
+      ],
+      "sides": [
+        {
+          "life": 12,
+          "pp": 1,
+          "hand": 6,
+          "deck": 28,
+          "board": [
+            {
+              "name": "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            },
+            {
+              "name": "\u7981\u7EA6\u6076\u9B54",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            }
+          ]
+        },
+        {
+          "life": 16,
+          "pp": 1,
+          "hand": 5,
+          "deck": 31,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 3,
+              "life": 4
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 6,
+      "player": 0,
+      "action": "EndTurn",
+      "source": null,
+      "target": null,
+      "activeWinProb": 0.149,
+      "opponentBeliefTopCards": [
+        "\u9B54\u714C\u7684\u8BE1\u8C32\u8005\u00B7\u62C9\u65AF\u63D0(2.9)",
+        "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A(2.5)",
+        "\u4E0D\u5C48\u7684\u5251\u6597\u58EB(2.4)",
+        "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179(2.0)",
+        "\u52C7\u731B\u7684\u9C81\u7C73\u90A3\u65AF\u67AA\u58EB(2.0)"
+      ],
+      "sides": [
+        {
+          "life": 12,
+          "pp": 1,
+          "hand": 6,
+          "deck": 28,
+          "board": [
+            {
+              "name": "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            },
+            {
+              "name": "\u7981\u7EA6\u6076\u9B54",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            }
+          ]
+        },
+        {
+          "life": 16,
+          "pp": 6,
+          "hand": 6,
+          "deck": 30,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 3,
+              "life": 4
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 6,
+      "player": 1,
+      "action": "PlayCard",
+      "source": "\u767D\u94F6\u9A91\u58EB\u56E2\u56E2\u957F\u00B7\u827E\u871C\u8389\u4E9A",
+      "target": null,
+      "activeWinProb": 0.946,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u8D2A\u5A6A\u7684\u667A\u5929\u4F7F\u00B7\u9732\u6BD4(2.8)",
+        "\u5730\u4E0B\u8D4F\u91D1\u730E\u4EBA\u00B7\u5DF4\u5C14\u7279(2.6)"
+      ],
+      "sides": [
+        {
+          "life": 12,
+          "pp": 1,
+          "hand": 6,
+          "deck": 28,
+          "board": [
+            {
+              "name": "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            },
+            {
+              "name": "\u7981\u7EA6\u6076\u9B54",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            }
+          ]
+        },
+        {
+          "life": 16,
+          "pp": 3,
+          "hand": 7,
+          "deck": 28,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 3,
+              "life": 4
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            },
+            {
+              "name": "\u767D\u94F6\u9A91\u58EB\u56E2\u56E2\u957F\u00B7\u827E\u871C\u8389\u4E9A",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 6,
+      "player": 1,
+      "action": "PlayCard",
+      "source": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+      "target": null,
+      "activeWinProb": 0.961,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u8D2A\u5A6A\u7684\u667A\u5929\u4F7F\u00B7\u9732\u6BD4(2.8)",
+        "\u5730\u4E0B\u8D4F\u91D1\u730E\u4EBA\u00B7\u5DF4\u5C14\u7279(2.6)"
+      ],
+      "sides": [
+        {
+          "life": 12,
+          "pp": 1,
+          "hand": 6,
+          "deck": 28,
+          "board": [
+            {
+              "name": "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            },
+            {
+              "name": "\u7981\u7EA6\u6076\u9B54",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            }
+          ]
+        },
+        {
+          "life": 16,
+          "pp": 3,
+          "hand": 7,
+          "deck": 28,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 3,
+              "life": 4
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            },
+            {
+              "name": "\u767D\u94F6\u9A91\u58EB\u56E2\u56E2\u957F\u00B7\u827E\u871C\u8389\u4E9A",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 6,
+      "player": 1,
+      "action": "Choice",
+      "source": null,
+      "target": null,
+      "activeWinProb": 0.961,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u8D2A\u5A6A\u7684\u667A\u5929\u4F7F\u00B7\u9732\u6BD4(2.8)",
+        "\u5730\u4E0B\u8D4F\u91D1\u730E\u4EBA\u00B7\u5DF4\u5C14\u7279(2.6)"
+      ],
+      "sides": [
+        {
+          "life": 12,
+          "pp": 1,
+          "hand": 6,
+          "deck": 28,
+          "board": [
+            {
+              "name": "\u7981\u7EA6\u6076\u9B54",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            }
+          ]
+        },
+        {
+          "life": 16,
+          "pp": 0,
+          "hand": 6,
+          "deck": 28,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 3,
+              "life": 4
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 2,
+              "life": 2
+            },
+            {
+              "name": "\u767D\u94F6\u9A91\u58EB\u56E2\u56E2\u957F\u00B7\u827E\u871C\u8389\u4E9A",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            },
+            {
+              "name": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+              "follower": true,
+              "attack": 2,
+              "life": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 6,
+      "player": 1,
+      "action": "SuperEvolve",
+      "source": "\u94C1\u7532\u9A91\u58EB",
+      "target": null,
+      "activeWinProb": 0.961,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u8D2A\u5A6A\u7684\u667A\u5929\u4F7F\u00B7\u9732\u6BD4(2.8)",
+        "\u5730\u4E0B\u8D4F\u91D1\u730E\u4EBA\u00B7\u5DF4\u5C14\u7279(2.6)"
+      ],
+      "sides": [
+        {
+          "life": 12,
+          "pp": 1,
+          "hand": 6,
+          "deck": 28,
+          "board": [
+            {
+              "name": "\u7981\u7EA6\u6076\u9B54",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            }
+          ]
+        },
+        {
+          "life": 16,
+          "pp": 0,
+          "hand": 6,
+          "deck": 28,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 3,
+              "life": 4
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 5,
+              "life": 5
+            },
+            {
+              "name": "\u767D\u94F6\u9A91\u58EB\u56E2\u56E2\u957F\u00B7\u827E\u871C\u8389\u4E9A",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            },
+            {
+              "name": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+              "follower": true,
+              "attack": 2,
+              "life": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 6,
+      "player": 1,
+      "action": "Attack",
+      "source": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+      "target": "\u4E3B\u6218\u8005",
+      "activeWinProb": 0.968,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u8D2A\u5A6A\u7684\u667A\u5929\u4F7F\u00B7\u9732\u6BD4(2.8)",
+        "\u5730\u4E0B\u8D4F\u91D1\u730E\u4EBA\u00B7\u5DF4\u5C14\u7279(2.6)"
+      ],
+      "sides": [
+        {
+          "life": 9,
+          "pp": 1,
+          "hand": 6,
+          "deck": 28,
+          "board": [
+            {
+              "name": "\u7981\u7EA6\u6076\u9B54",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            }
+          ]
+        },
+        {
+          "life": 16,
+          "pp": 0,
+          "hand": 6,
+          "deck": 28,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 3,
+              "life": 4
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 5,
+              "life": 5
+            },
+            {
+              "name": "\u767D\u94F6\u9A91\u58EB\u56E2\u56E2\u957F\u00B7\u827E\u871C\u8389\u4E9A",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            },
+            {
+              "name": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+              "follower": true,
+              "attack": 2,
+              "life": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 6,
+      "player": 1,
+      "action": "UseExtraPp",
+      "source": null,
+      "target": null,
+      "activeWinProb": 0.971,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u8D2A\u5A6A\u7684\u667A\u5929\u4F7F\u00B7\u9732\u6BD4(2.8)",
+        "\u5730\u4E0B\u8D4F\u91D1\u730E\u4EBA\u00B7\u5DF4\u5C14\u7279(2.6)"
+      ],
+      "sides": [
+        {
+          "life": 9,
+          "pp": 1,
+          "hand": 6,
+          "deck": 28,
+          "board": [
+            {
+              "name": "\u7981\u7EA6\u6076\u9B54",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            }
+          ]
+        },
+        {
+          "life": 16,
+          "pp": 1,
+          "hand": 6,
+          "deck": 28,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 3,
+              "life": 4
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 5,
+              "life": 5
+            },
+            {
+              "name": "\u767D\u94F6\u9A91\u58EB\u56E2\u56E2\u957F\u00B7\u827E\u871C\u8389\u4E9A",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            },
+            {
+              "name": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+              "follower": true,
+              "attack": 2,
+              "life": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 6,
+      "player": 1,
+      "action": "Attack",
+      "source": "\u94C1\u7532\u9A91\u58EB",
+      "target": "\u4E3B\u6218\u8005",
+      "activeWinProb": 0.952,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u8D2A\u5A6A\u7684\u667A\u5929\u4F7F\u00B7\u9732\u6BD4(2.8)",
+        "\u5730\u4E0B\u8D4F\u91D1\u730E\u4EBA\u00B7\u5DF4\u5C14\u7279(2.6)"
+      ],
+      "sides": [
+        {
+          "life": 4,
+          "pp": 1,
+          "hand": 6,
+          "deck": 28,
+          "board": [
+            {
+              "name": "\u7981\u7EA6\u6076\u9B54",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            }
+          ]
+        },
+        {
+          "life": 16,
+          "pp": 1,
+          "hand": 6,
+          "deck": 28,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 3,
+              "life": 4
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 5,
+              "life": 5
+            },
+            {
+              "name": "\u767D\u94F6\u9A91\u58EB\u56E2\u56E2\u957F\u00B7\u827E\u871C\u8389\u4E9A",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            },
+            {
+              "name": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+              "follower": true,
+              "attack": 2,
+              "life": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 7,
+      "player": 1,
+      "action": "EndTurn",
+      "source": null,
+      "target": null,
+      "activeWinProb": 0.952,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u8D2A\u5A6A\u7684\u667A\u5929\u4F7F\u00B7\u9732\u6BD4(2.8)",
+        "\u5730\u4E0B\u8D4F\u91D1\u730E\u4EBA\u00B7\u5DF4\u5C14\u7279(2.6)"
+      ],
+      "sides": [
+        {
+          "life": 4,
+          "pp": 7,
+          "hand": 7,
+          "deck": 27,
+          "board": [
+            {
+              "name": "\u7981\u7EA6\u6076\u9B54",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            }
+          ]
+        },
+        {
+          "life": 16,
+          "pp": 0,
+          "hand": 6,
+          "deck": 28,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 3,
+              "life": 4
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 5,
+              "life": 5
+            },
+            {
+              "name": "\u767D\u94F6\u9A91\u58EB\u56E2\u56E2\u957F\u00B7\u827E\u871C\u8389\u4E9A",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            },
+            {
+              "name": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+              "follower": true,
+              "attack": 2,
+              "life": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 7,
+      "player": 0,
+      "action": "SuperEvolve",
+      "source": "\u7981\u7EA6\u6076\u9B54",
+      "target": null,
+      "activeWinProb": 0.033,
+      "opponentBeliefTopCards": [
+        "\u9B54\u714C\u7684\u8BE1\u8C32\u8005\u00B7\u62C9\u65AF\u63D0(2.9)",
+        "\u4E0D\u5C48\u7684\u5251\u6597\u58EB(2.6)",
+        "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A(2.4)",
+        "\u53EE\u5F53\u5929\u4F7F\u00B7\u8389\u4E9A(2.1)",
+        "\u52C7\u731B\u7684\u9C81\u7C73\u90A3\u65AF\u67AA\u58EB(2.0)"
+      ],
+      "sides": [
+        {
+          "life": 4,
+          "pp": 7,
+          "hand": 7,
+          "deck": 27,
+          "board": [
+            {
+              "name": "\u7981\u7EA6\u6076\u9B54",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            }
+          ]
+        },
+        {
+          "life": 16,
+          "pp": 0,
+          "hand": 6,
+          "deck": 28,
+          "board": [
+            {
+              "name": "\u6551\u63F4\u7684\u9C81\u7C73\u90A3\u65AF\u6CBB\u7597\u5E08\u00B7\u8389\u62C9\u62C9",
+              "follower": true,
+              "attack": 3,
+              "life": 4
+            },
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 5,
+              "life": 5
+            },
+            {
+              "name": "\u767D\u94F6\u9A91\u58EB\u56E2\u56E2\u957F\u00B7\u827E\u871C\u8389\u4E9A",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            },
+            {
+              "name": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+              "follower": true,
+              "attack": 2,
+              "life": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 7,
+      "player": 0,
+      "action": "Choice",
+      "source": null,
+      "target": null,
+      "activeWinProb": 0.033,
+      "opponentBeliefTopCards": [
+        "\u9B54\u714C\u7684\u8BE1\u8C32\u8005\u00B7\u62C9\u65AF\u63D0(2.9)",
+        "\u4E0D\u5C48\u7684\u5251\u6597\u58EB(2.6)",
+        "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A(2.4)",
+        "\u53EE\u5F53\u5929\u4F7F\u00B7\u8389\u4E9A(2.1)",
+        "\u52C7\u731B\u7684\u9C81\u7C73\u90A3\u65AF\u67AA\u58EB(2.0)"
+      ],
+      "sides": [
+        {
+          "life": 4,
+          "pp": 7,
+          "hand": 7,
+          "deck": 27,
+          "board": [
+            {
+              "name": "\u7981\u7EA6\u6076\u9B54",
+              "follower": true,
+              "attack": 7,
+              "life": 7
+            }
+          ]
+        },
+        {
+          "life": 16,
+          "pp": 0,
+          "hand": 6,
+          "deck": 28,
+          "board": [
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 5,
+              "life": 5
+            },
+            {
+              "name": "\u767D\u94F6\u9A91\u58EB\u56E2\u56E2\u957F\u00B7\u827E\u871C\u8389\u4E9A",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            },
+            {
+              "name": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+              "follower": true,
+              "attack": 2,
+              "life": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 7,
+      "player": 0,
+      "action": "PlayCard",
+      "source": "\u6742\u800D\u4EA1\u7075",
+      "target": null,
+      "activeWinProb": 0.015,
+      "opponentBeliefTopCards": [
+        "\u9B54\u714C\u7684\u8BE1\u8C32\u8005\u00B7\u62C9\u65AF\u63D0(2.9)",
+        "\u4E0D\u5C48\u7684\u5251\u6597\u58EB(2.6)",
+        "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A(2.4)",
+        "\u53EE\u5F53\u5929\u4F7F\u00B7\u8389\u4E9A(2.1)",
+        "\u52C7\u731B\u7684\u9C81\u7C73\u90A3\u65AF\u67AA\u58EB(2.0)"
+      ],
+      "sides": [
+        {
+          "life": 4,
+          "pp": 1,
+          "hand": 6,
+          "deck": 27,
+          "board": [
+            {
+              "name": "\u7981\u7EA6\u6076\u9B54",
+              "follower": true,
+              "attack": 7,
+              "life": 7
+            },
+            {
+              "name": "\u6742\u800D\u4EA1\u7075",
+              "follower": true,
+              "attack": 5,
+              "life": 5
+            },
+            {
+              "name": "\u714C\u54CD\u4F7F\u8005\u00B7\u4EA8\u8389\u96C5\u59B2",
+              "follower": true,
+              "attack": 3,
+              "life": 3
+            }
+          ]
+        },
+        {
+          "life": 16,
+          "pp": 0,
+          "hand": 6,
+          "deck": 28,
+          "board": [
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 5,
+              "life": 5
+            },
+            {
+              "name": "\u767D\u94F6\u9A91\u58EB\u56E2\u56E2\u957F\u00B7\u827E\u871C\u8389\u4E9A",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            },
+            {
+              "name": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+              "follower": true,
+              "attack": 2,
+              "life": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 7,
+      "player": 0,
+      "action": "Attack",
+      "source": "\u7981\u7EA6\u6076\u9B54",
+      "target": "\u4E3B\u6218\u8005",
+      "activeWinProb": 0.014,
+      "opponentBeliefTopCards": [
+        "\u9B54\u714C\u7684\u8BE1\u8C32\u8005\u00B7\u62C9\u65AF\u63D0(2.9)",
+        "\u4E0D\u5C48\u7684\u5251\u6597\u58EB(2.6)",
+        "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A(2.4)",
+        "\u53EE\u5F53\u5929\u4F7F\u00B7\u8389\u4E9A(2.1)",
+        "\u52C7\u731B\u7684\u9C81\u7C73\u90A3\u65AF\u67AA\u58EB(2.0)"
+      ],
+      "sides": [
+        {
+          "life": 4,
+          "pp": 1,
+          "hand": 6,
+          "deck": 27,
+          "board": [
+            {
+              "name": "\u7981\u7EA6\u6076\u9B54",
+              "follower": true,
+              "attack": 7,
+              "life": 7
+            },
+            {
+              "name": "\u6742\u800D\u4EA1\u7075",
+              "follower": true,
+              "attack": 5,
+              "life": 5
+            },
+            {
+              "name": "\u714C\u54CD\u4F7F\u8005\u00B7\u4EA8\u8389\u96C5\u59B2",
+              "follower": true,
+              "attack": 3,
+              "life": 3
+            }
+          ]
+        },
+        {
+          "life": 9,
+          "pp": 0,
+          "hand": 6,
+          "deck": 28,
+          "board": [
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 5,
+              "life": 5
+            },
+            {
+              "name": "\u767D\u94F6\u9A91\u58EB\u56E2\u56E2\u957F\u00B7\u827E\u871C\u8389\u4E9A",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            },
+            {
+              "name": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+              "follower": true,
+              "attack": 2,
+              "life": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 7,
+      "player": 0,
+      "action": "EndTurn",
+      "source": null,
+      "target": null,
+      "activeWinProb": 0.014,
+      "opponentBeliefTopCards": [
+        "\u9B54\u714C\u7684\u8BE1\u8C32\u8005\u00B7\u62C9\u65AF\u63D0(2.9)",
+        "\u4E0D\u5C48\u7684\u5251\u6597\u58EB(2.6)",
+        "\u723D\u6717\u7684\u5929\u5BAB\u00B7\u83F2\u5C14\u5FB7\u4E9A(2.4)",
+        "\u53EE\u5F53\u5929\u4F7F\u00B7\u8389\u4E9A(2.1)",
+        "\u52C7\u731B\u7684\u9C81\u7C73\u90A3\u65AF\u67AA\u58EB(2.0)"
+      ],
+      "sides": [
+        {
+          "life": 4,
+          "pp": 1,
+          "hand": 6,
+          "deck": 27,
+          "board": [
+            {
+              "name": "\u7981\u7EA6\u6076\u9B54",
+              "follower": true,
+              "attack": 7,
+              "life": 7
+            },
+            {
+              "name": "\u6742\u800D\u4EA1\u7075",
+              "follower": true,
+              "attack": 5,
+              "life": 5
+            },
+            {
+              "name": "\u714C\u54CD\u4F7F\u8005\u00B7\u4EA8\u8389\u96C5\u59B2",
+              "follower": true,
+              "attack": 3,
+              "life": 3
+            }
+          ]
+        },
+        {
+          "life": 9,
+          "pp": 7,
+          "hand": 7,
+          "deck": 27,
+          "board": [
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 5,
+              "life": 5
+            },
+            {
+              "name": "\u767D\u94F6\u9A91\u58EB\u56E2\u56E2\u957F\u00B7\u827E\u871C\u8389\u4E9A",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            },
+            {
+              "name": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+              "follower": true,
+              "attack": 2,
+              "life": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turn": 7,
+      "player": 1,
+      "action": "Attack",
+      "source": "\u94C1\u7532\u9A91\u58EB",
+      "target": "\u4E3B\u6218\u8005",
+      "activeWinProb": 1,
+      "opponentBeliefTopCards": [
+        "\u7791\u5730\u7684\u9675\u56ED(3.0)",
+        "\u6076\u6BD2\u7684\u5C0F\u6728\u4E43\u4F0A(2.9)",
+        "\u86C7\u795E\u4E4B\u6012(2.9)",
+        "\u8D2A\u5A6A\u7684\u667A\u5929\u4F7F\u00B7\u9732\u6BD4(2.8)",
+        "\u5730\u4E0B\u8D4F\u91D1\u730E\u4EBA\u00B7\u5DF4\u5C14\u7279(2.6)"
+      ],
+      "sides": [
+        {
+          "life": -1,
+          "pp": 1,
+          "hand": 6,
+          "deck": 27,
+          "board": [
+            {
+              "name": "\u7981\u7EA6\u6076\u9B54",
+              "follower": true,
+              "attack": 7,
+              "life": 7
+            },
+            {
+              "name": "\u6742\u800D\u4EA1\u7075",
+              "follower": true,
+              "attack": 5,
+              "life": 5
+            },
+            {
+              "name": "\u714C\u54CD\u4F7F\u8005\u00B7\u4EA8\u8389\u96C5\u59B2",
+              "follower": true,
+              "attack": 3,
+              "life": 3
+            }
+          ]
+        },
+        {
+          "life": 9,
+          "pp": 7,
+          "hand": 7,
+          "deck": 27,
+          "board": [
+            {
+              "name": "\u94C1\u7532\u9A91\u58EB",
+              "follower": true,
+              "attack": 5,
+              "life": 5
+            },
+            {
+              "name": "\u767D\u94F6\u9A91\u58EB\u56E2\u56E2\u957F\u00B7\u827E\u871C\u8389\u4E9A",
+              "follower": true,
+              "attack": 4,
+              "life": 4
+            },
+            {
+              "name": "\u6C89\u9ED8\u7684\u72D9\u51FB\u624B\u00B7\u74E6\u8DEF\u5179",
+              "follower": true,
+              "attack": 2,
+              "life": 1
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

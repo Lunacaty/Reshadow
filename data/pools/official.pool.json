@@ -1,8 +1,18 @@
 {
   "pool_id": "official",
-  "name": "官方全卡池",
+  "name": "二代",
   "enabled_packs": [
-    "official-sv"
+    "sv2-10",
+    "sv2-basic",
+    "sv2-01",
+    "sv2-02",
+    "sv2-03",
+    "sv2-04",
+    "sv2-05",
+    "sv2-06",
+    "sv2-07",
+    "sv2-08",
+    "sv2-09"
   ],
   "rules": {
     "leader_initial_life": 20,
@@ -11,7 +21,8 @@
     "starting_hand_size": 4,
     "min_deck_size": 40,
     "max_deck_size": 40,
-    "max_copies": 3
+    "max_copies": 3,
+    "allow_zero_damage_attacks": true
   },
   "named_decks": [
     {

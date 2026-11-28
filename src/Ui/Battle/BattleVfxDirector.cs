@@ -178,6 +178,80 @@ public partial class BattleVfxDirector : Control
     public void PlayTransform(Vector2 unitCenter)
         => Push("transform", unitCenter, new Color("22D3EE"), 0.48f, "❖ 变身");
 
+    /// <summary>瞬念召唤：金色星环光柱 + 飘字。</summary>
+    public void PlayInvoke(Vector2 unitCenter)
+    {
+        Push("evolve", unitCenter, new Color("38BDF8"), 0.65f, "✦ 瞬念召唤!");
+        PlayRing(unitCenter, new Color("FDE047"), 0.55f);
+    }
+
+    /// <summary>次元超越（获得额外回合）：全屏时空星环 + 华丽双开次元巨门 + 光束喷涌。</summary>
+    public void PlayDimensionShiftGate(Vector2 screenCenter, int count = 1)
+    {
+        string label = count > 1 ? $"✦ 次元超越 · 额外回合 +{count} ✦" : "✦ 次元超越 · 额外回合 ✦";
+        Push("dimension_gate", screenCenter, new Color("A855F7"), 1.85f, label);
+    }
+
+    /// <summary>葬送：冥紫幽火吞噬漩涡 + 飘字。</summary>
+    public void PlayBurialRite(Vector2 pos)
+    {
+        Push("banish", pos, new Color("A855F7"), 0.55f);
+        PlayFloatText(pos, "✦ 葬送", new Color("C084FC"));
+    }
+
+    /// <summary>合体：青金双色汇聚光环 + 飘字。</summary>
+    public void PlayBoardMerge(Vector2 pos)
+    {
+        PlayRing(pos, new Color("22D3EE"), 0.55f);
+        PlayRing(pos, new Color("FDE047"), 0.42f);
+        PlayFloatText(pos, "❖ 合体!", new Color("FEF08A"));
+    }
+
+    /// <summary>载具搭乘：机械蓝金锁定环 + 飘字。</summary>
+    public void PlayManeuver(Vector2 pos)
+    {
+        PlayRing(pos, new Color("38BDF8"), 0.48f);
+        PlayFloatText(pos, "⚙ 搭乘", new Color("7DD3FC"));
+    }
+
+    /// <summary>特殊胜利：全屏神圣金辉光柱 + 圣光射线 + 艺术字。</summary>
+    public void PlaySpecialWin(Vector2 screenCenter)
+        => Push("special_win", screenCenter, new Color("FACC15"), 1.65f, "✦ 特殊胜利 ✦");
+
+    /// <summary>替换牌组：紫红魔典重塑漩涡 + 飘字。</summary>
+    public void PlayReplaceDeck(Vector2 center)
+    {
+        Push("banish", center, new Color("F43F5E"), 0.72f);
+        PlayRing(center, new Color("A855F7"), 0.65f);
+        PlayFloatText(center, "✦ 牌组替换!", new Color("FDA4AF"));
+    }
+
+    /// <summary>重置攻击：耀金剑气双环再充能 + 飘字。</summary>
+    public void PlayResetAttack(Vector2 center)
+    {
+        PlayRing(center, new Color("FACC15"), 0.48f);
+        PlayFloatText(center, "⚔ 再次攻击", new Color("FEF08A"));
+    }
+
+    /// <summary>费用变动：减费星青光 / 增费赤红光 + 飘字。</summary>
+    public void PlayCostModify(Vector2 center, int delta)
+    {
+        bool cheaper = delta < 0;
+        Color col = cheaper ? new Color("38BDF8") : new Color("F87171");
+        string txt = cheaper ? $"费用 {delta}" : $"费用 +{delta}";
+        PlayRing(center, col, 0.36f);
+        PlayFloatText(center, txt, col);
+    }
+
+    /// <summary>主战者生命上限变动：耀金光环 + 上限飘字。</summary>
+    public void PlayMaxLifeChange(Vector2 leaderCenter, int delta)
+    {
+        string txt = "♥ 上限 " + (delta >= 0 ? "+" : "") + delta;
+        Color col = delta >= 0 ? new Color("FDE047") : new Color("F87171");
+        PlayRing(leaderCenter, col, 0.58f);
+        PlayFloatText(leaderCenter, txt, col);
+    }
+
     // ---------------------------------------------------------------- 绘制
 
     public override void _Draw()
@@ -194,84 +268,308 @@ public partial class BattleVfxDirector : Control
             {
                 case "slash":
                 {
-                    float r = 18f + t * 48f;
-                    DrawArc(fx.Pos, r, 0, Mathf.Tau, 32,
-                            new Color(1f, 0.9f, 0.4f, alpha), 3.5f);
-                    Vector2 d1 = new Vector2(1, -1).Normalized() * (36f * (0.4f + t * 0.8f));
-                    Vector2 d2 = new Vector2(1, 1).Normalized() * (32f * (0.4f + t * 0.8f));
-                    DrawLine(fx.Pos - d1, fx.Pos + d1, new Color(1f, 1f, 1f, alpha), 4f);
-                    DrawLine(fx.Pos - d2, fx.Pos + d2, new Color(1f, 0.8f, 0.2f, alpha), 3f);
+                    float e = 1f - Mathf.Pow(1f - t, 3f);
+                    // 三层弧形剑光 + 十字爆心星芒 + 火花短线
+                    float r = 22f + e * 54f;
+                    DrawArc(fx.Pos, r, -2.35f + e * 0.4f, 0.35f + e * 0.4f, 28,
+                            new Color(1f, 0.78f, 0.18f, alpha * 0.55f), 11f * (1f - t * 0.6f));
+                    DrawArc(fx.Pos, r * 0.96f, -2.2f + e * 0.4f, 0.2f + e * 0.4f, 28,
+                            new Color(1f, 0.98f, 0.85f, alpha), 4.5f * (1f - t * 0.5f));
+                    Vector2 d1 = new Vector2(1, -0.85f).Normalized() * (44f * (0.35f + e * 0.85f));
+                    Vector2 d2 = new Vector2(1, 0.85f).Normalized() * (34f * (0.35f + e * 0.75f));
+                    DrawLine(fx.Pos - d1, fx.Pos + d1, new Color(1f, 0.85f, 0.25f, alpha * 0.6f), 8f * (1f - t * 0.5f));
+                    DrawLine(fx.Pos - d1, fx.Pos + d1, new Color(1f, 1f, 1f, alpha), 3.2f);
+                    DrawLine(fx.Pos - d2, fx.Pos + d2, new Color(1f, 0.92f, 0.45f, alpha * 0.85f), 2.8f);
+                    DrawCircle(fx.Pos, 16f * (1f - t), new Color(1f, 0.98f, 0.85f, alpha * 0.8f));
+                    for (int s = 0; s < 8; s++)
+                    {
+                        float a = s * Mathf.Tau / 8f + 0.25f;
+                        Vector2 dir = new(Mathf.Cos(a), Mathf.Sin(a));
+                        DrawLine(fx.Pos + dir * (10f + e * 26f), fx.Pos + dir * (22f + e * 48f),
+                                 new Color(1f, 0.90f, 0.40f, alpha * 0.85f), 2.0f);
+                    }
                     break;
                 }
                 case "damage":
+                {
+                    float e = 1f - Mathf.Pow(1f - t, 3f);
+                    float r = 16f + e * 52f;
+                    DrawCircle(fx.Pos, r * 0.52f, fx.PrimaryColor with { A = alpha * 0.32f });
+                    DrawArc(fx.Pos, r, 0, Mathf.Tau, 36, fx.PrimaryColor with { A = alpha * 0.92f }, 4.0f * (1f - t * 0.4f));
+                    DrawArc(fx.Pos, r * 0.68f, 0, Mathf.Tau, 28, new Color(1f, 0.85f, 0.85f, alpha * 0.7f), 2.0f);
+                    for (int k = 0; k < 6; k++)
+                    {
+                        float a = k * Mathf.Tau / 6f + 0.4f;
+                        Vector2 dir = new(Mathf.Cos(a), Mathf.Sin(a));
+                        DrawLine(fx.Pos + dir * (r * 0.45f), fx.Pos + dir * (r * 1.12f),
+                                 fx.PrimaryColor.Lightened(0.25f) with { A = alpha * 0.8f }, 2.2f);
+                    }
+                    // 非数字短文本（如「✦ 葬送」「♥ 上限 +2」「沉默」等）走带阴影飘字
+                    if (!string.IsNullOrEmpty(fx.Text) && !fx.Text.StartsWith("-", StringComparison.Ordinal))
+                    {
+                        Vector2 p = fx.Pos + new Vector2(-36f, -14f - e * 34f);
+                        DrawString(font, p + new Vector2(1.8f, 1.8f), fx.Text,
+                                   HorizontalAlignment.Left, -1, 19, new Color(0, 0, 0, alpha * 0.85f));
+                        DrawString(font, p, fx.Text, HorizontalAlignment.Left, -1, 19,
+                                   fx.PrimaryColor.Lightened(0.20f) with { A = alpha });
+                    }
+                    break;
+                }
                 case "barrier":
+                {
+                    float e = 1f - Mathf.Pow(1f - t, 3f);
+                    float r = 24f + e * 38f;
+                    // 发光六边形蜂巢护盾
+                    var hex = new Vector2[7];
+                    for (int i = 0; i < 7; i++)
+                    {
+                        float a = i * Mathf.Tau / 6f - Mathf.Pi * 0.5f;
+                        hex[i] = fx.Pos + new Vector2(Mathf.Cos(a), Mathf.Sin(a)) * r;
+                    }
+                    DrawColoredPolygon(hex[..6], new Color(0.22f, 0.75f, 1f, alpha * 0.22f));
+                    DrawPolyline(hex, new Color(0.55f, 0.92f, 1f, alpha * 0.95f), 3.2f, antialiased: true);
+                    DrawArc(fx.Pos, r * 0.72f, 0, Mathf.Tau, 32, new Color(1f, 1f, 1f, alpha * 0.65f), 1.8f);
+                    if (!string.IsNullOrEmpty(fx.Text))
+                    {
+                        Vector2 p = fx.Pos + new Vector2(-34f, -14f - e * 32f);
+                        DrawString(font, p + new Vector2(2f, 2f), fx.Text,
+                                   HorizontalAlignment.Left, -1, 21, new Color(0, 0, 0, alpha));
+                        DrawString(font, p, fx.Text, HorizontalAlignment.Left, -1, 21,
+                                   new Color(0.75f, 0.95f, 1f, alpha));
+                    }
+                    break;
+                }
                 case "heal":
                 {
-                    // 只画扩散圆环 —— 数字统一交给 DamageFloat。
-                    // 早先这里也 DrawString 了一份数字，于是同一处伤害
-                    // 会叠两个数字（一个跟着特效走、一个独立上飘），
-                    // 看起来就是「糊成一团」。
-                    float r = 18f + t * 44f;
-                    DrawCircle(fx.Pos, r * 0.55f, fx.PrimaryColor with { A = alpha * 0.28f });
-                    DrawArc(fx.Pos, r, 0, Mathf.Tau, 32,
-                            fx.PrimaryColor with { A = alpha * 0.90f }, 3.5f);
-
-                    if (fx.Kind == "barrier" && !string.IsNullOrEmpty(fx.Text))
+                    float e = 1f - Mathf.Pow(1f - t, 3f);
+                    float r = 18f + e * 44f;
+                    DrawCircle(fx.Pos, r * 0.65f, new Color(0.20f, 0.92f, 0.55f, alpha * 0.24f));
+                    DrawArc(fx.Pos, r, 0, Mathf.Tau, 36, new Color(0.32f, 0.98f, 0.62f, alpha * 0.9f), 3.0f);
+                    DrawArc(fx.Pos, r * 0.62f, 0, Mathf.Tau, 28, new Color(0.85f, 1f, 0.90f, alpha * 0.75f), 1.8f);
+                    // 5 枚飘浮上升的十字圣光星芒
+                    for (int i = 0; i < 5; i++)
                     {
-                        Vector2 p = fx.Pos + new Vector2(-32f, -12f - t * 32f);
-                        DrawString(font, p + new Vector2(2f, 2f), fx.Text,
-                                   HorizontalAlignment.Left, -1, 22, new Color(0, 0, 0, alpha));
-                        DrawString(font, p, fx.Text, HorizontalAlignment.Left, -1, 22,
-                                   fx.PrimaryColor.Lightened(0.25f) with { A = alpha });
+                        float ox = (i - 2) * 14f + Mathf.Sin(t * 6f + i) * 4f;
+                        float oy = 16f - e * (44f + (i % 3) * 14f);
+                        Vector2 sp = fx.Pos + new Vector2(ox, oy);
+                        DrawLine(sp + new Vector2(-5, 0), sp + new Vector2(5, 0), new Color(0.75f, 1f, 0.85f, alpha), 2.0f);
+                        DrawLine(sp + new Vector2(0, -5), sp + new Vector2(0, 5), new Color(0.75f, 1f, 0.85f, alpha), 2.0f);
                     }
                     break;
                 }
                 case "destroy":
                 {
-                    float r = 14f + t * 52f;
-                    DrawCircle(fx.Pos, r * 0.65f, new Color(0.55f, 0.05f, 0.08f, alpha * 0.45f));
-                    DrawArc(fx.Pos, r, 0, Mathf.Tau, 28, new Color(0.95f, 0.2f, 0.2f, alpha), 3f);
-                    for (int i = 0; i < 6; i++)
+                    float e = 1f - Mathf.Pow(1f - t, 3f);
+                    float r = 14f + e * 62f;
+                    DrawCircle(fx.Pos, r * 0.55f, new Color(0.65f, 0.06f, 0.10f, alpha * 0.45f));
+                    DrawArc(fx.Pos, r, 0, Mathf.Tau, 32, new Color(1f, 0.26f, 0.22f, alpha * 0.92f), 3.5f);
+                    // 8 片旋转飞散的菱形碎片
+                    for (int i = 0; i < 8; i++)
                     {
-                        float a = i * Mathf.Tau / 6f + 0.3f;
+                        float a = i * Mathf.Tau / 8f + 0.2f;
                         Vector2 dir = new(Mathf.Cos(a), Mathf.Sin(a));
-                        DrawLine(fx.Pos + dir * (t * 12f), fx.Pos + dir * r,
-                                 new Color(1f, 0.4f, 0.4f, alpha), 2.2f);
+                        Vector2 perp = new(-dir.Y, dir.X);
+                        Vector2 c = fx.Pos + dir * (12f + e * 54f);
+                        float sz = 7.5f * (1f - t * 0.45f);
+                        var shard = new[] { c + dir * sz * 1.4f, c + perp * sz * 0.6f, c - dir * sz, c - perp * sz * 0.6f };
+                        DrawColoredPolygon(shard, (i % 2 == 0)
+                            ? new Color(1f, 0.32f, 0.24f, alpha)
+                            : new Color(1f, 0.78f, 0.28f, alpha * 0.9f));
                     }
                     break;
                 }
                 case "banish":
                 {
-                    float r = Mathf.Max(2f, 52f * (1f - t));
-                    DrawArc(fx.Pos, r, t * 6f, t * 6f + Mathf.Pi * 1.6f, 28,
-                            new Color(0.22f, 0.88f, 1f, alpha), 3.5f);
-                    DrawArc(fx.Pos, r * 0.6f, -t * 8f, -t * 8f + Mathf.Pi * 1.5f, 24,
-                            new Color(0.75f, 0.52f, 0.98f, alpha), 2.5f);
+                    float r = Mathf.Max(2f, 58f * (1f - t));
+                    DrawCircle(fx.Pos, r * 0.45f, new Color(0.10f, 0.04f, 0.22f, alpha * 0.55f));
+                    DrawArc(fx.Pos, r, t * 7f, t * 7f + Mathf.Pi * 1.65f, 32,
+                            fx.PrimaryColor with { A = alpha }, 3.8f);
+                    DrawArc(fx.Pos, r * 0.68f, -t * 9f, -t * 9f + Mathf.Pi * 1.5f, 28,
+                            new Color(0.78f, 0.55f, 1f, alpha * 0.92f), 2.8f);
+                    DrawArc(fx.Pos, r * 0.36f, t * 12f, t * 12f + Mathf.Pi * 1.4f, 20,
+                            new Color(1f, 1f, 1f, alpha * 0.85f), 2.0f);
+                    for (int i = 0; i < 6; i++)
+                    {
+                        float a = i * Mathf.Tau / 6f + t * 5.5f;
+                        Vector2 sp = fx.Pos + new Vector2(Mathf.Cos(a), Mathf.Sin(a)) * (r * 0.95f);
+                        DrawCircle(sp, 3.0f * (1f - t * 0.5f), new Color(0.75f, 0.95f, 1f, alpha));
+                    }
                     break;
                 }
                 case "summon":
+                {
+                    float e = 1f - Mathf.Pow(1f - t, 3f);
+                    float r = 20f + e * 48f;
+                    DrawCircle(fx.Pos, r * 0.55f, fx.PrimaryColor with { A = alpha * 0.18f });
+                    DrawArc(fx.Pos, r, 0, Mathf.Tau, 40, fx.PrimaryColor with { A = alpha * 0.92f }, 2.8f);
+                    DrawArc(fx.Pos, r * 0.74f, 0, Mathf.Tau, 32, Colors.White with { A = alpha * 0.72f }, 1.6f);
+                    // 旋转六芒星法阵（双反向三角形）
+                    float sr = r * 0.72f;
+                    for (int tri = 0; tri < 2; tri++)
+                    {
+                        float baseA = (tri == 0 ? t * 1.8f : -t * 1.8f + Mathf.Pi / 3f);
+                        var pts = new Vector2[4];
+                        for (int k = 0; k < 4; k++)
+                        {
+                            float a = baseA + k * Mathf.Tau / 3f;
+                            pts[k] = fx.Pos + new Vector2(Mathf.Cos(a), Mathf.Sin(a)) * sr;
+                        }
+                        DrawPolyline(pts, fx.PrimaryColor.Lightened(0.2f) with { A = alpha * 0.7f }, 1.6f, antialiased: true);
+                    }
+                    break;
+                }
                 case "transform":
                 {
-                    float r = 20f + t * 44f;
-                    DrawArc(fx.Pos, r, 0, Mathf.Tau, 36,
-                            fx.PrimaryColor with { A = alpha }, 2.5f);
-                    DrawArc(fx.Pos, r * 0.7f, 0, Mathf.Tau, 24,
-                            Colors.White with { A = alpha * 0.7f }, 1.5f);
+                    float e = 1f - Mathf.Pow(1f - t, 3f);
+                    float r = 18f + e * 52f;
+                    // 旋转棱镜双菱形 + 折射星芒
+                    for (int k = 0; k < 2; k++)
+                    {
+                        float rot = (k == 0 ? t * 3.2f : -t * 2.4f + Mathf.Pi * 0.25f);
+                        float dr = k == 0 ? r : r * 0.68f;
+                        var pts = new Vector2[5];
+                        for (int i = 0; i < 5; i++)
+                        {
+                            float a = rot + i * Mathf.Pi * 0.5f;
+                            pts[i] = fx.Pos + new Vector2(Mathf.Cos(a), Mathf.Sin(a)) * dr;
+                        }
+                        DrawPolyline(pts, (k == 0 ? new Color(0.22f, 0.90f, 1f, alpha) : new Color(0.82f, 0.62f, 1f, alpha)), 2.8f, antialiased: true);
+                    }
+                    DrawCircle(fx.Pos, 14f * (1f - t), new Color(1f, 1f, 1f, alpha * 0.9f));
                     break;
                 }
                 case "evolve":
                 {
-                    float pillarW = 54f * (1f - t * 0.6f);
-                    DrawRect(new Rect2(fx.Pos.X - pillarW * 0.5f, fx.Pos.Y - 120f,
-                                       pillarW, 160f),
-                             fx.PrimaryColor with { A = alpha * 0.38f });
-                    DrawArc(fx.Pos, 22f + t * 64f, 0, Mathf.Tau, 40,
-                            fx.PrimaryColor with { A = alpha }, 3.5f);
-                    DrawArc(fx.Pos, 12f + t * 42f, 0, Mathf.Tau, 32,
-                            new Color(1f, 0.96f, 0.75f, alpha), 2.5f);
-                    DrawString(font, fx.Pos + new Vector2(-36f, -32f - t * 28f), fx.Text,
-                               HorizontalAlignment.Left, -1, 20,
-                               new Color(1f, 0.96f, 0.7f, alpha));
+                    float e = 1f - Mathf.Pow(1f - t, 3f);
+                    // 三层渐变天降进化光柱
+                    float outerW = 86f * (1f - t * 0.45f);
+                    float midW = 50f * (1f - t * 0.55f);
+                    float coreW = 20f * (1f - t * 0.65f);
+                    DrawRect(new Rect2(fx.Pos.X - outerW * 0.5f, fx.Pos.Y - 190f, outerW, 240f),
+                             fx.PrimaryColor with { A = alpha * 0.22f });
+                    DrawRect(new Rect2(fx.Pos.X - midW * 0.5f, fx.Pos.Y - 190f, midW, 240f),
+                             fx.PrimaryColor with { A = alpha * 0.45f });
+                    DrawRect(new Rect2(fx.Pos.X - coreW * 0.5f, fx.Pos.Y - 190f, coreW, 240f),
+                             new Color(1f, 0.98f, 0.85f, alpha * 0.72f));
+                    // 底部双层扩散星环 + 8 道上升光羽
+                    DrawArc(fx.Pos, 24f + e * 72f, 0, Mathf.Tau, 44, fx.PrimaryColor with { A = alpha }, 3.8f);
+                    DrawArc(fx.Pos, 14f + e * 48f, 0, Mathf.Tau, 32, new Color(1f, 0.96f, 0.78f, alpha), 2.4f);
+                    for (int i = 0; i < 8; i++)
+                    {
+                        float ox = (i - 3.5f) * 12f;
+                        float oy = 20f - e * (110f + (i % 3) * 30f);
+                        DrawLine(fx.Pos + new Vector2(ox, oy), fx.Pos + new Vector2(ox, oy + 16f),
+                                 new Color(1f, 0.95f, 0.72f, alpha * 0.85f), 2.2f);
+                    }
+                    if (!string.IsNullOrEmpty(fx.Text))
+                    {
+                        Vector2 tp = fx.Pos + new Vector2(-42f, -34f - e * 32f);
+                        DrawString(font, tp + new Vector2(2, 2), fx.Text,
+                                   HorizontalAlignment.Left, -1, 22, new Color(0.08f, 0.02f, 0.16f, alpha));
+                        DrawString(font, tp, fx.Text,
+                                   HorizontalAlignment.Left, -1, 22, new Color(1f, 0.96f, 0.72f, alpha));
+                    }
+                    break;
+                }
+                case "special_win":
+                {
+                    float fadeIn = Mathf.Clamp(t / 0.15f, 0f, 1f);
+                    float fadeOut = t > 0.75f ? Mathf.Clamp((1f - t) / 0.25f, 0f, 1f) : 1f;
+                    float vis = fadeIn * fadeOut;
+                    DrawRect(new Rect2(Vector2.Zero, Size), new Color(0.18f, 0.12f, 0.02f, 0.42f * vis));
+                    float beamW = 90f + t * 220f;
+                    DrawRect(new Rect2(fx.Pos.X - beamW * 0.5f, 0f, beamW, Size.Y),
+                             new Color(1f, 0.92f, 0.45f, 0.38f * vis));
+                    DrawCircle(fx.Pos, 60f + t * 180f, new Color(1f, 0.97f, 0.78f, 0.50f * vis));
+                    for (int rIdx = 0; rIdx < 12; rIdx++)
+                    {
+                        float ra = rIdx * Mathf.Tau / 12f + t * 0.8f;
+                        DrawLine(fx.Pos, fx.Pos + new Vector2(Mathf.Cos(ra), Mathf.Sin(ra)) * (140f + t * 240f),
+                                 new Color(1f, 0.90f, 0.38f, 0.78f * vis), 3.5f);
+                    }
+                    if (!string.IsNullOrEmpty(fx.Text))
+                        DrawString(font, fx.Pos + new Vector2(-105f, 10f - t * 20f), fx.Text,
+                                   HorizontalAlignment.Left, -1, 30, new Color(1f, 0.98f, 0.76f, vis));
+                    break;
+                }
+                case "dimension_gate":
+                {
+                    float fadeIn = Mathf.Clamp(t / 0.12f, 0f, 1f);
+                    float fadeOut = t > 0.78f ? Mathf.Clamp((1f - t) / 0.22f, 0f, 1f) : 1f;
+                    float vis = fadeIn * fadeOut;
+
+                    // 1) 全屏深空紫蓝时空幕布
+                    DrawRect(new Rect2(Vector2.Zero, Size), new Color(0.05f, 0.03f, 0.14f, 0.58f * vis));
+
+                    // 2) 双层反向旋转星象时钟魔法阵
+                    float ringR = 175f + t * 35f;
+                    DrawArc(fx.Pos, ringR, 0f, Mathf.Tau, 64, new Color(0.56f, 0.78f, 1f, 0.72f * vis), 3.0f);
+                    DrawArc(fx.Pos, ringR * 0.84f, 0f, Mathf.Tau, 56, new Color(0.98f, 0.84f, 0.36f, 0.85f * vis), 2.2f);
+                    for (int k = 0; k < 12; k++)
+                    {
+                        float ang = k * Mathf.Tau / 12f + t * 1.4f;
+                        Vector2 p1 = fx.Pos + new Vector2(Mathf.Cos(ang), Mathf.Sin(ang)) * (ringR * 0.84f);
+                        Vector2 p2 = fx.Pos + new Vector2(Mathf.Cos(ang), Mathf.Sin(ang)) * ringR;
+                        DrawLine(p1, p2, new Color(1f, 0.92f, 0.55f, 0.9f * vis), 2.4f);
+                    }
+
+                    // 3) 门体开启进度（OutCubic 缓动双开）
+                    float openRaw = Mathf.Clamp((t - 0.18f) / 0.54f, 0f, 1f);
+                    float open = 1f - Mathf.Pow(1f - openRaw, 3f);
+                    float gateH = 310f;
+                    float doorW = 105f;
+                    float gap = open * 150f;
+
+                    // 4) 门内喷涌出的时空核心与 16 道放射光束
+                    if (open > 0.01f)
+                    {
+                        DrawRect(new Rect2(fx.Pos.X - gap, fx.Pos.Y - gateH * 0.5f, gap * 2f, gateH),
+                                 new Color(0.55f, 0.85f, 1f, (0.35f + 0.45f * open) * vis));
+                        DrawCircle(fx.Pos, 45f + open * 110f, new Color(0.90f, 0.96f, 1f, 0.45f * open * vis));
+                        DrawCircle(fx.Pos, 24f + open * 55f, new Color(1f, 0.98f, 0.85f, 0.82f * open * vis));
+                        for (int rIdx = 0; rIdx < 16; rIdx++)
+                        {
+                            float ra = rIdx * Mathf.Tau / 16f - t * 0.9f;
+                            float rayLen = 80f + open * 260f;
+                            Color rc = (rIdx % 2 == 0)
+                                ? new Color(0.42f, 0.88f, 1f, 0.65f * open * vis)
+                                : new Color(0.82f, 0.55f, 1f, 0.60f * open * vis);
+                            DrawLine(fx.Pos, fx.Pos + new Vector2(Mathf.Cos(ra), Mathf.Sin(ra)) * rayLen, rc, 3.2f);
+                        }
+                    }
+
+                    // 5) 左右两扇带金色雕纹边框的次元巨门（透视收窄模拟旋转开启）
+                    float perspW = doorW * (1f - open * 0.42f);
+                    var leftDoor = new Rect2(fx.Pos.X - gap - perspW, fx.Pos.Y - gateH * 0.5f, perspW, gateH);
+                    var rightDoor = new Rect2(fx.Pos.X + gap, fx.Pos.Y - gateH * 0.5f, perspW, gateH);
+                    var doorFill = new Color(0.11f, 0.09f, 0.24f, 0.96f * vis);
+                    var goldBorder = new Color(0.98f, 0.82f, 0.34f, 0.95f * vis);
+                    var innerRune = new Color(0.38f, 0.85f, 1f, 0.80f * vis);
+
+                    foreach (var dr in new[] { leftDoor, rightDoor })
+                    {
+                        DrawRect(dr, doorFill);
+                        DrawRect(dr, goldBorder, filled: false, width: 3.5f);
+                        var inset = dr.Grow(-10f);
+                        if (inset.Size.X > 6f)
+                        {
+                            DrawRect(inset, innerRune, filled: false, width: 1.8f);
+                            DrawLine(new Vector2(inset.Position.X + inset.Size.X * 0.5f, inset.Position.Y + 12f),
+                                     new Vector2(inset.Position.X + inset.Size.X * 0.5f, inset.End.Y - 12f),
+                                     goldBorder, 1.8f);
+                        }
+                    }
+
+                    // 6) 中央艺术标题浮现
+                    if (open > 0.25f && !string.IsNullOrEmpty(fx.Text))
+                    {
+                        float textA = Mathf.Clamp((open - 0.25f) / 0.35f, 0f, 1f) * vis;
+                        Vector2 textPos = fx.Pos + new Vector2(-155f, 12f - open * 16f);
+                        DrawString(font, textPos + new Vector2(2, 2), fx.Text,
+                                   HorizontalAlignment.Left, -1, 26, new Color(0.12f, 0.04f, 0.28f, textA));
+                        DrawString(font, textPos, fx.Text,
+                                   HorizontalAlignment.Left, -1, 26, new Color(1f, 0.95f, 0.72f, textA));
+                    }
                     break;
                 }
             }

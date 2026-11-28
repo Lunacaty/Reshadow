@@ -167,10 +167,14 @@ public sealed class DiyWorkspace
         public int Cost { get; init; }
         public int Attack { get; init; }
         public int Life { get; init; }
+        public EvolutionStats? EvolvedStats { get; init; }
+        public EvolutionStats? SuperEvolvedStats { get; init; }
         public string Clan { get; init; }
         public IReadOnlyList<string> Traits { get; init; } = Array.Empty<string>();
+        public bool IsToken { get; init; }
+        public int Rarity { get; init; }
 
-        /// <summary>整段官方英文卡面（含 Fanfare: / Evolve: / 关键词行）。</summary>
+        /// <summary>整段受限英文卡面（支持经典官方英文与 100% 无损规范 CNL）。</summary>
         public string EngText { get; init; } = "";
 
         /// <summary>可选的 alt_modes（激奏/结晶/纹章/信仰）。</summary>
@@ -198,6 +202,60 @@ public sealed class DiyWorkspace
             ? SymbolId<ClanTag>.Invalid
             : Schema.Clan(spec.Clan);
 
+        // 规范受限自然语言（CNL）路径：与 PyAST 100% 一一对应、零信息损失。
+        if (CnlCodec.LooksLikeCanonicalCnl(spec.EngText) && (spec.AltModes == null || spec.AltModes.Count == 0))
+        {
+            var head = new CardDef
+            {
+                CardId = spec.CardId,
+                Name = string.IsNullOrEmpty(spec.Name) ? (spec.NameChs ?? "") : spec.Name,
+                Kind = spec.Kind,
+                BaseCost = spec.Cost,
+                BaseAttack = spec.Attack,
+                BaseLife = spec.Life,
+                EvolvedStats = spec.Kind == CardKind.Follower ? spec.EvolvedStats : null,
+                SuperEvolvedStats = spec.Kind == CardKind.Follower ? spec.SuperEvolvedStats : null,
+                Clan = clan,
+                Traits = traits,
+                IsToken = spec.IsToken,
+                Rarity = spec.Rarity,
+            };
+            if (CnlCodec.TryCompileCard(spec.EngText, head, Schema, Lexicon, out var cnlDef, out var cnlErrs))
+            {
+                errors = Array.Empty<string>();
+                return new CardDef
+                {
+                    CardId = cnlDef.CardId,
+                    Name = string.IsNullOrEmpty(spec.NameChs) ? cnlDef.Name : spec.NameChs,
+                    NameChs = spec.NameChs,
+                    Kind = cnlDef.Kind,
+                    BaseCost = cnlDef.BaseCost,
+                    BaseAttack = cnlDef.BaseAttack,
+                    BaseLife = cnlDef.BaseLife,
+                    EvolvedStats = cnlDef.EvolvedStats,
+                    SuperEvolvedStats = cnlDef.SuperEvolvedStats,
+                    Abilities = cnlDef.Abilities,
+                    InnateKeywords = cnlDef.InnateKeywords,
+                    InnateCounters = cnlDef.InnateCounters,
+                    Traits = cnlDef.Traits,
+                    Clan = cnlDef.Clan,
+                    HasFuse = cnlDef.HasFuse,
+                    FuseMaterialFilter = cnlDef.FuseMaterialFilter,
+                    PlayVariants = cnlDef.PlayVariants,
+                    DeckModifiers = cnlDef.DeckModifiers,
+                    CrestDef = cnlDef.CrestDef,
+                    FaithDef = cnlDef.FaithDef,
+                    AccelerateDefs = cnlDef.AccelerateDefs,
+                    CrystallizeDef = cnlDef.CrystallizeDef,
+                    IsToken = cnlDef.IsToken,
+                    Rarity = cnlDef.Rarity,
+                    SourceText = spec.EngText,
+                };
+            }
+            errors = cnlErrs;
+            return null;
+        }
+
         var res = Context.Compile(spec.EngText, spec.AltModes?.ToArray(), spec.Name, spec.CardId);
         errors = res.Errors;
 
@@ -209,6 +267,8 @@ public sealed class DiyWorkspace
             BaseCost = spec.Cost,
             BaseAttack = spec.Attack,
             BaseLife = spec.Life,
+            EvolvedStats = spec.Kind == CardKind.Follower ? spec.EvolvedStats : null,
+            SuperEvolvedStats = spec.Kind == CardKind.Follower ? spec.SuperEvolvedStats : null,
             Abilities = res.Abilities,
             // 卡面裸关键词（Ward / Rush …）是卡牌定义属性，编译期收集在 Result 上。
             // 不传会让 DIY 造的卡「卡面写着守护、实际不守护」。
@@ -219,7 +279,7 @@ public sealed class DiyWorkspace
             FuseMaterialFilter = res.FuseMaterialFilter,
             CrestDef = res.CrestDef,
             FaithDef = res.FaithDef,
-            AccelerateDef = res.AccelerateDef,
+            AccelerateDefs = res.AccelerateDefs,
             CrystallizeDef = res.CrystallizeDef,
             SourceText = spec.EngText,
         };
@@ -261,15 +321,18 @@ public sealed class DiyWorkspace
             BaseCost = def.BaseCost,
             BaseAttack = def.BaseAttack,
             BaseLife = def.BaseLife,
+            EvolvedStats = def.EvolvedStats,
+            SuperEvolvedStats = def.SuperEvolvedStats,
             Abilities = def.Abilities,
             Traits = def.Traits,
             InnateKeywords = def.InnateKeywords,
             Clan = def.Clan,
             HasFuse = def.HasFuse,
             FuseMaterialFilter = def.FuseMaterialFilter,
+            PlayVariants = def.PlayVariants,
             CrestDef = def.CrestDef,
             FaithDef = def.FaithDef,
-            AccelerateDef = def.AccelerateDef,
+            AccelerateDefs = def.AccelerateDefs,
             CrystallizeDef = def.CrystallizeDef,
             IsToken = def.IsToken,
             // rarity 与 innate counters 也必须带走：
@@ -383,9 +446,14 @@ public sealed class DiyWorkspace
         switch (n)
         {
             case DealDamageNode d:
-                return new DealDamageNode { Target = NormalizeTarget(d.Target), Amount = NormalizeNum(d.Amount), IsSplit = d.IsSplit, IsAbility = d.IsAbility };
+                return new DealDamageNode { Target = NormalizeTarget(d.Target), Amount = NormalizeNum(d.Amount),
+                    OrderedAmounts = d.OrderedAmounts, IsSplit = d.IsSplit, IsAbility = d.IsAbility };
             case RestoreLifeNode r:
                 return new RestoreLifeNode { Target = NormalizeTarget(r.Target), Amount = NormalizeNum(r.Amount), FullRestore = r.FullRestore };
+            case AdjustLifeNode a:
+                return new AdjustLifeNode { Target = NormalizeTarget(a.Target), Value = NormalizeNum(a.Value) };
+            case ResetAttackNode reset:
+                return new ResetAttackNode { Target = NormalizeTarget(reset.Target) };
             case MoveZoneNode m:
                 return new MoveZoneNode { Target = NormalizeTarget(m.Target), ToZone = m.ToZone, IsDestroy = m.IsDestroy, OutSlot = m.OutSlot };
             case SelectTargetNode s:
@@ -410,6 +478,7 @@ public sealed class DiyWorkspace
                     ToOwner = sp.ToOwner, ToZone = sp.ToZone,
                     Count = NormalizeNum(sp.Count), OutSlot = sp.OutSlot,
                     OfferCount = sp.OfferCount,
+                    OfferCountExpr = NormalizeNum(sp.OfferCountExpr),
                 };
 
             case GrantAbilityNode ga:
@@ -418,6 +487,7 @@ public sealed class DiyWorkspace
                     Target = NormalizeTarget(ga.Target),
                     Granted = NormalizeAbility(ga.Granted),
                     Duration = ga.Duration,
+                    UniqueKey = ga.UniqueKey,
                 };
 
             case GrantCounterAbilityNode gc:
@@ -460,7 +530,7 @@ public sealed class DiyWorkspace
             Cond = NormalizeBool(e.Cond),
             Then = NormalizeNum(e.Then),
             Else = NormalizeNum(e.Else),
-            TakeMax = e.TakeMax,
+            TakeMax = e.TakeMax, RollId = e.RollId, SplitCount = e.SplitCount,
         };
     }
 
@@ -498,8 +568,14 @@ public sealed class DiyWorkspace
         }
         if (e is CompareExpr cmp)
             return new CompareExpr { Left = NormalizeNum(cmp.Left), Op = cmp.Op, Right = NormalizeNum(cmp.Right) };
+        if (e is NotExpr not)
+            return new NotExpr(NormalizeBoolDeep(not.Inner));
         if (e is HasKindExpr hk)
             return new HasKindExpr { Kind = hk.Kind, Of = NormalizeTarget(hk.Of) };
+        if (e is HasAccelerateExpr ha)
+            return new HasAccelerateExpr { Of = NormalizeTarget(ha.Of) };
+        if (e is HasFanfareExpr hf)
+            return new HasFanfareExpr { Of = NormalizeTarget(hf.Of) };
         if (e is HasTraitExpr ht)
             return new HasTraitExpr { Trait = ht.Trait, Of = NormalizeTarget(ht.Of) };
         if (e is HasClanExpr hcl)
@@ -600,6 +676,8 @@ private static bool SubEqual(CardDef x, CardDef y, string label, out string diff
         if (a.BaseCost != b.BaseCost) { diff = "费用不同"; return false; }
         if (a.BaseAttack != b.BaseAttack) { diff = "攻击不同"; return false; }
         if (a.BaseLife != b.BaseLife) { diff = "生命不同"; return false; }
+        if (a.EvolvedStats != b.EvolvedStats || a.SuperEvolvedStats != b.SuperEvolvedStats)
+        { diff = "进化后身材不同"; return false; }
 
         // 裸关键词（PassiveAura 上的 Grant）是**集合**，不是序列：
         // [Ward, Rush] 与 [Rush, Ward] 是同一张卡，写序不同不该判不等。
@@ -639,7 +717,15 @@ private static bool SubEqual(CardDef x, CardDef y, string label, out string diff
             b.FuseMaterialFilter == null ? null : NormalizeTarget(b.FuseMaterialFilter));
         if (fa != fb) { diff = "融合材料过滤不同：A=" + fa + " B=" + fb; return false; }
 
-        if (!SubEqual(a.AccelerateDef, b.AccelerateDef, "激奏", out diff)) return false;
+        if (!a.PlayVariants.Select(v => (v.CardId, AstCanonicalPrinter.PrintBoolExpr(v.Condition)))
+                .SequenceEqual(b.PlayVariants.Select(v => (v.CardId, AstCanonicalPrinter.PrintBoolExpr(v.Condition)))))
+        { diff = "出牌抉择不同"; return false; }
+
+        if (a.AccelerateDefs.Count != b.AccelerateDefs.Count) { diff = "激奏档数不同"; return false; }
+        var leftTiers = a.AccelerateDefs.OrderBy(tier => tier.BaseCost).ToArray();
+        var rightTiers = b.AccelerateDefs.OrderBy(tier => tier.BaseCost).ToArray();
+        for (int i = 0; i < leftTiers.Length; i++)
+            if (!SubEqual(leftTiers[i], rightTiers[i], "激奏 " + leftTiers[i].BaseCost, out diff)) return false;
         if (!SubEqual(a.CrystallizeDef, b.CrystallizeDef, "结晶", out diff)) return false;
         if (!SubEqual(a.CrestDef, b.CrestDef, "纹章", out diff)) return false;
         if (!SubEqual(a.FaithDef, b.FaithDef, "信仰", out diff)) return false;

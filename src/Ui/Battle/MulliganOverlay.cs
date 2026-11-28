@@ -159,8 +159,14 @@ public partial class MulliganOverlay : Control
         RebuildCards();
     }
 
+    private bool _confirmed;
+
     private void Confirm()
     {
+        if (_confirmed) return;
+        _confirmed = true;
+        if (_confirmBtn != null) _confirmBtn.Disabled = true;
+
         var hand = _ctrl.Hand(_ctrl.MyPlayerId);
         var returning = hand.Where(e => _selectedIds.Contains(e.EntityId)).ToList();
 

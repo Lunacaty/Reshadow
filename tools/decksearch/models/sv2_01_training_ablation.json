@@ -1,0 +1,253 @@
+{
+  "poolId": "standard-subset",
+  "enabledPacks": [
+    "sv2-basic",
+    "sv2-01"
+  ],
+  "cardCount": 293,
+  "heldOutZeroShotCardIds": [
+    10103110,
+    10113110,
+    10113210,
+    10123110,
+    10123310,
+    10133110,
+    10133320,
+    10143110,
+    10143210,
+    10153110
+  ],
+  "stage4BootstrapMetrics": {
+    "device": "cuda",
+    "gpuName": "NVIDIA L4",
+    "modelParams": 2309773,
+    "totalSamples": 41487,
+    "trainSamples": 37338,
+    "valSamples": 4149,
+    "epochs": 12,
+    "elapsedSec": 67.88,
+    "finalMetrics": {
+      "epoch": 12,
+      "policyLoss": 0.697,
+      "wdlLoss": 0.1598,
+      "auxLoss": 0.0318,
+      "beliefLoss": 0.8535,
+      "rnadKl": 0
+    },
+    "beliefRecall": {
+      "samples": 1024,
+      "modelTop10Recall": 0.6796,
+      "uniformTop10Recall": 0.0505,
+      "liftOverUniform": 13.46
+    }
+  },
+  "stage5RnadMetrics": [
+    {
+      "device": "cuda",
+      "gpuName": "NVIDIA L4",
+      "modelParams": 2309773,
+      "totalSamples": 51084,
+      "trainSamples": 45975,
+      "valSamples": 5109,
+      "epochs": 10,
+      "elapsedSec": 82.7,
+      "finalMetrics": {
+        "epoch": 10,
+        "policyLoss": 0.6007,
+        "wdlLoss": 0.1474,
+        "auxLoss": 0.0281,
+        "beliefLoss": 0.854,
+        "rnadKl": 0.1443
+      },
+      "beliefRecall": {
+        "samples": 1024,
+        "modelTop10Recall": 0.6525,
+        "uniformTop10Recall": 0.0505,
+        "liftOverUniform": 12.92
+      }
+    },
+    {
+      "device": "cuda",
+      "gpuName": "NVIDIA L4",
+      "modelParams": 2309773,
+      "totalSamples": 60717,
+      "trainSamples": 54645,
+      "valSamples": 6072,
+      "epochs": 10,
+      "elapsedSec": 98.54,
+      "finalMetrics": {
+        "epoch": 10,
+        "policyLoss": 0.5921,
+        "wdlLoss": 0.1366,
+        "auxLoss": 0.0251,
+        "beliefLoss": 0.8584,
+        "rnadKl": 0.2164
+      },
+      "beliefRecall": {
+        "samples": 1024,
+        "modelTop10Recall": 0.6738,
+        "uniformTop10Recall": 0.0505,
+        "liftOverUniform": 13.34
+      }
+    },
+    {
+      "device": "cuda",
+      "gpuName": "NVIDIA L4",
+      "modelParams": 2309773,
+      "totalSamples": 70433,
+      "trainSamples": 63389,
+      "valSamples": 7044,
+      "epochs": 10,
+      "elapsedSec": 117.77,
+      "finalMetrics": {
+        "epoch": 10,
+        "policyLoss": 0.6001,
+        "wdlLoss": 0.1326,
+        "auxLoss": 0.0236,
+        "beliefLoss": 0.8585,
+        "rnadKl": 0.1258
+      },
+      "beliefRecall": {
+        "samples": 1024,
+        "modelTop10Recall": 0.6746,
+        "uniformTop10Recall": 0.0505,
+        "liftOverUniform": 13.36
+      }
+    },
+    {
+      "device": "cuda",
+      "gpuName": "NVIDIA L4",
+      "modelParams": 2309773,
+      "totalSamples": 86373,
+      "trainSamples": 77735,
+      "valSamples": 8638,
+      "epochs": 6,
+      "elapsedSec": 53.91,
+      "finalMetrics": {
+        "epoch": 6,
+        "policyLoss": 1.0776,
+        "wdlLoss": 0.4092,
+        "auxLoss": 0.0411,
+        "beliefLoss": 0.9111,
+        "rnadKl": 0
+      },
+      "beliefRecall": {
+        "samples": 1024,
+        "modelTop10Recall": 0.6752,
+        "uniformTop10Recall": 0.0505,
+        "liftOverUniform": 13.37
+      }
+    }
+  ],
+  "pureNetVsLegacyGreedy": {
+    "challenger": "Pure ReshadowNet (0-Search)",
+    "defender": "Legacy Greedy Pilot",
+    "games": 112,
+    "wins": 71,
+    "draws": 0,
+    "losses": 41,
+    "interval": {
+      "pairs": 56,
+      "mean": 0.6339,
+      "variance": 0.1681,
+      "low95": 0.4524,
+      "high95": 0.8154
+    }
+  },
+  "reshadowZeroVsLegacyGreedy": {
+    "challenger": "ReshadowZero (Belief \u002B Gumbel N=16)",
+    "defender": "Legacy Greedy Pilot",
+    "games": 96,
+    "wins": 77,
+    "draws": 0,
+    "losses": 19,
+    "interval": {
+      "pairs": 48,
+      "mean": 0.8021,
+      "variance": 0.1036,
+      "low95": 0.6061,
+      "high95": 0.9981
+    }
+  },
+  "reshadowZeroVsPureNet": {
+    "challenger": "ReshadowZero (Belief \u002B Gumbel N=16)",
+    "defender": "Pure ReshadowNet (0-Search)",
+    "games": 96,
+    "wins": 70,
+    "draws": 0,
+    "losses": 26,
+    "interval": {
+      "pairs": 48,
+      "mean": 0.7292,
+      "variance": 0.1272,
+      "low95": 0.5331,
+      "high95": 0.9252
+    }
+  },
+  "reshadowZeroVsShallowTeacher": {
+    "challenger": "ReshadowZero (Belief \u002B Gumbel N=16)",
+    "defender": "Gen-0 Symbolic Beam Teacher (w=5,d=4)",
+    "games": 112,
+    "wins": 56,
+    "draws": 0,
+    "losses": 56,
+    "interval": {
+      "pairs": 56,
+      "mean": 0.5,
+      "variance": 0.1636,
+      "low95": 0.3185,
+      "high95": 0.6815
+    }
+  },
+  "zeroShotAstMaskedVsFullNet": {
+    "challenger": "ReshadowZero (Unseen \u002B Seen High-Rarity AST-Only)",
+    "defender": "ReshadowZero (Full ID \u002B AST)",
+    "games": 96,
+    "wins": 54,
+    "draws": 0,
+    "losses": 42,
+    "interval": {
+      "pairs": 48,
+      "mean": 0.5625,
+      "variance": 0.1769,
+      "low95": 0.3665,
+      "high95": 0.7585
+    }
+  },
+  "tacticalPuzzlesPassed": 12,
+  "tacticalPuzzlesTotal": 12,
+  "exportedRnetPath": "E:\\text\\reshadow\\game\\tools\\decksearch\\models\\sv2_01_omega.rnet",
+  "totalElapsedSeconds": 1659.48,
+  "gates": [
+    {
+      "gate": "4A \u4FE1\u5FF5\u7F51\u7EDC Top-10 \u53EC\u56DE\u63D0\u5347",
+      "requirement": "\u003E= 2.50x",
+      "measured": 13.37,
+      "passed": true
+    },
+    {
+      "gate": "4B-\u7EC8\u5BA1 \u6700\u7EC8\u88F8\u7F51\u7EDC vs \u65E7\u8D2A\u5FC3",
+      "requirement": "\u003E= 0.75",
+      "measured": 0.6339,
+      "passed": false
+    },
+    {
+      "gate": "5A ReshadowZero vs \u96C6\u675F\u6559\u5E08(w5,d4)",
+      "requirement": "\u003E 0.58 \u4E14 Bernstein \u4E0B\u754C \u003E 0.53",
+      "measured": 0.5,
+      "passed": false
+    },
+    {
+      "gate": "5B 12\u9053\u6807\u51C6\u6218\u672F\u6B8B\u5C40\u901A\u8FC7\u6570",
+      "requirement": "== 12",
+      "measured": 12,
+      "passed": true
+    },
+    {
+      "gate": "5C 10\u5F20\u672A\u89C1ID\u8679\u91D1\u5361\u7EAFAST\u96F6\u6837\u672C\u8870\u51CF",
+      "requirement": "\u003C 0.03",
+      "measured": 0,
+      "passed": true
+    }
+  ]
+}

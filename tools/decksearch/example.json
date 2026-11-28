@@ -1,0 +1,16 @@
+{
+  "seed": 51413,
+  "workers": 2,
+  "generations": 3,
+  "populationPerAi": 8,
+  "survivorsPerAi": 3,
+  "opponentsPerAi": 2,
+  "screeningPairs": 2,
+  "finalPairs": 8,
+  "policyTrainingRounds": 1,
+  "policyTrainingPairs": 8,
+  "ais": [
+    { "id": "纯精灵", "leaderClan": "精灵", "includeNeutral": false, "allowedPacks": ["official-sv"] },
+    { "id": "精灵加中立", "leaderClan": "精灵", "includeNeutral": true, "allowedPacks": ["official-sv"] }
+  ]
+}

@@ -76,7 +76,8 @@ public sealed class EnglishCompiler
         public Ast.CardDef FaithDef { get; set; }
 
         /// <summary>激奏模式（本体费用不够时按法术打出）。</summary>
-        public Ast.CardDef AccelerateDef { get; set; }
+        public List<Ast.CardDef> AccelerateDefs { get; } = new();
+        public Ast.CardDef AccelerateDef => AccelerateDefs.FirstOrDefault();
 
         /// <summary>结晶模式（本体费用不够时按护符打出）。</summary>
         public Ast.CardDef CrystallizeDef { get; set; }
@@ -296,8 +297,7 @@ public sealed class EnglishCompiler
     private int _currentCardId;
 
     /// <summary>
-    /// 把 alt_modes 里的 Crest / Faith 段各自编译成一个完整 CardDef 挂到 Result 上。
-    /// Crystallize / Accelerate 不在这里处理：它们是**出牌模式**，不是独立实体。
+    /// 把各个 alt_modes 段编译为子定义。激奏的每个费用档各保留一份。
     /// </summary>
     private void BuildAltModeDefs(Result r)
     {
@@ -314,7 +314,11 @@ public sealed class EnglishCompiler
             if (!isCrest && !isFaith && !isAccel && !isCryst) continue;
             if (isCrest && r.CrestDef != null) continue;
             if (isFaith && r.FaithDef != null) continue;
-            if (isAccel && r.AccelerateDef != null) continue;
+            if (isAccel && r.AccelerateDefs.Any(a => a.BaseCost == cost))
+            {
+                r.Errors.Add("激奏费用重复：" + cost);
+                continue;
+            }
             if (isCryst && r.CrystallizeDef != null) continue;
 
             // 官方 alt 段不会自引用，这里不再传 altModes，避免无限递归。
@@ -357,7 +361,7 @@ public sealed class EnglishCompiler
             };
             if (isCrest) r.CrestDef = def;
             else if (isFaith) r.FaithDef = def;
-            else if (isAccel) r.AccelerateDef = def;
+            else if (isAccel) r.AccelerateDefs.Add(def);
             else r.CrystallizeDef = def;
         }
     }
@@ -881,8 +885,8 @@ public sealed class EnglishCompiler
                         thenNodes.Add(new ModifyCounterNode
                         {
                             Counter = _lex.Counter(ctrName),
-                            Op = CounterOp.Add,
-                            Delta = NumExpr.Sub(NumExpr.Const(0), cs.Amount),
+                            Op = cs.Kind == CostKind.Necromance ? CounterOp.SpendNecromancy : CounterOp.Add,
+                            Delta = cs.Kind == CostKind.Necromance ? cs.Amount : NumExpr.Sub(NumExpr.Const(0), cs.Amount),
                         });
                     }
                     thenNodes.AddRange(ob);
@@ -1501,8 +1505,8 @@ public sealed class EnglishCompiler
                             thenNodes.Add(new ModifyCounterNode
                             {
                                 Counter = _lex.Counter(ctrName),
-                                Op = CounterOp.Add,
-                                Delta = NumExpr.Sub(NumExpr.Const(0), cs.Amount),
+                                Op = cs.Kind == CostKind.Necromance ? CounterOp.SpendNecromancy : CounterOp.Add,
+                                Delta = cs.Kind == CostKind.Necromance ? cs.Amount : NumExpr.Sub(NumExpr.Const(0), cs.Amount),
                             });
                         }
                     }

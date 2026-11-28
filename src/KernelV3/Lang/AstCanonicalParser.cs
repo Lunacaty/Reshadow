@@ -24,6 +24,31 @@ public sealed class AstCanonicalParser
     private int _pos;
 
     public List<string> Errors { get; } = new();
+    public List<string> Warnings { get; } = new();
+    private readonly Dictionary<string, int> _unboundCounterReads = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _scriptCounterWrites = new(StringComparer.OrdinalIgnoreCase);
+
+    private void ResetCounterDiagnostics()
+    {
+        Warnings.Clear();
+        _unboundCounterReads.Clear();
+        _scriptCounterWrites.Clear();
+    }
+
+    private SymbolId<CounterTag> CounterSymbol(string name, bool write = false)
+    {
+        if (string.IsNullOrWhiteSpace(name)) { Error("缺少计数器名称"); return SymbolId<CounterTag>.Invalid; }
+        if (write) _scriptCounterWrites.Add(name);
+        else if (!_schema.CounterLimits.ContainsKey(name)) _unboundCounterReads.TryAdd(name, Current.Line);
+        return _schema.Counter(name);
+    }
+
+    private void CheckCounterReads()
+    {
+        foreach (var (name, line) in _unboundCounterReads)
+            if (!_scriptCounterWrites.Contains(name))
+                Warnings.Add($"第 {line} 行：计数器 {name} 未在卡池声明，脚本内也没有写入。");
+    }
     public List<string> Debug { get; } = new();
 
     public AstCanonicalParser(GameSchema schema, Lexicon lex = null)
@@ -51,6 +76,7 @@ public sealed class AstCanonicalParser
         _tokens = PyAstLexer.Tokenize(dslText);
         _pos = 0;
         Errors.Clear();
+        ResetCounterDiagnostics();
         _budget = Math.Max(10000, _tokens.Count * 50);
 
         var list = new List<AbilityDef>();
@@ -112,6 +138,7 @@ public sealed class AstCanonicalParser
             SkipNewlines();
             if (_pos == guard) { Error("解析无进展，强制跳过"); _pos++; }
         }
+        CheckCounterReads();
         return list;
     }
 
@@ -123,15 +150,17 @@ public sealed class AstCanonicalParser
     /// 于是 DIY 两端都无法定义纹章 / 信仰（174 号文档 五.3.1）。
     /// </summary>
     public (List<AbilityDef> Abilities, Ast.CardDef Crest, Ast.CardDef Faith,
-            Ast.CardDef Accel, Ast.CardDef Cryst) ParseAbilitiesWithSubDefs(string dslText)
+            IReadOnlyList<Ast.CardDef> Accelerates, Ast.CardDef Cryst) ParseAbilitiesWithSubDefs(string dslText)
     {
         _tokens = PyAstLexer.Tokenize(dslText);
         _pos = 0;
         Errors.Clear();
+        ResetCounterDiagnostics();
         _budget = Math.Max(10000, _tokens.Count * 50);
 
         var list = new List<AbilityDef>();
-        Ast.CardDef crestDef = null, faithDef = null, accelDef = null, crystDef = null;
+        Ast.CardDef crestDef = null, faithDef = null, crystDef = null;
+        var accelerates = new List<Ast.CardDef>();
         SkipNewlines();
         while (!IsAtEnd && Current.Kind != PyTokKind.Dedent && Current.Kind != PyTokKind.Eof)
         {
@@ -146,14 +175,15 @@ public sealed class AstCanonicalParser
             }
             catch (SubDefException)
             {
-                ParseSubDef(ref crestDef, ref faithDef, ref accelDef, ref crystDef);
+                ParseSubDef(ref crestDef, ref faithDef, accelerates, ref crystDef);
             }
             SkipNewlines();
             if (_pos == guard) { Error("解析无进展，强制跳过"); _pos++; }
         }
 
         BindSubDefToSpawns(list, crestDef, true);
-        return (list, crestDef, faithDef, accelDef, crystDef);
+        CheckCounterReads();
+        return (list, crestDef, faithDef, accelerates.AsReadOnly(), crystDef);
     }
 
     /// <summary>该词是不是触发头（用于区分「能力」与「裸动作效果块」）。</summary>
@@ -183,16 +213,23 @@ public sealed class AstCanonicalParser
         or "super_evolve" or "on_super_evolve" or "strike" or "clash" or "engage" or "aura"
         or "turn_start" or "turn_end" or "on_enter" or "on_leave" or "on_summon" or "on_draw"
         or "on_discard" or "on_damaged" or "on_healed" or "on_banish" or "on_fuse"
-        or "on_select_mode" or "on_earth_rite" or "on_deck_out" or "on_countdown_expire"
+        or "on_select_mode" or "on_earth_rite" or "on_burial_rite" or "on_necromancy" or "on_spend_pp" or "on_spend_ep" or "on_maneuver" or "on_dismount" or "on_board_merge"
+        or "on_attacked" or "on_attack_destroy" or "on_attack_damage" or "on_after_attack" or "on_keyword_modified" or "on_discard_ability"
+        or "on_deck_out" or "on_countdown_expire"
         or "on_counter_change" or "on_spellboost" or "on_return_to_hand" or "on_add_to_hand"
-        or "on_transform" or "on_stats_modified" or "on_battle_start";
+        or "on_returntohand" or "on_addtohand"
+        or "on_transform" or "on_stats_modified" or "on_buff" or "on_battle_start"
+        || w.StartsWith("on_", StringComparison.Ordinal);
 
     /// <summary>解析整张卡。</summary>
     public Ast.CardDef ParseCard(string dslText)
     {
+        if (!string.IsNullOrEmpty(dslText) && dslText.IndexOf('《') >= 0)
+            dslText = System.Text.RegularExpressions.Regex.Replace(dslText, @"((?:#|(?:prop:BaseCardId|base_card_id)\s*(?:==|!=|=)\s*)\d+)\s*《[^》]*》", "$1");
         _tokens = PyAstLexer.Tokenize(dslText);
         _pos = 0;
         Errors.Clear();
+        ResetCounterDiagnostics();
         _budget = Math.Max(10000, _tokens.Count * 50);
 
         SkipNewlines();
@@ -234,14 +271,31 @@ public sealed class AstCanonicalParser
         int cost = attrs.TryGetValue("cost", out var cs) && int.TryParse(cs, out var cv) ? cv : 0;
         int atk = attrs.TryGetValue("atk", out var av) && int.TryParse(av, out var a2) ? a2 : 0;
         int life = attrs.TryGetValue("life", out var lv) && int.TryParse(lv, out var l2) ? l2 : 0;
+        var evolvedStats = ReadEvolutionStats("evolved");
+        var superEvolvedStats = ReadEvolutionStats("super_evolved");
+
+        EvolutionStats? ReadEvolutionStats(string prefix)
+        {
+            bool hasAttack = attrs.TryGetValue(prefix + "_attack", out var attackText);
+            bool hasLife = attrs.TryGetValue(prefix + "_life", out var lifeText);
+            if (!hasAttack && !hasLife) return null;
+            if (kind == CardKind.Follower && int.TryParse(attackText, out int attack) && attack >= 0
+                && int.TryParse(lifeText, out int defense) && defense >= 1)
+                return new EvolutionStats(attack, defense);
+            Error(prefix + "_attack 和 " + prefix + "_life 必须一起填写，只适用于随从，攻击至少为 0 且生命至少为 1");
+            return null;
+        }
         var clan = attrs.TryGetValue("clan", out var cn) && !string.IsNullOrEmpty(cn)
             ? _schema.Clan(cn) : SymbolId<ClanTag>.Invalid;
 
         var traits = new List<SymbolId<TraitTag>>();
         var keywords = new List<SymbolId<KeywordTag>>();
         var abilities = new List<AbilityDef>();
-        Ast.CardDef crestDef = null, faithDef = null, accelDef = null, crystDef = null;
+        var playVariants = new List<PlayVariant>();
+        Ast.CardDef crestDef = null, faithDef = null, crystDef = null;
+        var accelerates = new List<Ast.CardDef>();
         bool fuseSet = false;
+        var treatedAsIds = new List<int>();
         var deckMods = new List<DeckBuildModifier>();
         var innateCounters = new Dictionary<SymbolId<CounterTag>, int>();
         TargetSpec fuseFilter = null;
@@ -253,16 +307,39 @@ public sealed class AstCanonicalParser
             SkipNewlines();
             while (!IsAtEnd && Current.Kind != PyTokKind.Dedent)
             {
-                if (Current.Kind == PyTokKind.Ident && Current.Text == "innate_counter")
+                if (MatchIdent("treated_as"))
                 {
-                    Advance();
-                    Expect(PyTokKind.Colon, "innate_counter 后缺少冒号");
-                    string cName = TakeIdent();
-                    int cVal = TakeNumber();
-                    innateCounters[_schema.Counter(cName)] = cVal;
+                    Expect(PyTokKind.Colon, "treated_as 后缺少冒号");
+                    if (Match(PyTokKind.LBracket))
+                    {
+                        while (!IsAtEnd && Current.Kind != PyTokKind.RBracket)
+                        {
+                            int tid = ParseCardRef(out _);
+                            if (tid > 0 && !treatedAsIds.Contains(tid)) treatedAsIds.Add(tid);
+                            if (!Match(PyTokKind.Comma)) break;
+                        }
+                        Expect(PyTokKind.RBracket, "treated_as 列表缺少 ]");
+                    }
+                    else
+                    {
+                        int tid = ParseCardRef(out _);
+                        if (tid > 0 && !treatedAsIds.Contains(tid)) treatedAsIds.Add(tid);
+                    }
                     SkipNewlines();
                     continue;
                 }
+                if (MatchIdent("play_variant") || MatchIdent("choice"))
+                {
+                    Expect(PyTokKind.Colon, "抉择声明后缺少冒号");
+                    int variantId = ParseCardRef(out var variantName);
+                    var condition = MatchIdent("if") ? ParseBoolExpr() : null;
+                    if (variantId <= 0 || variantId == cardId || playVariants.Any(v => v.CardId == variantId))
+                        Error("抉择形态必须引用另一张有效卡片，且不能重复");
+                    else playVariants.Add(new PlayVariant(variantId, variantName, condition));
+                    SkipNewlines();
+                    continue;
+                }
+                if (TryParsePrintedProperties(traits, keywords, innateCounters, abilities)) continue;
 
                 if (Current.Kind == PyTokKind.Ident && Current.Text == "deck_mod")
                 {
@@ -309,63 +386,6 @@ public sealed class AstCanonicalParser
                     SkipNewlines();
                     continue;
                 }
-                if (Current.Kind == PyTokKind.Ident && (Current.Text == "traits" || Current.Text == "keywords"))
-                {
-                    string head = TakeIdent();
-                    Expect(PyTokKind.Colon, head + " 后缺少冒号");
-                    if (Match(PyTokKind.LBracket))
-                    {
-                        // 兵种/关键词名可能含空格（"Earth Sigil" / "max attacks per turn"），
-                        // 必须按逗号分段整体收集，不能一个 token 当一个名字。
-                        var cur2 = new List<string>();
-                        NumExpr kwParam = null;
-
-                        void FlushKwEntry()
-                        {
-                            if (cur2.Count == 0) return;
-                            string nm = string.Join(" ", cur2);
-                            if (head == "traits") traits.Add(_schema.Trait(nm));
-                            else if (kwParam != null)
-                            {
-                                abilities.Add(new AbilityDef
-                                {
-                                    Trigger = new TriggerSpec { Event = CoreEvent.PassiveAura },
-                                    Condition = BoolExpr.True,
-                                    Body = new List<EffectNode>
-                                    {
-                                        new ModifyKeywordNode
-                                        {
-                                            Target = TargetSpec.Self, Op = KeywordOp.Grant,
-                                            Keyword = _schema.Keyword(nm), Value = kwParam,
-                                        },
-                                    },
-                                });
-                            }
-                            else keywords.Add(_schema.Keyword(nm));
-
-                            cur2.Clear();
-                            kwParam = null;
-                        }
-
-                        while (!IsAtEnd && Current.Kind != PyTokKind.RBracket)
-                        {
-                            if (Current.Kind == PyTokKind.Comma) { FlushKwEntry(); Advance(); continue; }
-                            if (head == "keywords" && Match(PyTokKind.LParen))
-                            {
-                                kwParam = ParseNumExpr();
-                                Expect(PyTokKind.RParen, "keyword param missing )");
-                                continue;
-                            }
-                            if (Current.Kind == PyTokKind.Ident || Current.Kind == PyTokKind.Number)
-                                cur2.Add(TakeIdent());
-                            else Advance();
-                        }
-                        FlushKwEntry();
-                        Expect(PyTokKind.RBracket, head + " 缺少右方括号");
-                    }
-                    SkipNewlines();
-                    continue;
-                }
                 // countdown(N) 单行声明（护符的初始吟唱）。
                 if (Current.Kind == PyTokKind.Ident && Current.Text == "countdown" && PeekText(1) == "(")
                 {
@@ -391,7 +411,7 @@ public sealed class AstCanonicalParser
                 }
                 catch (SubDefException)
                 {
-                    ParseSubDef(ref crestDef, ref faithDef, ref accelDef, ref crystDef);
+                    ParseSubDef(ref crestDef, ref faithDef, accelerates, ref crystDef);
                 }
                 SkipNewlines();
                 if (_pos == guardCard) { Error("卡内能力解析无进展，强制跳过"); _pos++; }
@@ -400,6 +420,7 @@ public sealed class AstCanonicalParser
 
         // 子卡段解析完成后回填到主卡的 gain_crest 节点。
         BindSubDefToSpawns(abilities, crestDef, true);
+        CheckCounterReads();
         return new Ast.CardDef
         {
             CardId = cardId,
@@ -412,13 +433,15 @@ public sealed class AstCanonicalParser
             Traits = traits,
             InnateKeywords = keywords,
             Abilities = abilities,
-            HasFuse = fuseSet, FuseMaterialFilter = fuseFilter, DeckModifiers = deckMods,
+            HasFuse = fuseSet, FuseMaterialFilter = fuseFilter, TreatedAsCardIds = treatedAsIds, DeckModifiers = deckMods,
+            EvolvedStats = evolvedStats, SuperEvolvedStats = superEvolvedStats,
+            PlayVariants = playVariants,
             InnateCounters = innateCounters,
             // 子卡段（crest / faith / accel / cryst）解析出来后，
             // 必须回填到主卡里对应的 gain_crest 节点 —— 否则读回来 CrestDef 是 null，
             // 运行期只能按名字造空壳纹章（拿得到但没有能力）。
             CrestDef = crestDef, FaithDef = faithDef,
-            AccelerateDef = accelDef, CrystallizeDef = crystDef,
+            AccelerateDefs = accelerates.AsReadOnly(), CrystallizeDef = crystDef,
             IsToken = attrs.ContainsKey("token"), Rarity = rarity,
         };
     }
@@ -427,7 +450,7 @@ public sealed class AstCanonicalParser
 
     /// <summary>解析子卡段：crest / faith / accelerate / crystallize。</summary>
     private void ParseSubDef(ref Ast.CardDef crest, ref Ast.CardDef faith,
-                             ref Ast.CardDef accel, ref Ast.CardDef cryst)
+                             List<Ast.CardDef> accelerates, ref Ast.CardDef cryst)
     {
         string kind = TakeIdent();
         string name = Current.Kind == PyTokKind.String ? TakeString() : "";
@@ -457,10 +480,16 @@ public sealed class AstCanonicalParser
             }
             Expect(PyTokKind.RParen, "子卡头缺少右括号");
         }
+        var playCondition = MatchIdent("if") ? ParseBoolExpr() : null;
+        if (playCondition != null && kind is not ("accelerate" or "crystallize"))
+            Error("仅激奏和结晶子卡可声明出牌条件");
         Expect(PyTokKind.Colon, "子卡头缺少冒号");
         SkipNewlines();
 
         var body = new List<AbilityDef>();
+        var traits = new List<SymbolId<TraitTag>>();
+        var keywords = new List<SymbolId<KeywordTag>>();
+        var counters = new Dictionary<SymbolId<CounterTag>, int>();
         if (Current.Kind == PyTokKind.Indent)
         {
             Advance();
@@ -469,6 +498,7 @@ public sealed class AstCanonicalParser
             {
                 int g = _pos;
                 if (Current.Kind == PyTokKind.Ident && Current.Text == "pass") { Advance(); SkipNewlines(); continue; }
+                if (kind == "crystallize" && TryParsePrintedProperties(traits, keywords, counters, body)) continue;
                 // 子卡段里的 countdown(N) 单行声明同样要还原。
                 if (Current.Kind == PyTokKind.Ident && Current.Text == "countdown" && PeekText(1) == "(")
                 {
@@ -505,14 +535,79 @@ public sealed class AstCanonicalParser
             "crystallize" => CardKind.Amulet,
             _ => CardKind.Crest,
         };
-        var def = new Ast.CardDef { CardId = subCardId, Name = name, BaseCost = cost, Abilities = body, Kind = defKind };
+        var def = new Ast.CardDef
+        {
+            CardId = subCardId, Name = name, BaseCost = cost, Abilities = body, Kind = defKind,
+            Traits = traits, InnateKeywords = keywords, InnateCounters = counters,
+            AlternatePlayCondition = playCondition,
+        };
         switch (kind)
         {
             case "crest": crest = def; break;
             case "faith": faith = def; break;
-            case "accelerate": accel = def; break;
+            case "accelerate":
+                if (accelerates.Any(a => a.BaseCost == cost)) Error("激奏费用重复：" + cost);
+                else accelerates.Add(def);
+                break;
             case "crystallize": cryst = def; break;
         }
+    }
+
+    private bool TryParsePrintedProperties(List<SymbolId<TraitTag>> traits, List<SymbolId<KeywordTag>> keywords,
+        Dictionary<SymbolId<CounterTag>, int> counters, List<AbilityDef> abilities)
+    {
+        if (MatchIdent("innate_counter"))
+        {
+            Expect(PyTokKind.Colon, "innate_counter 后缺少冒号");
+            var counter = CounterSymbol(TakeIdent(), write: true);
+            counters[counter] = TakeNumber();
+            SkipNewlines();
+            return true;
+        }
+
+        if (Current.Kind != PyTokKind.Ident || Current.Text is not ("traits" or "keywords")) return false;
+        string head = TakeIdent();
+        Expect(PyTokKind.Colon, head + " 后缺少冒号");
+        if (Match(PyTokKind.LBracket))
+        {
+            var nameParts = new List<string>();
+            NumExpr parameter = null;
+            void AddEntry()
+            {
+                if (nameParts.Count == 0) return;
+                string name = string.Join(" ", nameParts);
+                if (head == "traits") traits.Add(_schema.Trait(name));
+                else if (parameter == null) keywords.Add(ReadKeyword(name));
+                else abilities.Add(new AbilityDef
+                {
+                    Trigger = new TriggerSpec { Event = CoreEvent.PassiveAura },
+                    Condition = BoolExpr.True,
+                    Body = new EffectNode[]
+                    {
+                        new ModifyKeywordNode { Target = TargetSpec.Self, Op = KeywordOp.Grant,
+                            Keyword = ReadKeyword(name), Value = parameter },
+                    },
+                });
+                nameParts.Clear();
+                parameter = null;
+            }
+
+            while (!IsAtEnd && Current.Kind is not (PyTokKind.RBracket or PyTokKind.Newline or PyTokKind.Dedent))
+            {
+                if (Match(PyTokKind.Comma)) { AddEntry(); continue; }
+                if (head == "keywords" && Match(PyTokKind.LParen))
+                {
+                    parameter = ParseNumExpr();
+                    Expect(PyTokKind.RParen, "keyword param missing )");
+                }
+                else if (Current.Kind is PyTokKind.Ident or PyTokKind.Number) nameParts.Add(TakeIdent());
+                else Advance();
+            }
+            AddEntry();
+            Expect(PyTokKind.RBracket, head + " 缺少右方括号");
+        }
+        SkipNewlines();
+        return true;
     }
 
 
@@ -585,15 +680,44 @@ public sealed class AstCanonicalParser
         return new AndExpr(all);
     }
 
-    private AbilityDef ParseAbility()
+    private AbilityDef ParseAbility(bool grantedToCounter = false)
     {
         var trig = ParseTriggerHeader(out var costs, out var cond);
         Expect(PyTokKind.Colon, "能力头末尾缺少冒号");
         SkipNewlines();
         var body = ParseIndentedBlock();
+        if (trig == null) return null;
+        if (trig.Event == CoreEvent.PassiveAura)
+        {
+            ValidateAuraNodes(body, trig, grantedToCounter);
+        }
+        else if (body.Any(n => n is DuplicateHandAdditionsNode))
+            Error("duplicate_hand_additions 必须放在常驻光环中");
         // 打印时把与代价重复的条件省略了，这里必须补回。
         var finalCond = RestoreConditionFromCosts(cond, costs);
         return new AbilityDef { Trigger = trig, Costs = costs, Condition = finalCond ?? BoolExpr.True, Body = body };
+    }
+
+    private void ValidateAuraNodes(IReadOnlyList<EffectNode> nodes, TriggerSpec trig, bool grantedToCounter)
+    {
+        if (nodes == null) return;
+        foreach (var node in nodes)
+        {
+            if (node is ConditionalNode cn)
+            {
+                ValidateAuraNodes(cn.Then, trig, grantedToCounter);
+                ValidateAuraNodes(cn.Else, trig, grantedToCounter);
+                continue;
+            }
+            if (grantedToCounter && node is ModifyCounterNode) continue;
+            if (trig.ActiveZone == ActiveZoneScope.Hand && ModifyCostNode.IsHandCostRule(node)) continue;
+            if (trig.ActiveZone == ActiveZoneScope.Board && node is GrantAbilityNode
+                { Duration: DurationKind.Permanent, Granted.Trigger: { Event: not CoreEvent.PassiveAura } }) continue;
+            if (node is ModifyKeywordNode { Op: KeywordOp.Grant }
+                or ModifyStatsNode { Op: StatModOp.Add } or DamageModifierNode { Charges: 0 } or DuplicateHandAdditionsNode
+                or ModifyCounterNode { Op: CounterOp.Set, Delta.Op: NumOp.Const }) continue;
+            Error("常驻光环不能执行该动作：" + node.GetType().Name);
+        }
     }
 
     private TriggerSpec ParseTriggerHeader(out List<CostSpec> costs, out BoolExpr cond)
@@ -603,6 +727,7 @@ public sealed class AstCanonicalParser
         string word = TakeIdent();
         var t = new TriggerSpec();
         bool manual = false;
+        bool valid = true;
 
         switch (word)
         {
@@ -623,15 +748,34 @@ public sealed class AstCanonicalParser
             case "on_leave": t = new TriggerSpec { Event = CoreEvent.OnLeaveField }; break;
             case "on_summon": t = new TriggerSpec { Event = CoreEvent.OnSummon }; break;
             case "on_draw": t = new TriggerSpec { Event = CoreEvent.OnDraw }; break;
+            case "on_add_to_hand": case "on_addtohand": t = new TriggerSpec { Event = CoreEvent.OnAddToHand }; break;
+            case "on_return_to_hand": case "on_returntohand": t = new TriggerSpec { Event = CoreEvent.OnReturnToHand }; break;
             case "on_discard": t = new TriggerSpec { Event = CoreEvent.OnDiscard }; break;
+            case "on_discard_ability": t = new TriggerSpec { Event = CoreEvent.OnDiscardAbility }; break;
             case "on_damaged": t = new TriggerSpec { Event = CoreEvent.OnDamaged }; break;
             case "on_healed": t = new TriggerSpec { Event = CoreEvent.OnHealed }; break;
+            case "on_heal_group": t = new TriggerSpec { Event = CoreEvent.OnHealGroup }; break;
             case "on_banish": t = new TriggerSpec { Event = CoreEvent.OnBanish }; break;
             case "on_fuse": t = new TriggerSpec { Event = CoreEvent.OnFuse }; break;
+            case "on_fused_material": t = new TriggerSpec { Event = CoreEvent.OnFusedMaterial }; break;
             case "on_select_mode": t = new TriggerSpec { Event = CoreEvent.OnSelectMode }; break;
             case "on_earth_rite": t = new TriggerSpec { Event = CoreEvent.OnEarthRite }; break;
+            case "on_burial_rite": t = new TriggerSpec { Event = CoreEvent.OnBurialRite }; break;
+            case "on_necromancy": t = new TriggerSpec { Event = CoreEvent.OnNecromancy }; break;
+            case "on_spend_pp": t = new TriggerSpec { Event = CoreEvent.OnSpendPp }; break;
+            case "on_spend_ep": t = new TriggerSpec { Event = CoreEvent.OnSpendEp }; break;
+            case "on_attacked": t = new TriggerSpec { Event = CoreEvent.OnAttacked }; break;
+            case "on_attack_destroy": t = new TriggerSpec { Event = CoreEvent.OnAttackDestroy }; break;
+            case "on_attack_damage": t = new TriggerSpec { Event = CoreEvent.OnAttackDamage }; break;
+            case "on_maneuver": t = new TriggerSpec { Event = CoreEvent.OnManeuver }; break;
+            case "on_dismount": t = new TriggerSpec { Event = CoreEvent.OnDismount }; break;
+            case "on_board_merge": t = new TriggerSpec { Event = CoreEvent.OnBoardMerge }; break;
             case "on_deck_out": t = new TriggerSpec { Event = CoreEvent.OnDeckOut }; break;
             case "on_countdown_expire": t = new TriggerSpec { Event = CoreEvent.OnCountdownExpire }; break;
+            case "on_countdown_change": t = new TriggerSpec { Event = CoreEvent.OnCountdownChange }; break;
+            case "on_add_to_deck": case "on_addtodeck": t = new TriggerSpec { Event = CoreEvent.OnAddToDeck }; break;
+            case "on_reanimate": t = new TriggerSpec { Event = CoreEvent.OnReanimate }; break;
+            case "on_resonance": t = new TriggerSpec { Event = CoreEvent.OnResonance }; break;
             case "on_counter_change": t = new TriggerSpec { Event = CoreEvent.OnCounterChange }; break;
             // 子卡段头：crest "Name" (...) / faith / accelerate / crystallize。
             // 它们不是能力，遇到时应把游标退回，由 ParseCard 的子卡循环处理。
@@ -639,8 +783,9 @@ public sealed class AstCanonicalParser
                 _pos--;
                 throw new SubDefException();
             default:
-                if (word.StartsWith("on")) t = new TriggerSpec { Event = EventOf(word.Substring(2)) };
-                else { Error("未知的触发头：" + word); t = new TriggerSpec { Event = CoreEvent.OnPlay }; }
+                if (word.StartsWith("on", StringComparison.Ordinal) && EventOf(word) is { } parsed)
+                    t = new TriggerSpec { Event = parsed };
+                else { Error("未知的触发头：" + word); valid = false; }
                 break;
         }
 
@@ -656,7 +801,14 @@ public sealed class AstCanonicalParser
             string w = Current.Text;
             // 打印器写的是 or=OnFuse，等号必须消费掉，否则游标停在 '=' 上
             // 直接撞上 Expect(Colon)（206 文档 E5）。
-            if (w == "or") { Advance(); Match(PyTokKind.Assign); secondary = EventOf(TakeIdent()); secondarySet = true; continue; }
+            if (w == "or")
+            {
+                Advance(); Match(PyTokKind.Assign);
+                var name = TakeIdent();
+                if (EventOf(name) is { } parsedOther) { secondary = parsedOther; secondarySet = true; }
+                else { Error("未知的并列触发头：" + name); valid = false; }
+                continue;
+            }
             if (w == "zone") { Advance(); Match(PyTokKind.Assign); zoneV = ZoneOf(TakeIdent()); zoneSet = true; continue; }
             if (w == "turn") { Advance(); Match(PyTokKind.Assign); turnV = TurnOf(TakeIdent()); turnSet = true; continue; }
             if (w == "max") { Advance(); Match(PyTokKind.Assign); maxTrig = TakeNumber(); continue; }
@@ -691,6 +843,13 @@ public sealed class AstCanonicalParser
                 if (Current.Kind == PyTokKind.Ident)
                 {
                     string label = TakeIdent();
+                    if (label == "dur")
+                    {
+                        if (Match(PyTokKind.Assign)) TakeIdent();
+                        Error("能力头不能声明 dur；请在授予能力或限时动作上填写持续时间");
+                        Match(PyTokKind.Comma);
+                        continue;
+                    }
                     var amount = (NumExpr)NumExpr.Const(1);
                     if (Match(PyTokKind.LParen)) { amount = ParseNumExpr(); Expect(PyTokKind.RParen, "代价参数缺少右括号"); }
                     costs.Add(BuildCost(label, amount));
@@ -706,7 +865,7 @@ public sealed class AstCanonicalParser
             Advance();
             cond = ParseBoolExpr();
         }
-        return t;
+        return valid ? t : null;
     }
 
     private CostSpec BuildCost(string label, NumExpr amount)
@@ -788,6 +947,7 @@ public sealed class AstCanonicalParser
             case "return_to_deck": return new MoveZoneNode { Target = ParseTarget(), ToZone = ZoneRef.Deck, OutSlot = TryOutSlot(TargetSpec.SlotCreated) };
             case "invoke_self": return new MoveZoneNode { Target = TargetSpec.Self, ToZone = ZoneRef.Board, OutSlot = TryOutSlot(TargetSpec.SlotCreated) };
             case "draw": return ParseDraw();
+            case "draw_to": return ParseDrawTo();
             case "tutor": return new MoveZoneNode { Target = ParseTarget(ZoneRef.Deck), ToZone = ZoneRef.Hand, OutSlot = TryOutSlot(TargetSpec.SlotCreated) };
             case "move": return ParseRawMove();
             case "reanimate": return ParseReanimate();
@@ -814,10 +974,26 @@ public sealed class AstCanonicalParser
             case "deal": return ParseDeal();
             case "restore": return ParseRestore(false);
             case "fully_restore": return ParseRestore(true);
+            case "adjust_life": return ParseAdjustLife();
+            case "adjust_max_life":
+            {
+                var tgt = ParseTarget();
+                MatchIdent("by");
+                var amt = ParseNumExpr();
+                return new ModifyStatsNode { Target = tgt, Op = StatModOp.Add, Life = amt, MaxLifeOnly = true };
+            }
+            case "reset_attack": return new ResetAttackNode { Target = ParseTarget() };
+            case "spend_necromancy":
+                return new ModifyCounterNode { Counter = _schema.Counter("shadow"), Op = CounterOp.SpendNecromancy, Delta = ParseNumExpr() };
+            case "pay_pp":
+                return new ModifyCounterNode { Counter = _schema.Counter("pp"), Op = CounterOp.SpendPlayPoints, Delta = ParseNumExpr() };
+            case "pay_ep":
+                return new ModifyCounterNode { Counter = _schema.Counter("ep"), Op = CounterOp.SpendEvolutionPoints, Delta = ParseNumExpr() };
             case "buff": return ParseStats(StatModOp.Add);
             // debuff 与 buff 是同一个节点（Op=Add），只是人类更愿意用前者表达减益。
             case "debuff": return ParseStats(StatModOp.Add);
             case "set_stats": return ParseStats(StatModOp.Set);
+            case "multiply_stats": return ParseStats(StatModOp.Multiply);
             case "swap_stats": return ParseSwapStats();
             case "grant_keyword": return ParseGrantKeyword();
             case "remove_keyword": return ParseRemoveKeyword();
@@ -850,8 +1026,58 @@ public sealed class AstCanonicalParser
             case "super_evolve": return new EvolveNode { Target = ParseTarget(), IsSuperEvolve = true };
             case "transform": return ParseTransform();
             case "invoke_ability": return ParseInvoke();
+            case "trigger_last_words": return new InvokeAbilityNode { Event = CoreEvent.OnDestroy, Target = ParseTarget() };
             case "damage_modifier": return ParseDamageModifier();
             case "reveal": return new RevealCardNode { Target = ParseTarget() };
+            case "extra_turn":
+            {
+                var count = ParseNumExpr();
+                return new GrantExtraTurnNode { Owner = ParseSingleOwner(verb), Count = count };
+            }
+            case "win_match": return new WinMatchNode { Owner = ParseSingleOwner(verb) };
+            case "lose_this_ability": return new LoseThisAbilityNode();
+            case "burial_rite": return new BurialRiteNode { Count = ParseNumExpr(), OutSlot = TryOutSlot(TargetSpec.SlotSelected) };
+            case "duplicate_hand_additions":
+            {
+                int cardId = ParseCardRef(out var name);
+                if (cardId <= 0) Error("duplicate_hand_additions 必须指定卡牌");
+                return new DuplicateHandAdditionsNode { CardId = cardId, CardName = name, Owner = ParseSingleOwner(verb) };
+            }
+            case "copy_abilities":
+            case "steal_last_words":
+            {
+                bool steal = verb == "steal_last_words";
+                var moment = CoreEvent.OnDestroy;
+                if (!steal && (!Enum.TryParse(TakeIdent(), true, out moment) || !Enum.IsDefined(moment)
+                    || moment is CoreEvent.PassiveAura)) Error("copy_abilities 必须指定有效的触发事件");
+                EatIdent("from");
+                return new CopyTriggeredAbilitiesNode { Donor = ParseTarget(), Event = moment, Steal = steal };
+            }
+            case "grant_trait":
+            case "replace_trait":
+            case "affiliation":
+                return ParseAffiliation(verb);
+            case "mount_pilot":
+            {
+                var pilot = ParseTarget();
+                return new MountPilotNode { Pilot = pilot, PreserveState = MatchIdent("preserve") };
+            }
+            case "merge_board":
+            {
+                bool selectedMaterials = MatchIdent("materials");
+                var partner = ParseTarget();
+                EatIdent("into");
+                int cardId = ParseCardRef(out var name);
+                var removal = MergeRemoval.Banish;
+                if (MatchIdent("consume"))
+                {
+                    Expect(PyTokKind.Assign, "merge_board 缺少 consume 的等号");
+                    if (!Enum.TryParse(TakeIdent(), true, out removal) || !Enum.IsDefined(removal))
+                        Error("merge_board 的 consume 必须是 Banish 或 Remove");
+                }
+                return new MergeBoardNode { Partner = partner, UseSelectedMaterials = selectedMaterials, ResultCardId = cardId, ResultCardName = name,
+                    Removal = removal, OutSlot = TryOutSlot(TargetSpec.SlotCreated) };
+            }
             case "replace_deck":
             {
                 string dn = Current.Kind == PyTokKind.String ? TakeString() : TakeIdent();
@@ -897,8 +1123,12 @@ public sealed class AstCanonicalParser
         or "super_evolve" or "on_super_evolve" or "strike" or "clash" or "engage" or "aura"
         or "turn_start" or "turn_end" or "on_enter" or "on_leave" or "on_summon" or "on_draw"
         or "on_discard" or "on_damaged" or "on_healed" or "on_banish" or "on_fuse"
-        or "on_select_mode" or "on_earth_rite" or "on_deck_out" or "on_countdown_expire"
-        or "on_counter_change" or "on_spellboost";
+        or "on_select_mode" or "on_earth_rite" or "on_burial_rite" or "on_necromancy" or "on_spend_pp" or "on_spend_ep" or "on_maneuver" or "on_dismount" or "on_board_merge"
+        or "on_deck_out" or "on_countdown_expire" or "on_countdown_change"
+        or "on_add_to_deck" or "on_reanimate" or "on_resonance"
+        or "on_attacked" or "on_attack_destroy" or "on_attack_damage" or "on_after_attack" or "on_keyword_modified" or "on_discard_ability"
+        or "on_accelerate" or "on_crystallize" or "on_enhance" or "on_deck_to_hand"
+        or "on_counter_change" or "on_spellboost" or "on_stats_modified" or "on_buff";
 
     /// <summary>
     /// 给单个节点套上 @if 条件。
@@ -927,8 +1157,8 @@ public sealed class AstCanonicalParser
     {
         // draw 的数量可能是表达式（draw ctr:combo）而不只是数字。
         NumExpr count = NumExpr.Const(1);
-        if (Current.Kind == PyTokKind.Number || Current.Kind == PyTokKind.Minus
-            || (Current.Kind == PyTokKind.Ident && (Current.Text == "ctr" || Current.Text == "count" || Current.Text == "prop")))
+        if (Current.Kind is PyTokKind.Number or PyTokKind.Minus or PyTokKind.Plus or PyTokKind.LParen
+            || Current.Kind == PyTokKind.Ident)
             count = ParseNumExpr();
         var owner = ZoneScope.Self;
         if (Current.Kind == PyTokKind.LBracket)
@@ -937,6 +1167,37 @@ public sealed class AstCanonicalParser
             if (MatchIdent("owner")) { Match(PyTokKind.Assign); owner = OwnerOf(TakeIdent()); }
             Expect(PyTokKind.RBracket, "draw 属性缺少右方括号");
         }
+        return new MoveZoneNode
+        {
+            Target = new TargetSpec { SourceKind = TargetSourceKind.Zone, Owner = owner, Zone = ZoneRef.Deck, Mode = SelectMode.First, Count = count },
+            ToZone = ZoneRef.Hand,
+            OutSlot = TryOutSlot(TargetSpec.SlotCreated),
+        };
+    }
+
+    private MoveZoneNode ParseDrawTo()
+    {
+        var targetHand = ParseNumExpr();
+        var owner = ZoneScope.Self;
+        if (Current.Kind == PyTokKind.LBracket)
+        {
+            Advance();
+            if (MatchIdent("owner")) { Match(PyTokKind.Assign); owner = OwnerOf(TakeIdent()); }
+            Expect(PyTokKind.RBracket, "draw_to 属性缺少右方括号");
+        }
+        var handCount = NumExpr.CountOf(new TargetSpec
+        {
+            SourceKind = TargetSourceKind.Zone,
+            Owner = owner,
+            Zone = ZoneRef.Hand,
+            Mode = SelectMode.All,
+        });
+        var count = new NumExpr
+        {
+            Op = NumOp.Arith,
+            Arith = ArithOp.Sub,
+            Args = new[] { targetHand, handCount },
+        };
         return new MoveZoneNode
         {
             Target = new TargetSpec { SourceKind = TargetSourceKind.Zone, Owner = owner, Zone = ZoneRef.Deck, Mode = SelectMode.First, Count = count },
@@ -960,17 +1221,24 @@ public sealed class AstCanonicalParser
         Expect(PyTokKind.LParen, "reanimate 后缺少左括号");
         var cap = ParseNumExpr();
         Expect(PyTokKind.RParen, "reanimate 参数缺少右括号");
-        var node = Diy.ReanimateHelper.Build(cap);
-        // 打印器会在 reanimate(n) 之后打 +departed，必须消费掉。
-        bool dep = false;
-        if (Current.Kind == PyTokKind.Plus && PeekText(1) == "departed") { Advance(); Advance(); dep = true; }
-        return new SpawnCardNode
+        if (Current.Kind == PyTokKind.Plus && PeekText(1) == "departed") { Advance(); Advance(); }
+        var owner = ZoneScope.Self;
+        if (Match(PyTokKind.LBracket))
         {
-            SourceKind = node.SourceKind, CopyFrom = node.CopyFrom, ToZone = node.ToZone,
-            ToOwner = node.ToOwner, Count = node.Count,
-            AddDepartedTrait = node.AddDepartedTrait || dep,
-            OutSlot = TryOutSlot(TargetSpec.SlotCreated),
-        };
+            if (!MatchIdent("owner")) Error("亡者召还选项只接受 owner");
+            Expect(PyTokKind.Assign, "owner 后缺少等号");
+            owner = OwnerOf(TakeIdent());
+            if (owner == ZoneScope.Any) Error("亡者召还只能指定一方");
+            Expect(PyTokKind.RBracket, "亡者召还归属缺少右括号");
+        }
+        BoolExpr filter = null;
+        if (MatchIdent("where"))
+        {
+            _whereDepth++;
+            try { filter = ParseBoolExpr(); }
+            finally { _whereDepth--; }
+        }
+        return Diy.ReanimateHelper.Build(cap, owner, filter, TryOutSlot(TargetSpec.SlotCreated));
     }
 
 
@@ -1027,12 +1295,12 @@ public sealed class AstCanonicalParser
     }
 
     /// <summary>解析 grant_ability / grant_counter_ability 的子能力块（含触发头）。</summary>
-    private AbilityDef ParseGrantedAbility()
+    private AbilityDef ParseGrantedAbility(bool grantedToCounter = false)
     {
         Expect(PyTokKind.Indent, "grant 块缺少缩进");
         SkipNewlines();
         AbilityDef granted = null;
-        if (!MatchIdent("pass")) granted = ParseAbility();
+        if (!MatchIdent("pass")) granted = ParseAbility(grantedToCounter);
         SkipNewlines();
         if (Current.Kind == PyTokKind.Dedent) Advance();
         return granted ?? new AbilityDef { Trigger = new TriggerSpec { Event = CoreEvent.PassiveAura }, Condition = BoolExpr.True };
@@ -1061,7 +1329,15 @@ public sealed class AstCanonicalParser
         }
 
         int offer = 3;
-        if (Current.Kind == PyTokKind.Ident && Current.Text == "offer") { Advance(); Match(PyTokKind.Assign); offer = TakeNumber(); }
+        NumExpr offerExpr = null;
+        if (Current.Kind == PyTokKind.Ident && Current.Text == "offer")
+        {
+            Advance();
+            Match(PyTokKind.Assign);
+            var parsedOffer = ParseNumExpr();
+            if (parsedOffer is { Op: NumOp.Const }) offer = parsedOffer.Value;
+            else offerExpr = parsedOffer;
+        }
         var toZone = ZoneRef.Hand;
         if (Current.Kind == PyTokKind.Ident && Current.Text == "to") { Advance(); Match(PyTokKind.Assign); toZone = ZoneRefOf(TakeIdent()); }
 
@@ -1077,7 +1353,7 @@ public sealed class AstCanonicalParser
 
         return new SpawnCardNode
         {
-            SourceKind = CardSourceKind.PoolQuery, CopyFrom = from, OfferCount = offer,
+            SourceKind = CardSourceKind.PoolQuery, CopyFrom = from, OfferCount = offer, OfferCountExpr = offerExpr,
             Count = count, ToZone = toZone, OutSlot = TryOutSlot(TargetSpec.SlotCreated),
         };
     }
@@ -1221,7 +1497,7 @@ public sealed class AstCanonicalParser
 
     private ModifyCounterNode ParseRawCounter()
     {
-        string name = TakeIdent();
+        var counter = CounterSymbol(TakeIdent(), write: true);
 
         // 实体级形态：counter <name> on <target> [by <n>]
         // 它没有 op 词，on 直接跟在名字后面 —— 必须先于 op 判定检查。
@@ -1236,7 +1512,7 @@ public sealed class AstCanonicalParser
             else if (Current.Kind == PyTokKind.Ident && Current.Text == "fill") { Advance(); opE = CounterOp.Fill; }
             else if (Current.Kind == PyTokKind.Ident && Current.Text == "by") Advance();
             var d = ParseNumExpr();
-            return new ModifyCounterNode { Counter = _schema.Counter(name), Op = opE, Delta = d, Target = tgt };
+            return new ModifyCounterNode { Counter = counter, Op = opE, Delta = d, Target = tgt };
         }
 
         // 主战者级：Add -> "by" / Set -> "=" / Fill -> "fill"
@@ -1254,7 +1530,7 @@ public sealed class AstCanonicalParser
             if (MatchIdent("owner")) { Match(PyTokKind.Assign); owner = OwnerOf(TakeIdent()); }
             Expect(PyTokKind.RBracket, "counter 属性缺少右方括号");
         }
-        return new ModifyCounterNode { Counter = _schema.Counter(name), Op = op, Delta = delta, Owner = owner };
+        return new ModifyCounterNode { Counter = counter, Op = op, Delta = delta, Owner = owner };
     }
 
     private SelectTargetNode ParseSelectNode()
@@ -1276,7 +1552,23 @@ public sealed class AstCanonicalParser
 
     private DealDamageNode ParseDeal()
     {
-        var amount = ParseNumExpr();
+        NumExpr amount = null;
+        List<int> ordered = null;
+        if (Match(PyTokKind.LBracket))
+        {
+            ordered = new List<int>();
+            do
+            {
+                if (Current.Kind != PyTokKind.Number)
+                {
+                    Error("顺序伤害需要非负整数");
+                    break;
+                }
+                ordered.Add(TakeNumber());
+            } while (Match(PyTokKind.Comma));
+            Expect(PyTokKind.RBracket, "顺序伤害缺少右方括号");
+        }
+        else amount = ParseNumExpr();
         EatIdent("damage");
         EatIdent("to");
         var tgt = ParseTarget();
@@ -1287,7 +1579,64 @@ public sealed class AstCanonicalParser
             if (Current.Text == "combat") { Advance(); combat = true; continue; }
             break;
         }
-        return new DealDamageNode { Amount = amount, Target = tgt, IsSplit = split, IsAbility = !combat };
+        if (ordered != null && split) Error("顺序伤害不能与 split 同时使用");
+        return new DealDamageNode { Amount = amount, OrderedAmounts = ordered, Target = tgt, IsSplit = split, IsAbility = !combat };
+    }
+
+    private ChangeAffiliationNode ParseAffiliation(string verb)
+    {
+        var clan = SymbolId<ClanTag>.Invalid;
+        var trait = SymbolId<TraitTag>.Invalid;
+        var fromTrait = SymbolId<TraitTag>.Invalid;
+        bool replaceAll = false;
+        if (verb == "grant_trait")
+        {
+            trait = ReadAffiliationTrait();
+            if (!MatchIdent("to")) Error("grant_trait 缺少 to");
+        }
+        else if (verb == "replace_trait")
+        {
+            fromTrait = ReadAffiliationTrait();
+            if (!MatchIdent("with")) Error("replace_trait 缺少 with");
+            trait = ReadAffiliationTrait();
+            if (!MatchIdent("on")) Error("replace_trait 缺少 on");
+        }
+        else
+        {
+            while (!IsAtEnd)
+            {
+                if (MatchIdent("clan"))
+                {
+                    Expect(PyTokKind.Assign, "clan 缺少等号");
+                    clan = _schema.Clan(Current.Kind == PyTokKind.String ? TakeString() : TakeIdent());
+                }
+                else if (MatchIdent("trait"))
+                {
+                    Expect(PyTokKind.Assign, "trait 缺少等号");
+                    trait = ReadAffiliationTrait();
+                }
+                else if (MatchIdent("from_trait"))
+                {
+                    Expect(PyTokKind.Assign, "from_trait 缺少等号");
+                    fromTrait = ReadAffiliationTrait();
+                }
+                else if (MatchIdent("replace_traits")) replaceAll = true;
+                else break;
+            }
+            if (!clan.IsValid && !trait.IsValid && !replaceAll) Error("affiliation 必须指定职业或兵种变化");
+            if (fromTrait.IsValid && (replaceAll || !trait.IsValid)) Error("替换指定兵种时须提供新兵种");
+            EatIdent("on");
+        }
+        return new ChangeAffiliationNode { Target = ParseTarget(), Clan = clan, Trait = trait,
+            FromTrait = fromTrait, ReplaceTraits = replaceAll };
+    }
+
+    private SymbolId<TraitTag> ReadAffiliationTrait()
+    {
+        var name = Current.Kind == PyTokKind.String ? TakeString() : TakeIdent();
+        var trait = _schema.Trait(name);
+        if (!trait.IsValid) Error("缺少兵种名称");
+        return trait;
     }
 
     private RestoreLifeNode ParseRestore(bool full)
@@ -1304,14 +1653,52 @@ public sealed class AstCanonicalParser
         return new RestoreLifeNode { Amount = amount, Target = tgt };
     }
 
+    private AdjustLifeNode ParseAdjustLife()
+    {
+        var target = ParseTarget();
+        EatIdent("to");
+        return new AdjustLifeNode { Target = target, Value = ParseNumExpr() };
+    }
+
     private ModifyStatsNode ParseStats(StatModOp op)
     {
-        var tgt = ParseTarget();
+        // 兼容旧的 `where ... == N +A/+B`。新输出用 by 分隔。
+        int previous = _statValueStart;
+        _statValueStart = op == StatModOp.Add ? FindLegacyBuffValueStart() : -1;
+        TargetSpec tgt;
+        try { tgt = ParseTarget(); }
+        finally { _statValueStart = previous; }
         if (op == StatModOp.Set) EatIdent("to");
+        if (op == StatModOp.Multiply) EatIdent("by");
+        if (op == StatModOp.Add) MatchIdent("by");
         var atk = ParseStatPart();
         Match(PyTokKind.Slash);
         var life = ParseStatPart();
         return new ModifyStatsNode { Target = tgt, Op = op, Attack = atk, Life = life, Duration = TryDur() };
+    }
+
+    private int _statValueStart = -1;
+
+    private int FindLegacyBuffValueStart()
+    {
+        int depth = 0, sign = -1;
+        bool inWhere = false;
+        for (int i = _pos; i + 1 < _tokens.Count; i++)
+        {
+            var token = _tokens[i];
+            if (token.Kind is PyTokKind.Newline or PyTokKind.Dedent or PyTokKind.Eof) break;
+            if (token.Kind == PyTokKind.LParen) { depth++; continue; }
+            if (token.Kind == PyTokKind.RParen) { depth--; continue; }
+            if (depth != 0) continue;
+            if (token.Kind == PyTokKind.Ident && token.Text == "by") return -1;
+            if (token.Kind == PyTokKind.Ident && token.Text == "where") inWhere = true;
+            if (!inWhere) continue;
+            if (token.Kind is PyTokKind.Plus or PyTokKind.Minus) sign = i;
+            if (token.Kind == PyTokKind.Slash && sign >= 0
+                && _tokens[i + 1].Kind is PyTokKind.Plus or PyTokKind.Minus or PyTokKind.Underscore)
+                return _tokens[i - 1].Text == "_" ? -1 : sign;
+        }
+        return -1;
     }
 
     private NumExpr ParseStatPart()
@@ -1344,7 +1731,18 @@ public sealed class AstCanonicalParser
         if (Match(PyTokKind.LParen)) { val = ParseNumExpr(); Expect(PyTokKind.RParen, "关键词参数缺少右括号"); }
         EatIdent("to");
         var tgt = ParseTarget();
-        return new ModifyKeywordNode { Target = tgt, Op = KeywordOp.Grant, Keyword = _schema.Keyword(kw), Value = val, Duration = TryDur() };
+        return new ModifyKeywordNode { Target = tgt, Op = KeywordOp.Grant, Keyword = ReadKeyword(kw), Value = val, Duration = TryDur() };
+    }
+
+    private SymbolId<KeywordTag> ReadKeyword(string name)
+    {
+        var keyword = _schema.Keyword(name);
+        if (keyword.IsValid && !GameSchema.BuiltinKeywords.Contains(keyword.Name, StringComparer.OrdinalIgnoreCase))
+        {
+            string message = $"关键词「{name}」没有内置规则，可作为自定义标记使用";
+            if (!Warnings.Contains(message)) Warnings.Add(message);
+        }
+        return keyword;
     }
 
     private ModifyKeywordNode ParseRemoveKeyword()
@@ -1381,11 +1779,18 @@ public sealed class AstCanonicalParser
     {
         EatIdent("to");
         var tgt = ParseTarget();
-        var dur = TryDur();
+        var dur = TryDur(grantWindow: true);
+        string key = null;
+        if (MatchIdent("unique"))
+        {
+            Expect(PyTokKind.Assign, "unique 后缺少等号");
+            key = Current.Kind == PyTokKind.String ? TakeString() : TakeIdent();
+            if (string.IsNullOrWhiteSpace(key)) Error("unique 需要能力标识");
+        }
         Expect(PyTokKind.Colon, "grant_ability 后缺少冒号");
         SkipNewlines();
         var granted = ParseGrantedAbility();
-        return new GrantAbilityNode { Target = tgt, Granted = granted, Duration = dur };
+        return new GrantAbilityNode { Target = tgt, Granted = granted, Duration = dur, UniqueKey = key };
     }
 
     private GrantCounterAbilityNode ParseGrantCounterAbility()
@@ -1396,7 +1801,7 @@ public sealed class AstCanonicalParser
         if (Current.Kind == PyTokKind.Ident && Current.Text == "owner") { Advance(); Match(PyTokKind.Assign); owner = OwnerOf(TakeIdent()); }
         Expect(PyTokKind.Colon, "grant_counter_ability 后缺少冒号");
         SkipNewlines();
-        var granted = ParseGrantedAbility();
+        var granted = ParseGrantedAbility(grantedToCounter: true);
         return new GrantCounterAbilityNode { Counter = _schema.Counter(counter), Owner = owner, Granted = granted };
     }
 
@@ -1412,6 +1817,8 @@ public sealed class AstCanonicalParser
     {
         // 语法是 pay faith(5): —— 计数器名在前，数字在括号里。
         string counterName = TakeIdent();
+        if (counterName == "necromancy") counterName = "shadow";
+        if (counterName == "earth_rite") counterName = "earth_sigil";
         Expect(PyTokKind.LParen, "pay 计数器后缺少左括号");
         var amountExpr = ParseNumExpr();
         Expect(PyTokKind.RParen, "pay 参数后缺少右括号");
@@ -1420,19 +1827,29 @@ public sealed class AstCanonicalParser
 
         var body = ParseIndentedBlock();
 
+        var counter = CounterSymbol(counterName);
         var cond = new CompareExpr
         {
-            Left = NumExpr.Ctr(_schema.Counter(counterName)),
+            Left = NumExpr.Ctr(counter),
             Op = CompareOp.Ge,
             Right = amountExpr,
+        };
+        var op = counterName switch
+        {
+            "shadow" => CounterOp.SpendNecromancy,
+            "pp" => CounterOp.SpendPlayPoints,
+            "ep" => CounterOp.SpendEvolutionPoints,
+            "earth_sigil" => CounterOp.SpendEarthRite,
+            _ => CounterOp.Add,
         };
         var then = new List<EffectNode>
         {
             new ModifyCounterNode
             {
-                Counter = _schema.Counter(counterName),
-                Op = CounterOp.Add,
-                Delta = amountExpr is NumExpr { Op: NumOp.Const } ac ? NumExpr.Const(-ac.Value) : NumExpr.Sub(NumExpr.Const(0), amountExpr),
+                Counter = counter,
+                Op = op,
+                Delta = op != CounterOp.Add ? amountExpr
+                    : amountExpr is NumExpr { Op: NumOp.Const } ac ? NumExpr.Const(-ac.Value) : NumExpr.Sub(NumExpr.Const(0), amountExpr),
                 Owner = ZoneScope.Self,
             },
         };
@@ -1544,7 +1961,10 @@ public sealed class AstCanonicalParser
     {
         string ev = TakeIdent();
         EatIdent("on");
-        return new InvokeAbilityNode { Target = ParseTarget(), Event = EventOf(ev) };
+        if (EventOf(ev) is { } kind) return new InvokeAbilityNode { Target = ParseTarget(), Event = kind };
+        Error("未知的引用能力事件：" + ev);
+        ParseTarget();
+        return null;
     }
 
     private DamageModifierNode ParseDamageModifier()
@@ -1555,18 +1975,33 @@ public sealed class AstCanonicalParser
                  : kw == "DealtCap" ? DamageAuraKind.DealtCap
                  : DamageAuraKind.TakenDelta;
         NumExpr amount = NumExpr.Const(0);
+        NumExpr maxIncoming = null;
+        int charges = 0;
         var mask = DamageSourceMask.All;
         bool reduce = true;
         while (Current.Kind == PyTokKind.Ident)
         {
             if (Current.Text == "amount") { Advance(); Match(PyTokKind.Assign); amount = ParseNumExpr(); continue; }
+            if (Current.Text == "max_incoming") { Advance(); Match(PyTokKind.Assign); maxIncoming = ParseNumExpr(); continue; }
+            if (Current.Text == "charges")
+            {
+                Advance();
+                Match(PyTokKind.Assign);
+                if (ParseNumExpr() is { Op: NumOp.Const } value) charges = value.Value;
+                else Error("charges 必须为常量整数");
+                continue;
+            }
             if (Current.Text == "mask") { Advance(); Match(PyTokKind.Assign); mask = ParseMask(TakeIdent()); continue; }
             if (Current.Text == "reduce") { Advance(); reduce = true; continue; }
             if (Current.Text == "increase") { Advance(); reduce = false; continue; }
             break;
         }
+        if ((maxIncoming != null || charges != 0) && kind is not (DamageAuraKind.TakenCap or DamageAuraKind.TakenDelta))
+            Error("max_incoming 与 charges 仅适用于受到伤害的修正");
+        if (charges < 0) Error("charges 必须为非负整数");
         EatIdent("on");
-        return new DamageModifierNode { Kind = kind, Amount = amount, SourceMask = mask, IsReduction = reduce, Target = ParseTarget(), Duration = TryDur() };
+        return new DamageModifierNode { Kind = kind, Amount = amount, MaxIncoming = maxIncoming, Charges = charges,
+            SourceMask = mask, IsReduction = reduce, Target = ParseTarget(), Duration = TryDur() };
     }
     // ---------------------------------------------------------------- 目标 / 数值 / 布尔
 
@@ -1655,12 +2090,17 @@ public sealed class AstCanonicalParser
             if (Match(PyTokKind.Lt))
             {
                 string kStr = TakeIdent().ToLowerInvariant();
-                var k = kStr == "spell" ? CardKind.Spell : kStr == "amulet" ? CardKind.Amulet : CardKind.Follower;
                 if (Match(PyTokKind.Gt)) { }
-                // <Kind> 写在 where 外面，但它过滤的是**目标池里的候选卡**，
-                // 主语必须是 $item —— 用 DefaultSubject（_whereDepth==0 时是 $self）
-                // 会让纹章/护符拿「自己是不是随从」去判卡种，100% 判 false（纹章全失明）。
-                spec = spec.WithWhere(new HasKindExpr { Kind = k, Of = TargetSpec.Item });
+                // <Card> / <Any> 表示不限定卡种（随从 + 法术 + 护符全部匹配），
+                // 不能落进 default 变成 Follower —— 否则 self:hand<Card> 会把所有法术与护符全部滤掉。
+                if (kStr != "card" && kStr != "any")
+                {
+                    var k = kStr == "spell" ? CardKind.Spell : kStr == "amulet" ? CardKind.Amulet : CardKind.Follower;
+                    // <Kind> 写在 where 外面，但它过滤的是**目标池里的候选卡**，
+                    // 主语必须是 $item —— 用 DefaultSubject（_whereDepth==0 时是 $self）
+                    // 会让纹章/护符拿「自己是不是随从」去判卡种，100% 判 false（纹章全失明）。
+                    spec = spec.WithWhere(new HasKindExpr { Kind = k, Of = TargetSpec.Item });
+                }
             }
         }
         else return defaultZone.HasValue ? TargetSpec.InZone(defaultZone.Value, ZoneScope.Self) : null;
@@ -1706,8 +2146,8 @@ public sealed class AstCanonicalParser
                     Advance();
                     if (MatchIdent("desc")) desc = true;
                 }
-                var skv = sk == "Attack" ? SortKey.Attack : sk == "Life" ? SortKey.Life
-                        : sk == "Cost" ? SortKey.Cost : sk == "BaseCost" ? SortKey.BaseCost : SortKey.None;
+                if (!Enum.TryParse<SortKey>(sk, true, out var skv) || !Enum.IsDefined(skv))
+                    Error("未知排序依据：" + sk);
                 spec = WithSort(spec, skv, desc);
                 continue;
             }
@@ -1856,7 +2296,7 @@ public sealed class AstCanonicalParser
     private NumExpr ParseNumExpr(bool stopAtSlash = false)
     {
         var left = ParseNumTerm(stopAtSlash);
-        while (!IsAtEnd)
+        while (!IsAtEnd && _pos != _statValueStart)
         {
             if (Current.Kind != PyTokKind.Plus && Current.Kind != PyTokKind.Minus) break;
             // select 的 +append 后缀不是算术加号
@@ -1922,21 +2362,26 @@ public sealed class AstCanonicalParser
     {
         string head = TakeIdent();
 
-        // ctr:name[@self|@opp|@any]
+        if (head == "base_card_id") return NumExpr.Prop(StatKey.BaseCardId, DefaultSubject);
+        if (head == "event_amount") return new NumExpr { Op = NumOp.EventAmount };
+        if (head == "event_secondary_amount") return new NumExpr { Op = NumOp.EventSecondaryAmount };
+
+        // ctr:name[@self|@opp]
         if (head == "ctr" && Match(PyTokKind.Colon))
         {
-            string cname = TakeIdent();
+            var counter = CounterSymbol(TakeIdent());
             TargetSpec of = null;
             if (Match(PyTokKind.At))
             {
-                string ow = TakeIdent();
+                string ow = TakeIdent().ToLowerInvariant();
+                if (ow is not ("opp" or "opponent" or "self")) Error("计数器归属必须是 @self 或 @opp：" + ow);
                 of = new TargetSpec
                 {
-                    Owner = ow == "opp" ? ZoneScope.Opponent : ow == "self" ? ZoneScope.Self : ZoneScope.Any,
+                    Owner = ow is "opp" or "opponent" ? ZoneScope.Opponent : ZoneScope.Self,
                     Zone = ZoneRef.Leader,
                 };
             }
-            return new NumExpr { Op = NumOp.Counter, Counter = _schema.Counter(cname), Of = of };
+            return new NumExpr { Op = NumOp.Counter, Counter = counter, Of = of };
         }
 
         // prop:Stat[(Target)]
@@ -1950,22 +2395,43 @@ public sealed class AstCanonicalParser
             return new NumExpr { Op = NumOp.Property, Stat = StatOf(st), Of = of };
         }
 
-        // sum:Stat(Target)
-        if (head == "sum" && Match(PyTokKind.Colon))
+        // sum:Stat(Target) / maxof:Stat(Target) / minof:Stat(Target)
+        if (head is "maxof" or "minof" || (head == "sum" && Current.Kind == PyTokKind.Colon))
         {
-            string st = TakeIdent();
-            Expect(PyTokKind.LParen, "sum 缺少左括号");
+            if (head != "sum") MatchIdent("prop");
+            Expect(PyTokKind.Colon, head + " 缺少属性冒号");
+            var stat = StatOf(TakeIdent());
+            if (head != "sum" && stat == StatKey.None) Error(head + " 需要有效的目标属性");
+            Expect(PyTokKind.LParen, head + " 缺少左括号");
             var of = ParseTarget();
-            Expect(PyTokKind.RParen, "sum 缺少右括号");
-            return new NumExpr { Op = NumOp.Sum, Stat = StatOf(st), Of = of };
+            Expect(PyTokKind.RParen, head + " 缺少右括号");
+            return head == "sum" ? NumExpr.SumOf(of, stat) : NumExpr.ExtremeOf(of, stat, head == "maxof");
         }
 
-        // split:name#idx
+        // split:name#idx 或 split:name(份数)#idx
         if (head == "split" && Match(PyTokKind.Colon))
         {
             string cname = TakeIdent();
+            int parts = 3;
+            if (Match(PyTokKind.LParen))
+            {
+                parts = TakeNumber();
+                Expect(PyTokKind.RParen, "split 缺少右括号");
+            }
             int idx = Match(PyTokKind.Hash) ? TakeNumber() : 0;
-            return new NumExpr { Op = NumOp.SplitOf, Counter = _schema.Counter(cname), Value = idx };
+            if (parts is < 2 or > 16 || idx < 0 || idx >= parts) Error("split 份数必须为 2～16，索引从 0 开始且小于份数");
+            return NumExpr.SplitOf(_schema.Counter(cname), idx, parts: parts);
+        }
+
+        // distinct:Stat(Target)
+        if (head == "distinct" && Match(PyTokKind.Colon))
+        {
+            var stat = StatOf(TakeIdent());
+            if (stat == StatKey.None) Error("distinct 需要有效的目标属性");
+            Expect(PyTokKind.LParen, "distinct 缺少左括号");
+            var of = ParseTarget();
+            Expect(PyTokKind.RParen, "distinct 缺少右括号");
+            return new NumExpr { Op = NumOp.DistinctCount, Stat = stat, Of = of };
         }
 
         // count(...) / distinct(...) / maxgroup(...)
@@ -2016,7 +2482,10 @@ public sealed class AstCanonicalParser
         "baseattack" => StatKey.BaseAttack,
         "baselife" => StatKey.BaseLife,
         "basecost" => StatKey.BaseCost,
+        "entryorder" => StatKey.EntryOrder,
+        "basecardid" => StatKey.BaseCardId,
         "maxlife" => StatKey.MaxLife,
+        "lastlife" => StatKey.LastLife,
         // 计数
         "countdown" => StatKey.Countdown,
         "chantcount" => StatKey.ChantCount,
@@ -2027,6 +2496,7 @@ public sealed class AstCanonicalParser
         "handcount" => StatKey.HandCount,
         "deckcount" => StatKey.DeckCount,
         "boardcount" => StatKey.BoardCount,
+        "boardspace" => StatKey.BoardSpace,
         "cemeterycount" => StatKey.CemeteryCount,
         "banishedcount" => StatKey.BanishedCount,
         "playpoint" => StatKey.PlayPoint,
@@ -2070,11 +2540,13 @@ public sealed class AstCanonicalParser
         if (Current.Kind == PyTokKind.LParen)
         {
             // 括号可能是布尔分组 (A and B)，也可能是算术左操作数 ((a + b) >= 3)。
-            int save = _pos;
+            int save = _pos, errorCount = Errors.Count;
             Advance();
             var inner = ParseBoolExpr();
-            if (Match(PyTokKind.RParen) && !IsCompareOp(Current.Kind)) return inner;
+            if (Match(PyTokKind.RParen) && (_pos == _statValueStart || (!IsCompareOp(Current.Kind)
+                && Current.Kind is not (PyTokKind.Plus or PyTokKind.Minus or PyTokKind.Star or PyTokKind.Slash or PyTokKind.Percent)))) return inner;
             _pos = save;
+            if (Errors.Count > errorCount) Errors.RemoveRange(errorCount, Errors.Count - errorCount);
         }
         return ParseBoolAtom();
     }
@@ -2084,14 +2556,17 @@ public sealed class AstCanonicalParser
         || k == PyTokKind.Ge || k == PyTokKind.Le || k == PyTokKind.Gt || k == PyTokKind.Lt;
 
 
-    /// <summary>术语 -> 固定阈值计数器比较（与 TermForCompare 互为逆运算）。</summary>
-    private BoolExpr TermToCompare(string word)
+    /// <summary>游戏术语对应的状态或固定阈值条件。</summary>
+    private BoolExpr TermCondition(string word)
     {
         var k = (word ?? "").Replace("_", "").ToLowerInvariant();
         return k switch
         {
-            "overflow" => new CompareExpr { Left = NumExpr.Ctr(_schema.Counter("max_pp")), Op = CompareOp.Ge, Right = NumExpr.Const(7) },
-            "wrath" => new CompareExpr { Left = NumExpr.Ctr(_schema.Counter("wrath")), Op = CompareOp.Ge, Right = NumExpr.Const(7) },
+            "overflow" => new CompareExpr { Left = NumExpr.Ctr(_schema.Counter("max_pp")), Op = CompareOp.Ge, Right = NumExpr.Const(_schema.Rules.OverflowThreshold) },
+            "wrath" => new HasStateExpr { State = UnitState.Wrath, Of = TargetSpec.SelfLeader },
+            "avarice" => new HasStateExpr { State = UnitState.Avarice, Of = TargetSpec.SelfLeader },
+            "evolveunlocked" => new HasStateExpr { State = UnitState.EvolveUnlocked, Of = TargetSpec.SelfLeader },
+            "superevolveunlocked" => new HasStateExpr { State = UnitState.SuperEvolveUnlocked, Of = TargetSpec.SelfLeader },
             "skyboundart" => new CompareExpr { Left = NumExpr.Ctr(_schema.Counter("skybound_gauge")), Op = CompareOp.Ge, Right = NumExpr.Const(10) },
             "superskyboundart" => new CompareExpr { Left = NumExpr.Ctr(_schema.Counter("skybound_gauge")), Op = CompareOp.Ge, Right = NumExpr.Const(15) },
             _ => null,
@@ -2116,12 +2591,31 @@ public sealed class AstCanonicalParser
     {
         if (MatchIdent("true")) return BoolExpr.True;
         if (MatchIdent("false")) return BoolExpr.False;
+        if (MatchIdent("keyword_gained"))
+        {
+            Expect(PyTokKind.LParen, "keyword_gained 后缺少左括号");
+            var keyword = ReadKeyword(Current.Kind == PyTokKind.String ? TakeString() : TakeIdent());
+            Expect(PyTokKind.RParen, "keyword_gained 后缺少右括号");
+            return new GainedKeywordExpr { Keyword = keyword };
+        }
+        if (MatchIdent("union_burst"))
+        {
+            Expect(PyTokKind.LParen, "union_burst 后缺少左括号");
+            int threshold = TakeNumber();
+            Expect(PyTokKind.RParen, "union_burst 后缺少右括号");
+            if (threshold < 1)
+            {
+                Error("union_burst 的回合数必须为正整数");
+                return BoolExpr.False;
+            }
+            return new CompareExpr { Left = NumExpr.Ctr(_schema.Counter("union_burst_gauge")),
+                Op = CompareOp.Ge, Right = NumExpr.Const(threshold) };
+        }
 
-        // 游戏术语条件糖：overflow / wrath / skybound_art / super_skybound_art
-        // 与 TermForCompare 严格互为逆运算，只在固定阈值命中时生效。
+        // 游戏术语条件糖允许用短词表达赛制条件和主战者状态。
         if (Current.Kind == PyTokKind.Ident)
         {
-            var term = TermToCompare(Current.Text);
+            var term = TermCondition(Current.Text);
             if (term != null) { Advance(); return term; }
         }
 
@@ -2136,16 +2630,57 @@ public sealed class AstCanonicalParser
                 return new HasKindExpr { Kind = ck, Of = of };
             if (Enum.TryParse<UnitState>(what, true, out var us))
                 return new HasStateExpr { State = us, Of = of };
-            return new HasKindExpr { Kind = CardKind.Follower, Of = of };
+            Error("未知的卡种或状态：" + what);
+            return BoolExpr.False;
         }
 
         // has trait <Name> | has clan <C|$self> | has <Keyword>
         if (MatchIdent("has"))
         {
+            if (MatchIdent("accelerate"))
+                return new HasAccelerateExpr { Of = TryParseOfSuffix() };
+            if (MatchIdent("crystallize"))
+                return new HasStateExpr { State = UnitState.HasCrystallize, Of = TryParseOfSuffix() };
+            if (MatchIdent("fanfare"))
+                return new HasFanfareExpr { Of = TryParseOfSuffix() };
+            if (MatchIdent("necromancy"))
+                return new HasStateExpr { State = UnitState.HasNecromancy, Of = TryParseOfSuffix() };
+            if (MatchIdent("earth_rite"))
+                return new HasStateExpr { State = UnitState.HasEarthRite, Of = TryParseOfSuffix() };
+            if (MatchIdent("enhance"))
+                return new HasStateExpr { State = UnitState.HasEnhance, Of = TryParseOfSuffix() };
+            if (MatchIdent("skybound_art"))
+                return new HasStateExpr { State = UnitState.HasSkyboundArt, Of = TryParseOfSuffix() };
+            if (MatchIdent("super_skybound_art"))
+                return new HasStateExpr { State = UnitState.HasSuperSkyboundArt, Of = TryParseOfSuffix() };
+            if (MatchIdent("printed_ability"))
+                return new HasStateExpr { State = UnitState.HasPrintedAbility, Of = TryParseOfSuffix() };
+            if (MatchIdent("any_trait"))
+                return new HasStateExpr { State = UnitState.HasAnyTrait, Of = TryParseOfSuffix() };
+            if (MatchIdent("kind"))
+            {
+                string name = TakeIdent();
+                if (Enum.TryParse<CardKind>(name, true, out var kind) && Enum.IsDefined(kind))
+                    return new HasKindExpr { Kind = kind, Of = TryParseOfSuffix() };
+                Error("未知的卡种：" + name);
+                return BoolExpr.False;
+            }
+            if (MatchIdent("state"))
+            {
+                string name = TakeIdent();
+                if (Enum.TryParse<UnitState>(name, true, out var state) && Enum.IsDefined(state))
+                    return new HasStateExpr { State = state, Of = TryParseOfSuffix() };
+                Error("未知的状态：" + name);
+                return BoolExpr.False;
+            }
             // 打印器在 Of 是非默认槽位时会打出 has ward($trigger) 这种后缀，
             // 不消费它会让括号残留在行尾报错。
             if (MatchIdent("trait"))
-                return new HasTraitExpr { Trait = _schema.Trait(ReadMultiWordUntilBoundary()), Of = TryParseOfSuffix() };
+                return new HasTraitExpr
+                {
+                    Trait = _schema.Trait(Current.Kind == PyTokKind.String ? TakeString() : ReadMultiWordUntilBoundary()),
+                    Of = TryParseOfSuffix(),
+                };
             if (MatchIdent("clan"))
             {
                 if (Current.Kind == PyTokKind.Slot && Current.Text == TargetSpec.SlotSelf)
@@ -2166,9 +2701,30 @@ public sealed class AstCanonicalParser
         if (MatchIdent("in") && MatchIdent("pack"))
             return new HasPackExpr { PackId = ReadMultiWordUntilBoundary(), Of = DefaultSubject };
 
-        // same name as <Target> | named <Name>
-        if (MatchIdent("same") && MatchIdent("name") && MatchIdent("as"))
-            return new HasCardNameExpr { Of = ParseTarget() };
+        // same name as <Target> | same trait as <Target> | named <Name>
+        if (Current.Kind == PyTokKind.Ident && Current.Text == "same")
+        {
+            if (PeekText(1) == "as")
+            {
+                Advance(); Advance();
+                if (Current.Kind != PyTokKind.Slot)
+                {
+                    Error("same as 后需要目标槽位");
+                    return BoolExpr.False;
+                }
+                return new SameEntityExpr { Slot = TakeSlot(), Of = TryParseOfSuffix() };
+            }
+            if (PeekText(1) == "name" && PeekText(2) == "as")
+            {
+                Advance(); Advance(); Advance();
+                return new HasCardNameExpr { Of = ParseTarget() };
+            }
+            if (PeekText(1) == "trait" && PeekText(2) == "as")
+            {
+                Advance(); Advance(); Advance();
+                return new SharesTraitExpr { Reference = ParseTarget(), Of = DefaultSubject };
+            }
+        }
         if (MatchIdent("named"))
         {
             // 新语法：named #12345 —— 只写卡号，名字由反查补回。
@@ -2222,10 +2778,10 @@ public sealed class AstCanonicalParser
                     ExcludeSlot = _inTriggerSubject
                         ? TargetSpec.SlotSelf
                         : TargetSpec.SlotExcludeTriggerOrSelf,
-                    Of = DefaultSubject,
+                    Of = TryParseOfSuffix(),
                 };
             string slot = Current.Kind == PyTokKind.Slot ? TakeSlot() : TakeIdent();
-            return new NotSameEntityExpr { ExcludeSlot = slot, Of = DefaultSubject };
+            return new NotSameEntityExpr { ExcludeSlot = slot, Of = TryParseOfSuffix() };
         }
 
         // exists(<Target>)
@@ -2236,10 +2792,10 @@ public sealed class AstCanonicalParser
             return new ExistsExpr { Target = tgt, Op = CompareOp.Ge, Count = NumExpr.Const(1) };
         }
 
-        // 牌库规则
+        // 牌库规则（兼容 self deck 与 self:deck 两种写法）
         if (MatchIdent("no") && MatchIdent("duplicates") && MatchIdent("in"))
         {
-            var ow = ParseOwnerWord(); EatIdent("deck");
+            var ow = ParseOwnerWord(); Match(PyTokKind.Colon); EatIdent("deck");
             return new DeckRuleExpr { Rule = DeckRule.NoDuplicates, Owner = ow };
         }
         if (MatchIdent("only"))
@@ -2247,7 +2803,7 @@ public sealed class AstCanonicalParser
             string parity = TakeIdent();
             if (Match(PyTokKind.Minus)) EatIdent("cost");
             EatIdent("cards"); EatIdent("in");
-            var ow = ParseOwnerWord(); EatIdent("deck");
+            var ow = ParseOwnerWord(); Match(PyTokKind.Colon); EatIdent("deck");
             return new DeckRuleExpr
             {
                 Rule = parity == "even" ? DeckRule.EvenCostOnly : DeckRule.OddCostOnly,
@@ -2264,7 +2820,11 @@ public sealed class AstCanonicalParser
         else if (Match(PyTokKind.Le)) op = CompareOp.Le;
         else if (Match(PyTokKind.Gt)) op = CompareOp.Gt;
         else if (Match(PyTokKind.Lt)) op = CompareOp.Lt;
-        if (op == null) return BoolExpr.True;
+        if (op == null)
+        {
+            Error("条件需要布尔谓词或比较运算符");
+            return BoolExpr.False;
+        }
         var right = ParseNumExpr();
         return new CompareExpr { Left = left, Op = op.Value, Right = right };
     }
@@ -2305,7 +2865,7 @@ public sealed class AstCanonicalParser
         return w == "enemy" ? ZoneScope.Opponent : w == "either" ? ZoneScope.Any : ZoneScope.Self;
     }
 
-    private DurationKind TryDur()
+    private DurationKind TryDur(bool grantWindow = false)
     {
         if (Current.Kind == PyTokKind.LBracket)
         {
@@ -2316,10 +2876,14 @@ public sealed class AstCanonicalParser
                 Match(PyTokKind.Assign);
                 string d = TakeIdent();
                 Expect(PyTokKind.RBracket, "dur 缺少右方括号");
-                return d == "ThisTurn" ? DurationKind.ThisTurn
-                     : d == "ThisMatch" ? DurationKind.ThisMatch
-                     : d == "UntilEndOfOpponentTurn" ? DurationKind.UntilEndOfOpponentTurn
-                     : DurationKind.Permanent;
+                if (Enum.TryParse<DurationKind>(d, out var duration) && Enum.IsDefined(duration))
+                {
+                    if (duration != DurationKind.NextOwnTurnOnly || grantWindow) return duration;
+                    Error("NextOwnTurnOnly 只用于授予能力");
+                    return DurationKind.Permanent;
+                }
+                Error("未知的持续时间 dur=" + d);
+                return DurationKind.Permanent;
             }
             _pos = save;
         }
@@ -2337,6 +2901,16 @@ public sealed class AstCanonicalParser
     }
 
 
+
+    private ZoneScope ParseSingleOwner(string verb)
+    {
+        if (!MatchIdent("owner")) return ZoneScope.Self;
+        Expect(PyTokKind.Assign, verb + " 缺少 owner 的等号");
+        string token = TakeIdent().ToLowerInvariant();
+        if (token is "opponent" or "opp" or "enemy") return ZoneScope.Opponent;
+        if (token is not ("self" or "ally")) Error(verb + " 的 owner 必须是 Self 或 Opponent");
+        return ZoneScope.Self;
+    }
 
     private static ZoneScope OwnerOf(string s)
     {
@@ -2378,11 +2952,12 @@ public sealed class AstCanonicalParser
 
     private static DamageSourceMask ParseMask(string s)
         => s == "Combat" ? DamageSourceMask.Combat : s == "Ability" ? DamageSourceMask.Ability
+         : s == "OwnAbility" ? DamageSourceMask.OwnAbility : s == "SpellAndLeader" ? DamageSourceMask.SpellAndLeader
          : s == "None" ? DamageSourceMask.None : DamageSourceMask.All;
 
-    private static CoreEvent EventOf(string s)
+    private static CoreEvent? EventOf(string s)
     {
-        if (string.IsNullOrEmpty(s)) return CoreEvent.OnPlay;
+        if (string.IsNullOrEmpty(s)) return null;
         string key = s.StartsWith("On", StringComparison.OrdinalIgnoreCase) && s.Length > 2 ? s.Substring(2) : s;
         key = key.Replace("_", "").ToLowerInvariant();
         return key switch
@@ -2407,17 +2982,43 @@ public sealed class AstCanonicalParser
             "addtohand" or "onaddtohand" => CoreEvent.OnAddToHand,
             "damaged" or "ondamaged" => CoreEvent.OnDamaged,
             "healed" or "onhealed" => CoreEvent.OnHealed,
+            "buff" or "onbuff" => CoreEvent.OnBuff,
             "banish" or "onbanish" => CoreEvent.OnBanish,
             "fuse" or "onfuse" => CoreEvent.OnFuse,
             "spellboost" or "onspellboost" => CoreEvent.OnSpellboost,
             "transform" or "ontransform" => CoreEvent.OnTransform,
             "selectmode" or "onselectmode" => CoreEvent.OnSelectMode,
             "earthrite" or "onearthrite" => CoreEvent.OnEarthRite,
+            "burialrite" or "onburialrite" => CoreEvent.OnBurialRite,
+            "necromancy" or "onnecromancy" => CoreEvent.OnNecromancy,
+            "spendpp" or "onspendpp" => CoreEvent.OnSpendPp,
+            "spendep" or "onspendep" => CoreEvent.OnSpendEp,
+            "maneuver" or "onmaneuver" => CoreEvent.OnManeuver,
+            "dismount" or "ondismount" => CoreEvent.OnDismount,
+            "boardmerge" or "onboardmerge" => CoreEvent.OnBoardMerge,
             "deckout" or "ondeckout" => CoreEvent.OnDeckOut,
             "countdownexpire" or "oncountdownexpire" => CoreEvent.OnCountdownExpire,
             "counterchange" or "oncounterchange" => CoreEvent.OnCounterChange,
             "statsmodified" or "onstatsmodified" => CoreEvent.OnStatsModified,
-            _ => Enum.TryParse<CoreEvent>(s, true, out var ev) ? ev : CoreEvent.OnPlay,
+            "accelerate" => CoreEvent.OnAccelerate,
+            "crystallize" => CoreEvent.OnCrystallize,
+            "enhance" => CoreEvent.OnEnhance,
+            "decktohand" => CoreEvent.OnDeckToHand,
+            "addtodeck" or "onaddtodeck" => CoreEvent.OnAddToDeck,
+            "countdownchange" or "oncountdownchange" => CoreEvent.OnCountdownChange,
+            "reanimate" or "onreanimate" => CoreEvent.OnReanimate,
+            "attacked" or "onattacked" => CoreEvent.OnAttacked,
+            "attackdestroy" or "onattackdestroy" => CoreEvent.OnAttackDestroy,
+            "attackdamage" or "onattackdamage" => CoreEvent.OnAttackDamage,
+            "afterattack" or "onafterattack" => CoreEvent.OnAfterAttack,
+            "keywordmodified" or "onkeywordmodified" => CoreEvent.OnKeywordModified,
+            "discardability" or "ondiscardability" => CoreEvent.OnDiscardAbility,
+            "fusedmaterial" or "onfusedmaterial" => CoreEvent.OnFusedMaterial,
+            "healgroup" or "onhealgroup" => CoreEvent.OnHealGroup,
+            "resonance" or "onresonance" => CoreEvent.OnResonance,
+            "invoke" or "oninvoke" => CoreEvent.OnInvoke,
+            _ => !char.IsDigit(s[0]) && (Enum.TryParse<CoreEvent>(s, true, out var ev)
+                 || Enum.TryParse<CoreEvent>("on" + key, true, out ev)) && Enum.IsDefined(ev) ? ev : null,
         };
     }
 

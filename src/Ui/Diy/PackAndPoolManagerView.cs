@@ -806,6 +806,7 @@ public partial class PackAndPoolManagerView : Control
     private static string LifecycleZh(KernelV3.Packs.CounterLifecycle lc) => lc switch
     {
         KernelV3.Packs.CounterLifecycle.ResetToMinOnTurnStart => "回合初清零",
+        KernelV3.Packs.CounterLifecycle.ResetBothToMinOnTurnStart => "每回合开始时双方归最小值",
         KernelV3.Packs.CounterLifecycle.ResetToMinOnTurnEnd => "回合末清零",
         KernelV3.Packs.CounterLifecycle.IncrementOnTurnStart => "回合初+1",
         _ => "整局保留",
@@ -1769,7 +1770,9 @@ public partial class PackAndPoolManagerView : Control
                 }
                 else if (val is int iv)
                 {
-                    var sp = new SpinBox { MinValue = 0, MaxValue = 999, Value = iv,
+                    int minimum = prop.Name is nameof(MatchRules.FirstTurnDrawCountFirstPlayer)
+                        or nameof(MatchRules.FirstTurnDrawCountSecondPlayer) ? MatchRules.UseNormalDrawCount : 0;
+                    var sp = new SpinBox { MinValue = minimum, MaxValue = 999, Value = iv,
                                           CustomMinimumSize = new Vector2(110, 26) };
                     _ruleEdits[prop.Name] = sp;
                     row.AddChild(sp);

@@ -20,7 +20,16 @@ public sealed class VmEval
 {
     private readonly IVmWorld _world;
 
-    public VmEval(IVmWorld world) => _world = world;
+    private readonly bool _useStoredCosts;
+
+    public VmEval(IVmWorld world, bool useStoredCosts = false)
+    {
+        _world = world;
+        _useStoredCosts = useStoredCosts;
+    }
+
+    private int CostOf(RuntimeEntity entity) => _useStoredCosts ? Math.Max(0, entity.Cost) : _world.EffectiveCost(entity);
+    private Random Rng => _useStoredCosts ? throw new VmFaultException("常驻费用修正不能使用随机取值") : _world.Rng;
 
     // ---------- 数值求值 ----------
 
@@ -31,6 +40,11 @@ public sealed class VmEval
         {
             case NumOp.Const:
                 return e.Value;
+
+            case NumOp.EventAmount:
+                return scope?.Event?.Amount ?? 0;
+            case NumOp.EventSecondaryAmount:
+                return scope?.Event?.SecondaryAmount ?? 0;
 
             case NumOp.RandomRange:
             {
@@ -48,7 +62,7 @@ public sealed class VmEval
                 }
                 if (!bag.TryGetValue(e.RollId, out int rolled))
                 {
-                    rolled = _world.Rng.Next(min, max + 1);
+                    rolled = Rng.Next(min, max + 1);
                     bag[e.RollId] = rolled;
                 }
                 return rolled;
@@ -79,6 +93,7 @@ public sealed class VmEval
             }
 
             case NumOp.Sum:
+            case NumOp.ExtremeOf:
             {
                 var t = e.Of ?? TargetSpec.Self;
                 // 必须走 ResolveRef（= 引用池），不能用 Resolve（= 活体池）。
@@ -94,7 +109,9 @@ public sealed class VmEval
                 if (t.TopN > 0 && pool.Count > t.TopN)
                     pool = pool.Take(t.TopN).ToList();
 
-                return pool.Sum(r => RefStat(r, e.Stat));
+                var values = pool.Select(r => RefStat(r, e.Stat));
+                if (e.Op == NumOp.Sum) return values.Sum();
+                return pool.Count == 0 ? 0 : e.TakeMax ? values.Max() : values.Min();
             }
 
             case NumOp.Arith:
@@ -143,34 +160,53 @@ public sealed class VmEval
             }
 
             case NumOp.Counter:
-                // 显式指定了取值玩家时（"both players have N max play points" 的对手侧
-                // 就是 NumExpr.Ctr(max_pp, Of=OpponentLeader)），必须直接读那个玩家的
-                // 玩家级计数器。不能落回事件源实体：源实体身上同名计数器不存在，
-                // 而且同一张卡的自我侧与对手侧会被读成同一个值 —— 那就又变回单侧条件了。
                 if (e.Of != null)
                 {
+                    if (e.Of.SourceKind == TargetSourceKind.Slot)
+                    {
+                        var slotRefs = ResolveRef(e.Of, scope);
+                        if (slotRefs.Count == 0) return 0;
+                        var r0 = slotRefs[0];
+                        var live0 = RefLive(r0);
+                        if (live0 != null && live0.Zone != ZoneRef.Leader)
+                            return _world.ReadEntityCounter(live0, e.Counter);
+                        if (r0.Snapshot?.Counters != null && r0.Snapshot.Counters.TryGetValue(e.Counter, out var snapCtr))
+                            return snapCtr;
+                        if (live0 != null && live0.Zone == ZoneRef.Leader)
+                            return _world.ReadCounter(live0.PlayerId, e.Counter);
+                        return 0;
+                    }
                     if (e.Of.Owner != ZoneScope.Self && e.Of.Owner != ZoneScope.Opponent)
                         throw new VmFaultException(
                             "计数器读取的取值玩家必须是 Self 或 Opponent，实际 " + e.Of.Owner);
                     return _world.ReadCounter(scope.ResolvePlayer(e.Of.Owner), e.Counter);
                 }
-                // 奥义槽 = 当前回合数 + 本卡在手牌期间我方进化次数（76-c 6.2.5）。
-                //
-                // 早先只在 StartTurn 给「已经在手牌」的卡 +1，于是第 8 回合
-                // 刚抽上手的奥义卡槽位是 0 而不是 8。改成读取时动态合成：
-                // 实体身上的 skybound_gauge 只记「手牌期间进化次数」，
-                // 总槽位由 TurnNumber 实时加上（179 号文档 P1-7）。
-                if (e.Counter.Name == "skybound_gauge")
+                if (e.Counter.Name == "spellboost"
+                    && scope?.Event is { Kind: CoreEvent.OnSpellboost, SecondaryAmount: > 0 } sbEv
+                    && sbEv.Subject is { } sbSubj && scope.Source is { } srcForSb && sbSubj.EntityId == srcForSb.EntityId)
                 {
-                    int evoBonus = 0;
-                    if (scope.Source != null)
+                    return sbEv.SecondaryAmount;
+                }
+                // 奥义和连结爆发各自保存卡片提前的回合数，读取时再加上当前的己方回合数。
+                if (e.Counter.Name is "skybound_gauge" or "union_burst_gauge")
+                {
+                    var source = scope.Source is { } reference ? _world.GetLive(reference.EntityId, reference.EntrySerial) : null;
+                    int bonus = _world.ReadEntityCounter(source, e.Counter);
+                    int turnNum = (_world as Battle.BattleState)?.PlayerTurnNumber(scope.Controller) ?? 0;
+                    return turnNum + bonus;
+                }
+                if (e.Counter.Name is "spellboost" or "countdown" or "fuse_count" or "fuse_cost" or "fuse_kinds")
+                {
+                    var itemRefs = scope.Read(TargetSpec.SlotItem);
+                    if (itemRefs.Count > 0)
                     {
-                        var srcSb = _world.GetLive(scope.Source.Value.EntityId, scope.Source.Value.EntrySerial);
-                        if (srcSb != null && srcSb.Counters.TryGetValue(e.Counter, out var sbCnt))
-                            evoBonus = sbCnt;
+                        var ir = itemRefs[0];
+                        var liveItem = RefLive(ir);
+                        if (liveItem != null) return _world.ReadEntityCounter(liveItem, e.Counter);
+                        if (ir.Snapshot?.Counters != null && ir.Snapshot.Counters.TryGetValue(e.Counter, out var icv))
+                            return icv;
+                        return 0;
                     }
-                    int turnNum = (_world as Battle.BattleState)?.TurnNumber ?? 0;
-                    return turnNum + evoBonus;
                 }
                 // 奥义槽以外的计数器：先查事件源实体自己身上的，没有才退回玩家级。
                 if (scope.Source != null)
@@ -178,6 +214,9 @@ public sealed class VmEval
                     var src = _world.GetLive(scope.Source.Value.EntityId, scope.Source.Value.EntrySerial);
                     if (src != null && src.Counters.TryGetValue(e.Counter, out var ev2))
                         return ev2;
+                    if (scope.Source.Value.Snapshot?.Counters != null
+                        && scope.Source.Value.Snapshot.Counters.TryGetValue(e.Counter, out var snapEv2))
+                        return snapEv2;
                 }
                 return _world.ReadCounter(scope.ResolvePlayer(scope.Owner), e.Counter);
 
@@ -185,11 +224,19 @@ public sealed class VmEval
             {
                 var t = e.Of ?? TargetSpec.Self;
                 // 同 NumOp.Count：历史池里的候选没有活体，必须走引用池。
-                // 卡号取「活体 or 快照」，两者都缺才计 0（那不是一张可识别的卡）。
                 // 同 Count：先归一化 <Kind>，否则卡种过滤读的是事件源。
-                return ResolveRef(CardVm.NormalizeZoneWhere(t), scope)
-                    .Select(r => RefDef(r)?.CardId ?? (r.Snapshot?.CardId ?? 0))
-                    .Where(id => id != 0)
+                var refsD = ResolveRef(CardVm.NormalizeZoneWhere(t), scope);
+                if (e.Stat != StatKey.None)
+                    return refsD.Select(r => RefStat(r, e.Stat)).Distinct().Count();
+                return refsD
+                    .Select(r =>
+                    {
+                        var def = RefDef(r);
+                        var name = (def?.Name ?? r.Snapshot?.Name)?.Trim();
+                        var id = def?.CardId ?? r.Snapshot?.CardId ?? 0;
+                        return string.IsNullOrEmpty(name) ? (Name: "", CardId: id) : (Name: name, CardId: 0);
+                    })
+                    .Where(key => key.Name.Length != 0 || key.CardId != 0)
                     .Distinct()
                     .Count();
             }
@@ -206,8 +253,7 @@ public sealed class VmEval
             }
 
             case NumOp.SplitOf:
-                // 把计数器随机拆成 3 份，同一帧内 X/Y/Z 之和恒等于计数器值
-                return GetSplitPart(scope, e.Counter, e.Value);
+                return GetSplitPart(scope, e.Counter, e.Value, e.SplitCount);
 
             default:
                 throw new VmFaultException("未知的数值运算: " + e.Op);
@@ -228,6 +274,18 @@ public sealed class VmEval
 
             case CompareExpr c:
             {
+                if (c.Left is NumExpr { Op: NumOp.Property, Stat: StatKey.BaseCardId } bp
+                    && (c.Op == CompareOp.Eq || c.Op == CompareOp.Ne))
+                {
+                    int wantId = EvalNum(c.Right, scope);
+                    var refs = ResolveRef(bp.Of ?? TargetSpec.Item, scope);
+                    bool matched = refs.Any(r =>
+                    {
+                        var d = RefDef(r);
+                        return d != null && d.IsTreatedAs(wantId);
+                    });
+                    return c.Op == CompareOp.Eq ? matched : !matched;
+                }
                 int l = EvalNum(c.Left, scope);
                 int r = EvalNum(c.Right, scope);
                 return Compare(l, c.Op, r);
@@ -249,6 +307,16 @@ public sealed class VmEval
                 var t = hk.Of ?? TargetSpec.Self;
                 return ResolveRef(t, scope).Any(r => RefHasKeyword(r, hk.Keyword));
             }
+
+            case GainedKeywordExpr gain:
+                return scope.Event is { Kind: CoreEvent.OnKeywordModified, SecondaryAmount: 1 } change
+                    && string.Equals(change.CounterName, gain.Keyword.Name, StringComparison.OrdinalIgnoreCase);
+            case HasAccelerateExpr ha:
+                return ResolveRef(ha.Of ?? TargetSpec.Self, scope).Any(r => RefDef(r)?.AccelerateDefs.Count > 0);
+
+            case HasFanfareExpr hf:
+                return ResolveRef(hf.Of ?? TargetSpec.Self, scope).Any(r =>
+                    RefDef(r)?.Abilities?.Any(a => a?.Trigger is { Event: CoreEvent.OnPlay, IsFanfare: true }) == true);
 
             case HasStateExpr hs:
             {
@@ -284,7 +352,7 @@ public sealed class VmEval
                     if (d == null) return false;
                     // 纹章生成时 CardId 被改写成 400xxxxxx 合成号，原卡号存在 ArtCardId 里，
                     // 只比 CardId 会让 `where named #10444110` 查不到纹章（175 号第二部分 4-2）。
-                    if (hcn.CardId > 0 && (d.CardId == hcn.CardId || d.ArtCardId == hcn.CardId)) return true;
+                    if (hcn.CardId > 0 && d.IsTreatedAs(hcn.CardId)) return true;
                     // 中英文名都要比：编译产物里 CardName 可能是英文，
                     // 而 CardDef.Name 走的是本地化名 / NameChs 是简中（174 号文档 12）。
                     return !string.IsNullOrEmpty(hcn.CardName)
@@ -304,6 +372,23 @@ public sealed class VmEval
                 });
             }
 
+            case SharesTraitExpr st:
+            {
+                var refTargets = ResolveRef(st.Reference ?? TargetSpec.Previous, scope);
+                if (refTargets.Count == 0) return false;
+                var refTraits = new HashSet<SymbolId<TraitTag>>();
+                foreach (var rr in refTargets)
+                {
+                    var liveR = RefLive(rr);
+                    if (liveR != null) refTraits.UnionWith(liveR.Traits);
+                    else if (rr.Snapshot?.Traits != null) refTraits.UnionWith(rr.Snapshot.Traits);
+                    else if (rr.Snapshot?.Def?.Traits != null) refTraits.UnionWith(rr.Snapshot.Def.Traits);
+                }
+                if (refTraits.Count == 0) return false;
+                var subjectSpec = st.Of ?? TargetSpec.Item;
+                return ResolveRef(subjectSpec, scope).Any(r => refTraits.Any(tr => RefHasTrait(r, tr)));
+            }
+
             case HasClanExpr hc:
             {
                 var t = hc.Of ?? TargetSpec.Self;
@@ -312,15 +397,14 @@ public sealed class VmEval
                 if (hc.IsSelfClan)
                 {
                     int myPid = scope.ResolvePlayer(Core.ZoneScope.Self);
-                    var leaderDef = _world.EnumerateZone(Core.ZoneRef.Leader, myPid)
-                        .FirstOrDefault()?.Def;
-                    var myClan = (leaderDef != null && leaderDef.Clan.IsValid)
-                        ? leaderDef.Clan
+                    var leader = _world.EnumerateZone(Core.ZoneRef.Leader, myPid).FirstOrDefault();
+                    var myClan = (leader != null && leader.Clan.IsValid)
+                        ? leader.Clan
                         : (scope.Source != null
-                            ? (RefDef(scope.Source.Value)?.Clan ?? Core.SymbolId<Core.ClanTag>.Invalid)
+                            ? RefClan(scope.Source.Value)
                             : Core.SymbolId<Core.ClanTag>.Invalid);
                     if (!myClan.IsValid) return false;
-                    return ResolveRef(t, scope).Any(r => RefDef(r)?.Clan.Id == myClan.Id);
+                    return ResolveRef(t, scope).Any(r => RefClan(r).Id == myClan.Id);
                 }
 
                 // ② 多职业区间（"Swordcraft|Runecraft"）
@@ -329,19 +413,26 @@ public sealed class VmEval
                     var want = hc.Clans;
                     return ResolveRef(t, scope).Any(r =>
                     {
-                        var c = RefDef(r)?.Clan ?? Core.SymbolId<Core.ClanTag>.Invalid;
+                        var c = RefClan(r);
                         return c.IsValid && want.Any(x => x.Id == c.Id);
                     });
                 }
 
                 // ③ 单一固定职业
-                return ResolveRef(t, scope).Any(r => RefDef(r)?.Clan.Id == hc.Clan.Id);
+                return hc.Clan.IsValid && ResolveRef(t, scope).Any(r => RefClan(r).Id == hc.Clan.Id);
             }
 
             case HasKindExpr hk:
             {
                 var t = hk.Of ?? TargetSpec.Self;
                 return ResolveRef(t, scope).Any(r => RefKind(r) == hk.Kind);
+            }
+
+            case SameEntityExpr same:
+            {
+                var reference = new TargetSpec { SourceKind = TargetSourceKind.Slot, Slot = same.Slot };
+                var ids = ResolveRef(reference, scope).Select(r => r.EntityId).ToHashSet();
+                return ids.Count > 0 && ResolveRef(same.Of ?? TargetSpec.Item, scope).Any(r => ids.Contains(r.EntityId));
             }
 
             case NotSameEntityExpr ne:
@@ -373,10 +464,9 @@ public sealed class VmEval
                     Mode = Core.SelectMode.All,
                 }, scope);
                 if (excluded.Count == 0) return ents.Count > 0;
-                // 排除自己：候选里至少有一个 EntityId 不在排除集合中
-                var bad = new HashSet<int>();
-                foreach (var ex in excluded) bad.Add(ex.EntityId);
-                return ents.Any(x => !bad.Contains(x.EntityId));
+                // 入场历史以一次进场为单位，只排除当前入场，保留同一张牌之前的入场记录。
+                return ents.Any(x => !excluded.Any(ex => ex.EntityId == x.EntityId
+                    && (!x.IsBoardEntrySnapshot || ex.EntrySerial == x.EntrySerial)));
             }
 
             case DeckRuleExpr dr:
@@ -405,29 +495,66 @@ public sealed class VmEval
     /// 每个 VmScope 缓存一次拆分结果，保证同一次结算中 X+Y+Z 恒定。
     /// key = 计数器 Id，value = [x, y, z]。
     /// </summary>
-    private int GetSplitPart(VmScope scope, SymbolId<CounterTag> counter, int index)
+    private int GetSplitPart(VmScope scope, SymbolId<CounterTag> counter, int index, int count)
     {
-        if (!_splits.TryGetValue(scope, out var map))
+        if (count is < 2 or > 16 || index < 0 || index >= count) throw new VmFaultException("无效的随机拆分份数或索引");
+        var map = scope.SplitResults;
+        var key = (counter.Id, count);
+        if (!map.TryGetValue(key, out var parts))
         {
-            map = new Dictionary<int, int[]>();
-            _splits[scope] = map;
+            int total;
+            // 与 NumOp.Counter 同口径：优先读事件源实体自身的计数器（例如 spellboost / X），没有才退回玩家级计数器（例如 faith）。
+            if (scope.Source != null
+                && _world.GetLive(scope.Source.Value.EntityId, scope.Source.Value.EntrySerial) is { } srcLive
+                && srcLive.Counters.TryGetValue(counter, out var entityTotal))
+            {
+                total = entityTotal;
+            }
+            else if (scope.Source?.Snapshot?.Counters != null
+                     && scope.Source.Value.Snapshot.Counters.TryGetValue(counter, out var snapTotal))
+            {
+                total = snapTotal;
+            }
+            else
+            {
+                total = _world.ReadCounter(scope.ResolvePlayer(scope.Owner), counter);
+            }
+            total = Math.Max(0, total);
+            parts = new int[count];
+            if (total > 0 && count == 3)
+            {
+                // 旧三份拆分的随机取值顺序保留给已录入的能力。
+                int a = Cut(), b = Cut();
+                parts[0] = Math.Min(a, b);
+                parts[1] = Math.Abs(a - b);
+                parts[2] = total - Math.Max(a, b);
+
+                int Cut() => total == int.MaxValue ? (int)Rng.NextInt64((long)total + 1) : Rng.Next(0, total + 1);
+            }
+            else if (total > 0)
+            {
+                // 在 total + count - 1 个位置中不放回抽取 count - 1 个分隔点。
+                long end = (long)total + count - 1;
+                var bars = new HashSet<long>();
+                for (long pos = end - count + 1; pos < end; pos++)
+                {
+                    long pick = Rng.NextInt64(pos + 1);
+                    if (!bars.Add(pick)) bars.Add(pos);
+                }
+                long previous = -1;
+                int part = 0;
+                foreach (long bar in bars.OrderBy(x => x))
+                {
+                    parts[part++] = (int)(bar - previous - 1);
+                    previous = bar;
+                }
+                parts[part] = (int)(end - previous - 1);
+            }
+            map[key] = parts;
         }
-        if (!map.TryGetValue(counter.Id, out var parts))
-        {
-            int total = _world.ReadCounter(scope.ResolvePlayer(scope.Owner), counter);
-            if (total < 0) total = 0;
-            // 在 [0, total] 上取两个切点，切成三段
-            int a = total > 0 ? _world.Rng.Next(0, total + 1) : 0;
-            int b = total > 0 ? _world.Rng.Next(0, total + 1) : 0;
-            int lo = Math.Min(a, b), hi = Math.Max(a, b);
-            parts = new[] { lo, hi - lo, total - hi };
-            map[counter.Id] = parts;
-        }
-        int i = Math.Clamp(index, 0, 2);
-        return parts[i];
+        return parts[index];
     }
 
-    private readonly Dictionary<VmScope, Dictionary<int, int[]>> _splits = new();
 
     /// <summary>同一次结算内锁定的随机数：scope → (RollId → 值)。</summary>
     private readonly Dictionary<VmScope, Dictionary<int, int>> _rolls = new();
@@ -454,7 +581,7 @@ public sealed class VmEval
         // 「with On Spellboost」—— 这四种谓词 TargetParser 都会产出，
         // 但这里一直没有分支，一律落进 default 的 false。
         // 于是卡面上写着「取一张带 Fuse 的随从」时永远取不到任何东西。
-        UnitState.CostModified => e.Def != null && e.Cost != e.Def.BaseCost,
+        UnitState.CostModified => e.Def != null && CostOf(e) != e.Def.BaseCost,
         // 「with Fuse」问的是「这张卡能不能融合」（有没有 Fuse: 材料声明），
         // 不是「有没有 OnFuse 触发器」—— 材料声明段本身不产出能力。
         // 「with Fuse」问的是「这张卡能不能融合」（有没有 Fuse: 材料声明），
@@ -463,9 +590,58 @@ public sealed class VmEval
                          || (e.Def?.Abilities != null && e.Def.Abilities.Any(a => a != null && a.HasFuse))
                          || HasAbilityOf(e, Core.CoreEvent.OnFuse),
         UnitState.HasLastWords => HasAbilityOf(e, Core.CoreEvent.OnDestroy),
-        UnitState.HasOnSpellboost => HasAbilityOf(e, Core.CoreEvent.OnSpellboost),
+        UnitState.HasOnSpellboost => HasAbilityOf(e, Core.CoreEvent.OnSpellboost) || (!e.IsSilenced && Battle.TurnRunner.ReadsSpellboost(e.Def)),
+        UnitState.Vengeance => IsVengeanceActive(e.PlayerId),
+        UnitState.Wrath => IsWrathActive(e.PlayerId),
+        UnitState.Avarice => IsAvariceActive(e.PlayerId),
+        UnitState.HasCountdown => ReadCountdown(e.Counters) > 0 || HasPrintedCountdown(e.Def),
+        UnitState.Buffed => e.HasEffectiveAbilityBuff(),
+        UnitState.EvolveUnlocked => IsEvolveUnlocked(e.PlayerId),
+        UnitState.SuperEvolveUnlocked => IsSuperEvolveUnlocked(e.PlayerId),
+        UnitState.HasNecromancy => !e.IsSilenced && HasNecromancyDef(e.Def),
+        UnitState.HasCrystallize => e.Def?.CrystallizeDef != null,
+                UnitState.HasUnionBurst => e.Def?.Abilities?.Any(a => a?.Trigger != null && Lang.AstCanonicalPrinter.PrintAbilityDef(a).Contains("union_burst")) == true,
+                UnitState.HasBurialRiteFanfare => e.Def?.Abilities?.Any(a => a?.Trigger is { Event: CoreEvent.OnPlay, IsFanfare: true } && Lang.AstCanonicalPrinter.PrintAbilityDef(a).Contains("burial_rite")) == true,
+        UnitState.HasEarthRite => !e.IsSilenced && HasEarthRiteDef(e.Def),
+        UnitState.HasEnhance => !e.IsSilenced && HasEnhanceDef(e.Def),
+        UnitState.HasSkyboundArt => !e.IsSilenced && HasSkyboundArtDef(e.Def, 10),
+        UnitState.HasSuperSkyboundArt => !e.IsSilenced && HasSuperSkyboundArtDef(e.Def),
+        UnitState.HasPrintedAbility => HasPrintedAbility(e.Def),
+        UnitState.HasAnyTrait => e.Traits.Count != 0,
         _ => false,
     };
+
+    private bool IsEvolveUnlocked(int playerId)
+    {
+        if (_world is Battle.BattleState battle) return battle.IsEvolveUnlocked(playerId);
+        return _world.ReadCounter(playerId, _world.Schema.Counter("ep")) > 0;
+    }
+
+    private bool IsSuperEvolveUnlocked(int playerId)
+    {
+        if (_world is Battle.BattleState battle) return battle.IsSuperEvolveUnlocked(playerId);
+        return _world.ReadCounter(playerId, _world.Schema.Counter("sep")) > 0;
+    }
+
+    private bool IsVengeanceActive(int playerId)
+    {
+        var leader = _world.EnumerateZone(ZoneRef.Leader, playerId).FirstOrDefault();
+        return leader != null && (leader.Life <= 10
+            || _world.HasEffectiveKeyword(leader, _world.Schema.Keyword("enable_vengeance")));
+    }
+
+    private bool IsWrathActive(int playerId)
+        => IsCounterStateActive(playerId, "wrath", 7, _world.Schema.Keyword("enable_wrath"));
+
+    private bool IsAvariceActive(int playerId)
+        => IsCounterStateActive(playerId, "deck_cards_added_to_hand_this_turn", 2, _world.Schema.Keyword("enable_avarice"));
+
+    private bool IsCounterStateActive(int playerId, string counter, int threshold, SymbolId<KeywordTag> enablingKeyword)
+    {
+        if (_world.ReadCounter(playerId, _world.Schema.Counter(counter)) >= threshold) return true;
+        var leader = _world.EnumerateZone(ZoneRef.Leader, playerId).FirstOrDefault();
+        return leader != null && _world.HasEffectiveKeyword(leader, enablingKeyword);
+    }
 
     /// <summary>
     /// 实体（或它身上挂的授予能力）是否声明了指定事件的能力。
@@ -473,14 +649,17 @@ public sealed class VmEval
     /// </summary>
     private bool HasAbilityOf(RuntimeEntity e, Core.CoreEvent ev)
     {
-        if (e?.Def?.Abilities != null)
+        if (e == null || e.IsSilenced) return false;
+        bool Matches(AbilityDef ab) => ev == CoreEvent.OnDestroy
+            ? ab?.IsOwnLastWords == true : ab?.Trigger?.Event == ev;
+        if (e.Def?.Abilities != null && !(e.LastWordsRemoved && ev == CoreEvent.OnDestroy))
             foreach (var ab in e.Def.Abilities)
-                if (ab?.Trigger != null && ab.Trigger.Event == ev) return true;
+                if (Matches(ab) && !e.IsAbilityLost(ab)) return true;
         // 运行时授予的能力在 IVmWorld.GrantedAbilities 里，不在实体上。
         if (e != null)
             foreach (var (ge, gab) in _world.GrantedAbilities)
                 if (ge != null && ge.EntityId == e.EntityId
-                    && gab?.Trigger != null && gab.Trigger.Event == ev) return true;
+                    && Matches(gab) && !e.IsAbilityLost(gab)) return true;
         return false;
     }
 
@@ -489,7 +668,7 @@ public sealed class VmEval
     /// 它们的活体早已不存在，只凭活体判定会让所有「离场后的属性判定」恒假。
     /// AttackedThisTurn 不在快照里，快照一律判否。
     /// </summary>
-    private static bool MatchState(EntitySnapshot sn, UnitState s) => s switch
+    private bool MatchState(EntitySnapshot sn, UnitState s) => s switch
     {
         UnitState.Damaged => sn.Life < sn.MaxLife,
         UnitState.Evolved => sn.IsEvolved,
@@ -497,8 +676,131 @@ public sealed class VmEval
         UnitState.Silenced => sn.IsSilenced,
         // "Whenever you play an Enhanced card"：本卡以爆能强化档位打出。
         UnitState.Enhanced => sn.PlayedWithEnhance,
+        UnitState.Vengeance => IsVengeanceActive(sn.PlayerId),
+        UnitState.Wrath => IsWrathActive(sn.PlayerId),
+        UnitState.Avarice => IsAvariceActive(sn.PlayerId),
+        UnitState.HasCountdown => ReadCountdown(sn.Counters) > 0 || HasPrintedCountdown(sn.Def),
+        UnitState.Buffed => sn.IsBuffed,
+        UnitState.EvolveUnlocked => IsEvolveUnlocked(sn.PlayerId),
+        UnitState.SuperEvolveUnlocked => IsSuperEvolveUnlocked(sn.PlayerId),
+        UnitState.HasNecromancy => !sn.IsSilenced && HasNecromancyDef(sn.Def),
+        UnitState.HasCrystallize => sn.Def?.CrystallizeDef != null,
+                UnitState.HasUnionBurst => sn.Def?.Abilities?.Any(a => a?.Trigger != null && Lang.AstCanonicalPrinter.PrintAbilityDef(a).Contains("union_burst")) == true,
+                UnitState.HasBurialRiteFanfare => sn.Def?.Abilities?.Any(a => a?.Trigger is { Event: CoreEvent.OnPlay, IsFanfare: true } && Lang.AstCanonicalPrinter.PrintAbilityDef(a).Contains("burial_rite")) == true,
+        UnitState.HasEarthRite => !sn.IsSilenced && HasEarthRiteDef(sn.Def),
+        UnitState.HasEnhance => !sn.IsSilenced && HasEnhanceDef(sn.Def),
+        UnitState.HasSkyboundArt => !sn.IsSilenced && HasSkyboundArtDef(sn.Def, 10),
+        UnitState.HasSuperSkyboundArt => !sn.IsSilenced && HasSuperSkyboundArtDef(sn.Def),
+        UnitState.HasPrintedAbility => HasPrintedAbility(sn.Def),
+        UnitState.HasAnyTrait => sn.Traits.Count != 0,
+        UnitState.HasOnSpellboost => !sn.IsSilenced &&
+            (CheckAbilitiesFor(sn.Def?.Abilities, a => a.Trigger?.Event == CoreEvent.OnSpellboost)
+             || Battle.TurnRunner.ReadsSpellboost(sn.Def)),
         _ => false,
     };
+
+    private static bool HasPrintedAbility(CardDef def)
+        => def != null && (def.InnateKeywords.Count > 0 || def.Abilities.Any(a => a.Body?.Count > 0)
+            || def.HasFuse || def.AccelerateDefs.Count > 0 || def.CrystallizeDef != null
+            || def.PlayVariants.Count > 0);
+
+    private static bool HasEnhanceDef(CardDef def)
+        => CheckAbilitiesFor(def?.Abilities, a => a.Costs.Any(c =>
+            c.Kind == CostKind.UsePp && string.Equals(c.Label, "enhance", StringComparison.OrdinalIgnoreCase)));
+
+    private static bool HasSkyboundArtDef(CardDef def, int minGauge)
+        => CheckAbilitiesFor(def?.Abilities, a => HasSkyboundCondition(a.Condition, minGauge) || HasSkyboundBody(a.Body, minGauge));
+
+    private static bool HasSuperSkyboundArtDef(CardDef def) => HasSkyboundArtDef(def, 15);
+
+    private static bool HasSkyboundCondition(BoolExpr condition, int minGauge) => condition switch
+    {
+        CompareExpr { Left.Counter.Name: "skybound_gauge", Op: CompareOp.Ge,
+            Right: { Op: NumOp.Const } r } when r.Value >= minGauge => true,
+        AndExpr a => a.Items.Any(x => HasSkyboundCondition(x, minGauge)),
+        OrExpr o => o.Items.Any(x => HasSkyboundCondition(x, minGauge)),
+        _ => false,
+    };
+
+    private static bool HasSkyboundBody(IReadOnlyList<EffectNode> body, int minGauge) => body?.Any(node => node switch
+    {
+        ConditionalNode c => HasSkyboundCondition(c.Condition, minGauge)
+            || HasSkyboundBody(c.Then, minGauge) || HasSkyboundBody(c.Else, minGauge),
+        LoopNode l => HasSkyboundBody(l.Body, minGauge),
+        BranchModeNode b => b.Options.Any(opt => HasSkyboundBody(opt, minGauge)),
+        _ => false,
+    }) == true;
+
+    private static bool HasNecromancyDef(CardDef def)
+    {
+        if (def == null) return false;
+        if (CheckAbilitiesFor(def.Abilities, IsNecromancyAbility)) return true;
+        if (def.AccelerateDef != null && HasNecromancyDef(def.AccelerateDef)) return true;
+        if (def.CrystallizeDef != null && HasNecromancyDef(def.CrystallizeDef)) return true;
+        return false;
+    }
+
+    private static bool HasEarthRiteDef(CardDef def)
+    {
+        if (def == null) return false;
+        if (CheckAbilitiesFor(def.Abilities, IsEarthRiteAbility)) return true;
+        if (def.AccelerateDef != null && HasEarthRiteDef(def.AccelerateDef)) return true;
+        if (def.CrystallizeDef != null && HasEarthRiteDef(def.CrystallizeDef)) return true;
+        return false;
+    }
+
+    private static bool CheckAbilitiesFor(IReadOnlyList<AbilityDef> abilities, Func<AbilityDef, bool> pred)
+    {
+        if (abilities == null) return false;
+        foreach (var ab in abilities)
+            if (ab != null && pred(ab)) return true;
+        return false;
+    }
+
+    private static bool IsNecromancyAbility(AbilityDef ab)
+        => ab.Costs?.Any(c => c.Kind == CostKind.Necromance) == true
+           || ContainsEffect(ab.Body, n => n is ModifyCounterNode { Op: CounterOp.SpendNecromancy });
+
+    private static bool IsEarthRiteAbility(AbilityDef ab)
+        => ab.Costs?.Any(c => c.Kind == CostKind.DestroyAlly) == true
+           || ContainsEffect(ab.Body, n => n is ModifyCounterNode mc
+               && string.Equals(mc.Counter.Name, "earth_sigil", StringComparison.OrdinalIgnoreCase)
+               && (mc.Op == CounterOp.SpendEarthRite || IsNegativeCounterDelta(mc.Delta)));
+
+    private static bool IsNegativeCounterDelta(NumExpr delta) => delta switch
+    {
+        { Op: NumOp.Const, Value: < 0 } => true,
+        { Op: NumOp.Arith, Arith: ArithOp.Sub, Args.Count: 2 } sub => sub.Args[0] is { Op: NumOp.Const, Value: 0 },
+        _ => false,
+    };
+
+    private static bool ContainsEffect(IReadOnlyList<EffectNode> body, Func<EffectNode, bool> pred)
+    {
+        if (body == null) return false;
+        foreach (var node in body)
+        {
+            if (node == null) continue;
+            if (pred(node)) return true;
+            switch (node)
+            {
+                case ConditionalNode c:
+                    if (ContainsEffect(c.Then, pred) || ContainsEffect(c.Else, pred)) return true;
+                    break;
+                case LoopNode l:
+                    if (ContainsEffect(l.Body, pred)) return true;
+                    break;
+                case BranchModeNode b when b.Options != null:
+                    foreach (var opt in b.Options)
+                        if (ContainsEffect(opt, pred)) return true;
+                    break;
+            }
+        }
+        return false;
+    }
+
+    private static bool HasPrintedCountdown(CardDef def)
+        => def?.Abilities?.Any(a => a.Trigger?.Event == CoreEvent.PassiveAura
+            && a.Costs?.Any(c => c.Kind == CostKind.Countdown) == true) == true;
 
     /// <summary>从快照读属性（实体已死后仍有效）。</summary>
     private static int ReadStatFromSnapshot(EntitySnapshot sn, StatKey k)
@@ -514,10 +816,13 @@ public sealed class VmEval
             StatKey.Attack => Math.Max(0, sn.Attack),
             StatKey.Life => sn.Life,
             StatKey.MaxLife => sn.MaxLife,
+            StatKey.LastLife => sn.LifeBeforeDestruction > 0 ? sn.LifeBeforeDestruction : sn.Life,
             StatKey.Cost => Math.Max(0, sn.Cost),
             StatKey.BaseAttack => Math.Max(0, sn.BaseAttack),
             StatKey.BaseLife => sn.BaseLife,
             StatKey.BaseCost => Math.Max(0, sn.BaseCost),
+            StatKey.EntryOrder => (int)Math.Min(sn.BoardEntryOrder, int.MaxValue),
+            StatKey.BaseCardId => sn.BaseCardId > 0 ? sn.BaseCardId : sn.CardId,
             StatKey.Countdown => ReadCountdown(sn.Counters),
             StatKey.ChantCount => ReadCountdown(sn.Counters),
             _ => 0,
@@ -542,10 +847,14 @@ public sealed class VmEval
         StatKey.Attack => Math.Max(0, e.Attack),
         StatKey.Life => e.Life,
         StatKey.MaxLife => e.MaxLife,
-        StatKey.Cost => Math.Max(0, e.Cost),
+        StatKey.LastLife => e.LifeBeforeDestruction > 0 ? e.LifeBeforeDestruction : e.Life,
+        StatKey.Cost => CostOf(e),
         StatKey.BaseAttack => e.Def?.BaseAttack ?? 0,
         StatKey.BaseLife => e.Def?.BaseLife ?? 0,
         StatKey.BaseCost => e.Def?.BaseCost ?? 0,
+        StatKey.EntryOrder => (int)Math.Min(e.BoardEntryOrder, int.MaxValue),
+                StatKey.SpellboostCount => _world.ReadEntityCounter(e, _world.Schema.Counter("spellboost")),
+        StatKey.BaseCardId => e.OriginalDef?.CardId ?? e.Def?.CardId ?? 0,
         // 吟唱住在 Counters 里，不是实体字段。漏掉这条分支的话
         // 「if countdown is at least 2」永远读到 0，条件恒假。
         StatKey.Countdown => ReadCountdown(e.Counters),
@@ -558,6 +867,8 @@ public sealed class VmEval
         StatKey.HandCount => _world.EnumerateZone(ZoneRef.Hand, StatPlayer(e)).Count(),
         StatKey.DeckCount => _world.EnumerateZone(ZoneRef.Deck, StatPlayer(e)).Count(),
         StatKey.BoardCount => _world.EnumerateZone(ZoneRef.Board, StatPlayer(e)).Count(),
+        StatKey.BoardSpace => Math.Max(0, ((_world as Battle.BattleState)?.CapacityOf(ZoneRef.Board) ?? _world.Schema.Rules.MaxBoardSize)
+            - _world.EnumerateZone(ZoneRef.Board, StatPlayer(e)).Count()),
         StatKey.CemeteryCount => _world.EnumerateZone(ZoneRef.Cemetery, StatPlayer(e)).Count(),
         StatKey.BanishedCount => _world.EnumerateZone(ZoneRef.Banished, StatPlayer(e)).Count(),
         StatKey.PlayPoint => _world.ReadCounter(StatPlayer(e), _world.Schema.Counter("pp")),
@@ -567,7 +878,7 @@ public sealed class VmEval
         // 这四个键原先读的是从未被写入的幽灵计数器，恒为 0（174 号文档 四.8）。
         // 直接对接真实数据源：回合数在 TurnNumber，本回合打出张数在 combo，
         // 本局打出张数在 PlayedThisMatch。
-        StatKey.TurnIndex => (_world as Battle.BattleState)?.TurnNumber ?? 0,
+        StatKey.TurnIndex => (_world as Battle.BattleState)?.PlayerTurnNumber(StatPlayer(e)) ?? 0,
         StatKey.DamageDealtThisTurn => _world.ReadCounter(StatPlayer(e), _world.Schema.Counter("damage_dealt_this_turn")),
         StatKey.CardsPlayedThisTurn => _world.ReadCounter(StatPlayer(e), _world.Schema.Counter("combo")),
         StatKey.CardsPlayedThisMatch => (_world as Battle.BattleState)?.Players[StatPlayer(e)].PlayedThisMatch.Count ?? 0,
@@ -583,7 +894,7 @@ public sealed class VmEval
     // 所有「读属性 / 判状态」的点都必须经过这里，
     // 否则墓地里的候选在条件与排序里全部读成 0 / false。
 
-    private RuntimeEntity RefLive(EntityRef r) => _world.GetLive(r.EntityId, r.EntrySerial);
+    private RuntimeEntity RefLive(EntityRef r) => r.IsBoardEntrySnapshot ? null : _world.GetLive(r.EntityId, r.EntrySerial);
 
     /// <summary>
     /// 找引用的「当前载体」：活体优先；流水号已变（离场 / 回手）时按 EntityId 在任意区域找回。
@@ -611,6 +922,8 @@ public sealed class VmEval
     // 回退到快照：纯内存探针（发现的候选筛选）不在 _world 里，
     // 只查世界会拿到 null，职业/兵种/关键词条件于是全部判假。
     private CardDef RefDef(EntityRef r) => RefCarrier(r)?.Def ?? r.Snapshot?.Def;
+    private Core.SymbolId<Core.ClanTag> RefClan(EntityRef r)
+        => RefCarrier(r)?.Clan ?? r.Snapshot?.Clan ?? Core.SymbolId<Core.ClanTag>.Invalid;
 
     private int RefStat(EntityRef r, StatKey k)
     {
@@ -645,31 +958,10 @@ public sealed class VmEval
 
     private bool RefHasTrait(EntityRef r, SymbolId<TraitTag> trait)
     {
-        // 活体优先，但**快照作为补充**：快照是在实体创建那一刻拍的，
-        // 之后由效果追加的兵种（如把一张牌视作 Loot / Departed）不在快照里。
-        // 只认快照会让「Whenever you play a Loot card」这类判定恒假 ——
-        // 那张牌确实是 Loot，只是它变成 Loot 的时间晚于快照。
-        // 载体优先（按 EntityId 找回，容忍流水号变化），其次快照。
-        // 用 RefLive 会把「刚移过区、EntrySerial 已 ++」的实体判成已死，
-        // 于是只剩快照 —— 而快照是创建那一刻拍的，不含后来追加的兵种。
-        var carrier = RefCarrier(r);
-        if (carrier != null)
-        {
-            if (carrier.Traits.Contains(trait)) return true;
-            // 卡面印刷的兵种也认：有些路径造出来的实体未必装了 Def.Traits
-            // （旧存档 / 手写 CardDef），直接看定义更稳。
-            if (carrier.Def?.Traits != null && carrier.Def.Traits.Contains(trait)) return true;
-        }
-        if (r.Snapshot != null)
-        {
-            if (r.Snapshot.Traits.Contains(trait)) return true;
-            // 快照没带兵种时，回查卡池里的 CardDef（它是印刷兵种的权威来源）。
-            var sd = _world.FindByCardId(Core.ZoneRef.Board, r.Snapshot.PlayerId, r.Snapshot.CardId).FirstOrDefault()
-                  ?? _world.FindByCardId(Core.ZoneRef.Cemetery, r.Snapshot.PlayerId, r.Snapshot.CardId).FirstOrDefault()
-                  ?? _world.FindByCardId(Core.ZoneRef.Hand, r.Snapshot.PlayerId, r.Snapshot.CardId).FirstOrDefault();
-            if (sd?.Traits != null && sd.Traits.Contains(trait)) return true;
-        }
-        return false;
+        // 当前实体的兵种已包含印刷值和运行时修改。离场后按该生命周期的快照判定。
+        var live = RefLive(r);
+        if (live != null) return live.Traits.Contains(trait);
+        return r.Snapshot?.Traits?.Contains(trait) ?? r.Snapshot?.Def?.Traits?.Contains(trait) ?? false;
     }
 
     private bool RefMatchState(EntityRef r, UnitState s)
@@ -708,8 +1000,8 @@ public sealed class VmEval
                 // $created 跨能力域回退：
                 //   "<ev>Evolve: Summon 2 Ghosts.</ev>" -> "<sev>Super-Evolve: Give them Drain.</sev>"
                 // 两条能力各有独立 VmScope，前者的 $created 在后者里是空的。
-                // 但源实体（这张卡）身上留了一份召唤结果，回退读它即可。
-                if (pool.Count == 0 && t.Slot == TargetSpec.SlotCreated && scope.Source != null)
+                // 仅在本次能力尚未写槽时读旧结果。已写入空结果向后续动作明确表示本批无目标。
+                if (t.Slot == TargetSpec.SlotCreated && scope.Source != null && !scope.Registers.ContainsKey(t.Slot))
                 {
                     var srcRef = scope.Source.Value;
                     var carrier = _world.GetLive(srcRef.EntityId, srcRef.EntrySerial);
@@ -722,7 +1014,8 @@ public sealed class VmEval
                 //   "Super-Evolve: Banish all enemy copies of it from the field."（10334110）
                 // 超进化是另一条能力，作用域里的 $selected 是空的，
                 // 只能回到源实体身上取它上一次选了什么。
-                if (pool.Count == 0 && t.Slot == TargetSpec.SlotSelected && scope.Source != null)
+                if (t.Slot == TargetSpec.SlotSelected && scope.AllowSelectionHistoryFallback
+                    && scope.Source != null && !scope.Registers.ContainsKey(t.Slot))
                 {
                     var srcSel = scope.Source.Value;
                     var carrierSel = _world.GetLive(srcSel.EntityId, srcSel.EntrySerial);
@@ -730,7 +1023,7 @@ public sealed class VmEval
                         pool.AddRange(carrierSel.LastSelectedRefs);
                 }
                 // $chooseK 的跨能力域回退，与 $selected 完全对称。
-                if (pool.Count == 0 && scope.Source != null
+                if (scope.AllowSelectionHistoryFallback && scope.Source != null && !scope.Registers.ContainsKey(t.Slot)
                     && TargetSpec.TryParseChooseSlotIndex(t.Slot, out int chIdx))
                 {
                     var srcCh = scope.Source.Value;
@@ -763,7 +1056,8 @@ public sealed class VmEval
                 // 已死亡/已离场的副本全部不计 —— 条件永久为假。
                 pool = _world.EnumerateHistory(t.History, scope.ResolvePlayer(t.Owner))
                              .Where(sn => t.CardId == 0 || sn.CardId == t.CardId)
-                             .Select(sn => new EntityRef(sn.EntityId, sn.EntrySerial, sn))
+                             .Select(sn => new EntityRef(sn.EntityId, sn.EntrySerial, sn)
+                                 { IsBoardEntrySnapshot = t.History == HistoryScope.EnteredThisMatch })
                              .ToList();
                 break;
 
@@ -777,7 +1071,8 @@ public sealed class VmEval
                 {
                     // 历史池：候选来自「本局/本回合被破坏」的记录，不是当前区域
                     pool = _world.EnumerateHistory(t.History, scope.ResolvePlayer(t.Owner))
-                                 .Select(sn => new EntityRef(sn.EntityId, sn.EntrySerial, sn))
+                                 .Select(sn => new EntityRef(sn.EntityId, sn.EntrySerial, sn)
+                                     { IsBoardEntrySnapshot = t.History == HistoryScope.EnteredThisMatch })
                                  .ToList();
                 }
                 else
@@ -841,13 +1136,14 @@ public sealed class VmEval
         }
 
         // 排序 —— 同样活体优先、离场退回快照（Reanimate 挑最高费时池子里全是快照）
-        Func<EntityRef, int> sortKey = r => t.Sort switch
+        Func<EntityRef, long> sortKey = r => t.Sort switch
         {
             SortKey.Attack => RefStat(r, StatKey.Attack),
             SortKey.Life => RefStat(r, StatKey.Life),
             SortKey.Cost => RefStat(r, StatKey.Cost),
             SortKey.BaseCost => RefStat(r, StatKey.BaseCost),
             SortKey.AttackDiff => RefStat(r, StatKey.Attack) - RefStat(r, StatKey.BaseAttack),
+            SortKey.EnterOrder => RefLive(r)?.BoardEntryOrder ?? r.Snapshot?.BoardEntryOrder ?? 0,
             _ => 0,
         };
 
@@ -864,9 +1160,9 @@ public sealed class VmEval
                 // 「all leaders with the lowest defense」（10552310）：
                 // All 只是「全取」，但排序键存在时还要先收缩到极值并列子集。
                 // 不收缩会变成「打双方主战者各 3 点」，与卡面写的最低价完全相反。
-                if (t.Sort != SortKey.None && t.TopN == 0 && pool.Count > 1)
+                if (t.Sort is not (SortKey.None or SortKey.EnterOrder) && t.TopN == 0 && pool.Count > 1)
                 {
-                    int bestAll = t.SortDescending ? pool.Max(sortKey) : pool.Min(sortKey);
+                    long bestAll = t.SortDescending ? pool.Max(sortKey) : pool.Min(sortKey);
                     pool = pool.Where(r => sortKey(r) == bestAll).ToList();
                 }
                 return pool;
@@ -891,11 +1187,39 @@ public sealed class VmEval
                         if (need <= 0) break;
                         var list = g.ToList();
                         if (list.Count <= need) result.AddRange(list);
-                        else result.AddRange(list.OrderBy(_ => _world.Rng.Next()).Take(need));
+                        else result.AddRange(list.OrderBy(_ => Rng.Next()).Take(need));
                     }
                     return result;
                 }
-                return pool.OrderBy(_ => _world.Rng.Next()).Take(n).ToList();
+                return pool.OrderBy(_ => Rng.Next()).Take(n).ToList();
+            case SelectMode.RandomDistinctCost:
+            {
+                if (n <= 0) return new List<EntityRef>();
+                if (t.Sort != SortKey.None)
+                {
+                    var result = new List<EntityRef>();
+                    var costStat = t.Sort == SortKey.BaseCost ? StatKey.BaseCost : StatKey.Cost;
+                    var groups = pool.GroupBy(r => RefStat(r, costStat));
+                    foreach (var g in t.SortDescending ? groups.OrderByDescending(g => g.Key) : groups.OrderBy(g => g.Key))
+                    {
+                        if (result.Count >= n) break;
+                        var list = g.ToList();
+                        result.Add(list[Rng.Next(0, list.Count)]);
+                    }
+                    return result;
+                }
+                var selected = new List<EntityRef>();
+                var usedCosts = new HashSet<int>();
+                // 边洗边取，费用第一次出现时才选中，保留实际抽选顺序。
+                for (int i = 0; i < pool.Count && selected.Count < n; i++)
+                {
+                    int index = Rng.Next(i, pool.Count);
+                    (pool[i], pool[index]) = (pool[index], pool[i]);
+                    var card = pool[i];
+                    if (usedCosts.Add(RefStat(card, StatKey.Cost))) selected.Add(card);
+                }
+                return selected;
+            }
             case SelectMode.Distinct:
                 // 同名各取 1 张，最多 n 张；n=0 时取 0 张。
                 if (n <= 0) return new List<EntityRef>();

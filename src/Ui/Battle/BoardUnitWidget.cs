@@ -136,6 +136,8 @@ public partial class BoardUnitWidget : Control
         _selected = selected;
         _canAttack = canAttack;
         _canAttackLeader = canAttackLeader;
+        PivotOffset = new Vector2(UnitW * 0.5f, UnitH * 0.5f);
+        Scale = selected ? new Vector2(1.045f, 1.045f) : Vector2.One;
         _badge = UnitAbilityBadgeResolver.Resolve(e.Def);
 
         CustomMinimumSize = new Vector2(W, H);
@@ -223,6 +225,16 @@ public partial class BoardUnitWidget : Control
     /// 现在只存状态，真正的偏移在 _Draw 里用 DrawSetTransform 应用：
     /// 控件始终待在容器里，布局、命中框、遍历都不受影响。
     /// </summary>
+    /// <summary>即时切换选中态（微放大 + 底部聚光 + 呼吸金菱箭头），无需重建棋盘。</summary>
+    public void SetSelected(bool selected)
+    {
+        if (_selected == selected) return;
+        _selected = selected;
+        PivotOffset = new Vector2(UnitW * 0.5f, UnitH * 0.5f);
+        Scale = _selected ? new Vector2(1.045f, 1.045f) : Vector2.One;
+        QueueRedraw();
+    }
+
     public void ApplyMotion(UnitMotion m)
     {
         bool changed = !_motion.Equals(m);
@@ -245,8 +257,9 @@ public partial class BoardUnitWidget : Control
         if (Entity != null && _director != null && _director.IsAnimating(Entity.EntityId))
             QueueRedraw();
 
-        // 候选圈需要持续脉动，所以有候选时也必须每帧重绘。
-        if (_isCandidate)
+        // 候选圈、可攻击柔光晕、选中底部菱标、进化/超进化华丽流光框需要平滑呼吸，每帧重绘。
+        bool hasEvoFx = Entity != null && !HideEvolveVisual && (Entity.IsEvolved || Entity.IsSuperEvolved);
+        if (_isCandidate || _canAttack || _selected || hasEvoFx)
         {
             _pulseTime += (float)delta;
             QueueRedraw();
@@ -327,13 +340,8 @@ public partial class BoardUnitWidget : Control
             int evoAtk = 0, evoLife = 0;
             if (HideEvolveVisual && (Entity.IsEvolved || Entity.IsSuperEvolved))
             {
-                var rules = CurrentController?.State?.Rules;
-                evoAtk = Entity.IsSuperEvolved
-                    ? (rules?.SuperEvolveBonusAttack ?? 3)
-                    : (rules?.EvolveBonusAttack ?? 2);
-                evoLife = Entity.IsSuperEvolved
-                    ? (rules?.SuperEvolveBonusLife ?? 3)
-                    : (rules?.EvolveBonusLife ?? 2);
+                var rules = CurrentController?.State?.Rules ?? MatchRules.CreateStandard();
+                (evoAtk, evoLife) = rules.EvolutionDelta(Entity.Def, Entity.IsSuperEvolved);
             }
 
             int shownAtk = Math.Max(0, Entity.Attack + VisualAttackOffset - evoAtk);
@@ -356,8 +364,53 @@ public partial class BoardUnitWidget : Control
 
         if (!HideEvolveVisual && (Entity.IsEvolved || Entity.IsSuperEvolved))
         {
-            Color glow = Entity.IsSuperEvolved ? SvWbTheme.AccentPurple : SvWbTheme.AccentGold;
-            DrawRect(new Rect2(0, 0, W, H), glow, false, 3f);
+            bool isSup = Entity.IsSuperEvolved;
+            float ep = 0.74f + 0.26f * Mathf.Sin(_pulseTime * (isSup ? 4.8f : 3.2f));
+            float cx = W * 0.5f;
+
+            if (isSup)
+            {
+                // 超进化：星界紫金三层呼吸流光圆角框 + 沿框巡游星点 + 顶部星翼冠
+                DrawRoundedGlow(new Rect2(-4f, -4f, W + 8f, H + 8f), 12f, new Color(0.68f, 0.30f, 1.0f, 0.24f * ep), 6.5f);
+                DrawRoundedGlow(new Rect2(-1.5f, -1.5f, W + 3f, H + 3f), 10f, new Color(0.84f, 0.48f, 1.0f, 0.88f * ep), 3.0f);
+                DrawRoundedGlow(new Rect2(1.5f, 1.5f, W - 3f, H - 3f), 8f, new Color(0.55f, 0.94f, 1.0f, 0.78f * ep), 1.4f);
+
+                // 顶部星翼紫金冠徽
+                DrawLine(new Vector2(cx - 22f, 2f), new Vector2(cx - 8f, -3f), new Color(0.95f, 0.82f, 1f, 0.92f), 2.2f);
+                DrawLine(new Vector2(cx + 22f, 2f), new Vector2(cx + 8f, -3f), new Color(0.95f, 0.82f, 1f, 0.92f), 2.2f);
+                var crown = new[] { new Vector2(cx, -8f), new Vector2(cx + 8f, 0f), new Vector2(cx, 7f), new Vector2(cx - 8f, 0f) };
+                var crownIn = new[] { new Vector2(cx, -4.5f), new Vector2(cx + 4.5f, 0f), new Vector2(cx, 4f), new Vector2(cx - 4.5f, 0f) };
+                DrawColoredPolygon(crown, new Color(0.76f, 0.34f, 1.0f, 0.98f));
+                DrawColoredPolygon(crownIn, new Color(1.0f, 0.96f, 0.82f, 0.98f));
+
+                // 2 颗沿边框巡游的白金流光星点
+                float perim = 2f * (W + H);
+                for (int k = 0; k < 2; k++)
+                {
+                    float d = ((_pulseTime * 95f + k * perim * 0.5f) % perim + perim) % perim;
+                    Vector2 sp = d < W ? new Vector2(d, 0f)
+                               : d < W + H ? new Vector2(W, d - W)
+                               : d < 2f * W + H ? new Vector2(W - (d - W - H), H)
+                               : new Vector2(0f, H - (d - 2f * W - H));
+                    DrawCircle(sp, 4.2f, new Color(0.72f, 0.94f, 1.0f, 0.45f * ep));
+                    DrawCircle(sp, 2.0f, new Color(1f, 1f, 1f, 0.95f));
+                }
+            }
+            else
+            {
+                // 普通进化：华丽鎏金双层圆角框 + 顶部鎏金羽徽 + 四角星点
+                DrawRoundedGlow(new Rect2(-3f, -3f, W + 6f, H + 6f), 11f, new Color(0.98f, 0.74f, 0.16f, 0.20f * ep), 5.0f);
+                DrawRoundedGlow(new Rect2(-0.8f, -0.8f, W + 1.6f, H + 1.6f), 9f, new Color(0.98f, 0.80f, 0.22f, 0.92f * ep), 2.6f);
+                DrawRoundedGlow(new Rect2(2f, 2f, W - 4f, H - 4f), 7f, new Color(1.0f, 0.95f, 0.72f, 0.62f * ep), 1.2f);
+
+                // 顶部鎏金菱形羽徽
+                DrawLine(new Vector2(cx - 17f, 1.5f), new Vector2(cx - 6f, -2f), new Color(1f, 0.88f, 0.42f, 0.9f), 2.0f);
+                DrawLine(new Vector2(cx + 17f, 1.5f), new Vector2(cx + 6f, -2f), new Color(1f, 0.88f, 0.42f, 0.9f), 2.0f);
+                var gem = new[] { new Vector2(cx, -6.5f), new Vector2(cx + 6.5f, 0f), new Vector2(cx, 5.5f), new Vector2(cx - 6.5f, 0f) };
+                var gemIn = new[] { new Vector2(cx, -3.5f), new Vector2(cx + 3.2f, 0f), new Vector2(cx, 3f), new Vector2(cx - 3.2f, 0f) };
+                DrawColoredPolygon(gem, new Color(0.96f, 0.72f, 0.14f, 0.98f));
+                DrawColoredPolygon(gemIn, new Color(1.0f, 0.97f, 0.82f, 0.98f));
+            }
         }
 
         // 候选态：金色呼吸瞄准圈。
@@ -425,19 +478,56 @@ public partial class BoardUnitWidget : Control
         if (_dimmed)
             DrawRect(new Rect2(0, 0, W, H), new Color(0.02f, 0.03f, 0.06f, 0.62f));
 
-        if (_selected) DrawRect(new Rect2(-3, -3, W + 6, H + 6), SvWbTheme.AccentCyan, false, 2.5f);
+        float glowPulse = 0.72f + 0.28f * Mathf.Sin(_pulseTime * 4.2f);
 
-        // 可攻击光环分两档：
-        //   绿圈 = 能攻击随从，也能打主战者
-        //   橙圈 = 只能攻击随从（对方有守护挡路、或自己带 cannot_attack_leaders、
-        //          或突进/进化当回合）
-        // 两者都画绿圈会让玩家误以为可以直接糊脸，点下去才被拒。
-        if (_canAttack && !_selected)
+        // 1) 可攻击多层圆角柔光呼吸外晕（翡翠绿=可打脸，琥珀金=仅突进撞随从）
+        if (_canAttack)
         {
-            var ring = _canAttackLeader
-                ? new Color(0.20f, 0.83f, 0.60f, 0.85f)   // 绿
-                : new Color(0.95f, 0.60f, 0.15f, 0.90f);  // 橙
-            DrawRect(new Rect2(-2, -2, W + 4, H + 4), ring, false, 2.5f);
+            Color glowMain = _canAttackLeader
+                ? new Color(0.18f, 0.88f, 0.58f)   // 翡翠绿
+                : new Color(0.98f, 0.64f, 0.14f);  // 琥珀金
+            Color glowCore = _canAttackLeader
+                ? new Color(0.70f, 1.00f, 0.86f)
+                : new Color(1.00f, 0.92f, 0.60f);
+
+            // 三层由宽到窄的圆角柔光外晕
+            DrawRoundedGlow(new Rect2(-6f, -6f, W + 12f, H + 12f), 14f, glowMain with { A = 0.16f * glowPulse }, 6.0f);
+            DrawRoundedGlow(new Rect2(-3.5f, -3.5f, W + 7f, H + 7f), 12f, glowMain with { A = 0.36f * glowPulse }, 3.2f);
+            DrawRoundedGlow(new Rect2(-1.8f, -1.8f, W + 3.6f, H + 3.6f), 10f, glowCore with { A = 0.90f * glowPulse }, 1.6f);
+        }
+
+        // 2) 选中态：移除旧青色光框，改为「微放大抬升 + 底部金色聚光底座 + 底部呼吸金菱向上箭头」
+        if (_selected)
+        {
+            float cx = W * 0.5f;
+            float bob = Mathf.Sin(_pulseTime * 5.2f) * 2.4f;
+
+            // 底部双层金色聚光底座（扁椭圆）
+            DrawSetTransform(new Vector2(cx, H + 3f), 0f, new Vector2(1.0f, 0.30f));
+            DrawCircle(Vector2.Zero, 34f, new Color(1.0f, 0.84f, 0.28f, 0.22f * glowPulse));
+            DrawCircle(Vector2.Zero, 20f, new Color(1.0f, 0.94f, 0.62f, 0.42f * glowPulse));
+            DrawSetTransform(Vector2.Zero, 0f, Vector2.One);
+
+            // 底部正中向上指的金色菱形小箭头（带深色轮廓 + 白金高光核）
+            float ay = H + 10f + bob;
+            var outerPts = new[]
+            {
+                new Vector2(cx, ay - 8.5f),
+                new Vector2(cx + 8.5f, ay + 1.0f),
+                new Vector2(cx, ay + 7.5f),
+                new Vector2(cx - 8.5f, ay + 1.0f),
+            };
+            var innerPts = new[]
+            {
+                new Vector2(cx, ay - 5.2f),
+                new Vector2(cx + 4.8f, ay + 0.8f),
+                new Vector2(cx, ay + 4.5f),
+                new Vector2(cx - 4.8f, ay + 0.8f),
+            };
+            var outlinePts = new[] { outerPts[0], outerPts[1], outerPts[2], outerPts[3], outerPts[0] };
+            DrawColoredPolygon(outerPts, new Color(0.98f, 0.78f, 0.18f, 0.96f));
+            DrawColoredPolygon(innerPts, new Color(1.00f, 0.97f, 0.78f, 0.98f));
+            DrawPolyline(outlinePts, new Color(0.18f, 0.08f, 0.02f, 0.90f), 1.5f, antialiased: true);
         }
 
         // ---- 关键词与光环贴图 ----
@@ -454,6 +544,33 @@ public partial class BoardUnitWidget : Control
             DrawArc(new Vector2(W * 0.5f, H * 0.5f), 40f + r, 0, Mathf.Tau, 36,
                     new Color(0.35f, 1.0f, 0.55f, a * 0.9f), 3f);
         }
+    }
+
+    /// <summary>绘制平滑抗锯齿圆角外框（用于可攻击多层柔光呼吸外晕）。</summary>
+    private void DrawRoundedGlow(Rect2 r, float radius, Color col, float width)
+    {
+        float cr = Mathf.Min(radius, Mathf.Min(r.Size.X, r.Size.Y) * 0.5f);
+        const int seg = 5;
+        var pts = new Vector2[(seg + 1) * 4 + 1];
+        int idx = 0;
+        Vector2[] centers =
+        {
+            new(r.End.X - cr, r.Position.Y + cr),
+            new(r.End.X - cr, r.End.Y - cr),
+            new(r.Position.X + cr, r.End.Y - cr),
+            new(r.Position.X + cr, r.Position.Y + cr),
+        };
+        float[] startAngles = { -Mathf.Pi * 0.5f, 0f, Mathf.Pi * 0.5f, Mathf.Pi };
+        for (int c = 0; c < 4; c++)
+        {
+            for (int s = 0; s <= seg; s++)
+            {
+                float a = startAngles[c] + (Mathf.Pi * 0.5f) * s / seg;
+                pts[idx++] = centers[c] + new Vector2(Mathf.Cos(a), Mathf.Sin(a)) * cr;
+            }
+        }
+        pts[idx] = pts[0];
+        DrawPolyline(pts, col, width, antialiased: true);
     }
 
     /// <summary>绘制关键词外框与角落徽章。</summary>

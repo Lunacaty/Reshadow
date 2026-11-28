@@ -24,6 +24,9 @@ public interface IVmWorld
     /// <summary>随机源。联机时必须由服务端播种，不能各自 new Random()。</summary>
     Random Rng { get; }
 
+    /// <summary>读取包含常驻修正的当前费用。</summary>
+    int EffectiveCost(RuntimeEntity entity) => Math.Max(0, entity?.Cost ?? 0);
+
     /// <summary>
     /// 按「身份 + 流水号」取活体实体。
     /// 已离场或流水号已变（回手再打出）则返回 null。
@@ -147,6 +150,10 @@ public interface IVmWorld
 
     /// <summary>把某玩家的牌库标记为「含胜利的卡牌」（Mjerrabaine 纹章机制）。</summary>
     void SetVictoryCard(int playerId) { }
+
+    void GrantExtraTurns(int playerId, int count) { }
+
+    void WinMatch(int playerId) { }
 
     /// <summary>
     /// 实体是否有效持有某关键词（含光环授予）。

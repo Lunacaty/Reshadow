@@ -60,7 +60,17 @@ public sealed class GameSchema
         => GetOrRegister(Counters, name, source);
 
     public SymbolId<KeywordTag> Keyword(string name, string source = "builtin")
-        => GetOrRegister(Keywords, name, source);
+        => GetOrRegister(Keywords, name?.ToLowerInvariant() switch
+        {
+            "attack_by_life" => "combat_damage_by_life",
+            "ignore_guard" => "ignores ward",
+            "can_evolve_without_ep" => "free_evolve",
+            "not_be_attacked" => "intimidate",
+            "no_fanfare" => "suppress_fanfare",
+            "untouchable" => "aura",
+            "not_be_attacked_by_low_attack" => "cannot_be_attacked_by_attack",
+            _ => name,
+        }, source);
 
     public SymbolId<TraitTag> Trait(string name, string source = "builtin")
         => GetOrRegister(Traits, name, source);
@@ -103,6 +113,7 @@ public sealed class GameSchema
         // 狂乱（Wrath）：本局**自己回合内**我方主战者累计受伤次数。
         // 「If you're in Wrath, ...」类条件靠它判定，此前全仓没有任何计数点。
         ("wrath", 0, 999),
+        ("deck_cards_added_to_hand_this_turn", 0, 999),
         ("X", 0, 999), ("Y", 0, 999), ("Z", 0, 999),
         ("turn_play", 0, 99),
         ("match_play", 0, 999),
@@ -118,6 +129,8 @@ public sealed class GameSchema
         // 协作（Rally）：本局对战中已进入过战场的己方随从总数。
         // 不含当前正在上场的这张（入场曲结算完才 +1），护符不算。
         ("rally", 0, 999),
+        ("burial_rite", 0, 999),
+        ("burial_rite_this_turn", 0, 999),
         ("evolve_count", 0, 99),
         // 融合有三个语义完全不同的计数器，卡面用哪个必须逐个对：
         //   fuse_count —— 融合**次数**        「If you've Fused to this card」
@@ -131,6 +144,7 @@ public sealed class GameSchema
         // 奥义槽 = 当前回合数 + 本卡在手时自己随从进化/超进化的次数。
         // 奥义 >= 10 可发动，解放奥义 >= 15。
         ("skybound_gauge", 0, 99),
+        ("union_burst_gauge", 0, 999),
         // 以下三个是 ConditionCompiler 会生成的条件计数器。
         // 必须与编译期用同一份内置表：SymbolId 的 Id 由注册顺序分配，
         // 运行期单独注册会整体错位，让卡面 AST 里的 ctr: 读到别的计数器
@@ -138,6 +152,43 @@ public sealed class GameSchema
         ("distinct_base_costs_played", 0, 99),
         ("ced_engage", 0, 99),
         ("damage_dealt_this_turn", 0, 999),
+        // 能力回复合计 / 受伤、弃牌、回复、激奏、结晶、牌堆入手等回合/本局计数
+        ("last_healed_amount", 0, 999),
+        ("leader_damaged_this_turn", 0, 999),
+        ("leader_damaged_last_turn", 0, 999),
+        ("leader_damage_this_turn", 0, int.MaxValue),
+        ("leader_damage_last_opponent_turn", 0, int.MaxValue),
+        ("evolutions_this_turn", 0, int.MaxValue),
+        ("evolutions_last_own_turn", 0, int.MaxValue),
+        ("discard_this_turn", 0, 999),
+        ("leader_healed_this_turn", 0, 999),
+        ("deck_cards_added_to_hand_this_match", 0, 999),
+        ("accelerate_count", 0, 999),
+        ("accelerate_this_turn", 0, 999),
+        ("crystallize_count", 0, 999),
+        ("crystallize_this_turn", 0, 999),
+        // 共鸣转变次数：本局中主战者由非共鸣（牌库奇数）转变为共鸣（牌库偶数）的累计次数。
+        ("resonance_count", 0, 999),
+        // 单次动作实际移动/破坏/放逐/舍弃/回手计数（防止编译期与运行期动态注册串号）
+        ("last_moved_count", 0, 999),
+        ("cards_returned_to_hand", 0, 999),
+        ("cards_destroyed_by_ability", 0, 999),
+        ("cards_discarded_by_ability", 0, 999),
+        ("cards_burned_by_draw", 0, 999),
+        ("cards_banished_by_ability", 0, 999),
+        // 回手能力发动次数（本局）、本回合因回手能力离场张数、本回合亡者召还次数
+        ("bounce_count", 0, 999),
+        ("bounce_this_turn", 0, 999),
+        ("reanimate_this_turn", 0, 999),
+        // 本局通过己方能力触发变身的次数
+        ("transform_count", 0, 999),
+        // 本局发动「舍弃自己的手牌」能力次数、土之秘术次数与已消耗蓄积总数、已消耗EP总数、加入牌堆的创造物随从数
+        ("discard_ability_count", 0, 999),
+        ("earth_rite_count", 0, 999),
+        ("earth_sigil_consumed", 0, 999),
+        ("turns_played_4_cards", 0, 99),
+        ("spent_ep_this_match", 0, 999),
+        ("artifacts_added_to_deck", 0, 999),
     };
 
     public static readonly string[] BuiltinKeywords =
@@ -153,7 +204,9 @@ public sealed class GameSchema
         // 带参关键词与派生限制。不注册的话 check_keywords.py 扫不到，
         // 写入端与读取端名字写岔了也没人发现（damage_taken_bonus 就出过这种事）。
         "damage_taken_bonus", "max_attacks_per_turn", "cannot_attack_leaders",
-        "cannot_attack_followers", "targeting_restriction",
+        "cannot_attack_followers", "targeting_restriction", "combat_damage_by_life",
+        "redirect_damage_to_enemy_leader",
+        "maneuver",
 
         // 免点数进化。持有这些关键词的随从，即使 EP / SEP 为 0 也能手动进化，
         // 且进化时不扣点。
@@ -167,6 +220,13 @@ public sealed class GameSchema
         //   immune_effects_except_stats 同上，但放行攻防加减
         "immune_damage", "immune_combat_damage", "immune_ability_damage",
         "immune_effects", "immune_effects_except_stats",
+        "destroy_instead_of_banish",
+        "suppress_turn_start_pp_growth",
+        "cannot_be_attacked_by_attack",
+        "cannot_attack_followers_without_ward", "taunt_only_me", "enable_vengeance",
+        "enable_avarice", "enable_wrath", "cannot_evolve_with_ep", "cannot_reduce_pp",
+        "suppress_spell", "suppress_amulet", "suppress_invoke", "heal_cap_one",
+        "double_fanfare_once", "double_last_words_once",
     };
 
     /// <summary>构造一份装好内置词条的 schema。</summary>
