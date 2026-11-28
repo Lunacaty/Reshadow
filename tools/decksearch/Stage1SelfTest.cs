@@ -692,6 +692,45 @@ internal static class Stage1SelfTest
         if (stdPoolCfg.EnabledPackIds.Any(p => p.StartsWith("testset", StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("official-standard.pool.json 仍混入回归测试假卡包 testset！");
 
+        // (L) 跨卡池适配在「无 encoder + 词表卡数不匹配」时必须给出可诊断的异常，
+        //     而不是把 null 塞进 ProcessStartInfo.ArgumentList（那会抛 ArgumentNullException，
+        //     且错误信息完全不指向真实原因）。
+        {
+            string wrongAst = Path.Combine(Path.GetTempPath(), $"sv2_wrong_ast_{Guid.NewGuid():N}.json");
+            string fakeCkpt = Path.Combine(Path.GetTempPath(), $"sv2_fake_{Guid.NewGuid():N}.pt");
+            try
+            {
+                // 造一份卡数必然不等于 runtime 的有效 ast_bank
+                File.WriteAllText(wrongAst, "{\"poolId\":\"probe\",\"clans\":[],\"tokenVocab\":{\"PAD\":0,\"UNK\":1},\"cards\":[]}");
+                File.WriteAllBytes(fakeCkpt, new byte[64]);
+                bool threwDiagnostic = false;
+                try
+                {
+                    Omega.ManagedCudaInferencer.EnsurePoolCompatibleWeightsEx(
+                        gameRoot, wrongAst, fakeCkpt,
+                        Path.Combine(Path.GetTempPath(), $"sv2_fake_{Guid.NewGuid():N}.rnet"),
+                        runtime.AllCards.Count, encoder: null);
+                }
+                catch (InvalidOperationException ex)
+                {
+                    threwDiagnostic = ex.Message.Contains("跨卡池零样本适配");
+                }
+                catch (ArgumentNullException)
+                {
+                    throw new InvalidOperationException(
+                        "EnsurePoolCompatibleWeightsEx 在 encoder==null 且词表不匹配时把 null 传进了 ArgumentList（ArgumentNullException）。");
+                }
+                if (!threwDiagnostic)
+                    throw new InvalidOperationException(
+                        "EnsurePoolCompatibleWeightsEx 未在「无 encoder + 词表不匹配」时抛出可诊断异常，可能静默走错路径。");
+            }
+            finally
+            {
+                try { if (File.Exists(wrongAst)) File.Delete(wrongAst); } catch { }
+                try { if (File.Exists(fakeCkpt)) File.Delete(fakeCkpt); } catch { }
+            }
+        }
+
         // (K) 零样本留出卡在**训练编码路径**上必须与实战/自对弈完全同口径：
         //     带掩码时走 c_idx <= -2（纯 AST），不带掩码时走 c_idx >= 0（ID 残差）。
         //     这条断言把「掩码是否真的传到了每一层」变成可观测量，杜绝再次漏传。
@@ -1006,12 +1045,25 @@ internal static class Stage1SelfTest
         artRunner.ConfirmMulligan();
         var artTrait = artState.Schema.Trait("创造物");
         var artDeckKey = artState.Schema.Counter("artifacts_added_to_deck");
-        // 夹具必须自带带「创造物」兵种的加入牌堆历史，否则这条断言会退化成 0 == 0 的空跑。
-        var artDef = runtime.AllCards.Values.FirstOrDefault(c => !c.IsToken && c.Kind == CardKind.Follower
-            && (c.Traits?.Contains(artTrait) ?? false));
-        if (artDef != null)
+        // 夹具必须是**衍生物**创造物（IsToken == true），这才是真实场景：
+        // sv1/sv2 复仇者洗入牌堆的创造物（解析/古老/神秘/璀璨的创造物 #9007xxxx）几乎全是衍生物。
+        // 而内核 NotifyAddedToDeck 的计数口径是「Kind == Follower && 带创造物兵种」，**不看 IsToken**。
+        // 上一版夹具和被测代码同时多了 IsToken: false，两边一起错、断言恒等，所以没能发现偏差。
+        // 这里刻意用衍生物，让「多算 IsToken: false」的实现在此必红。
+        var artDef = runtime.AllCards.Values.FirstOrDefault(c => c.IsToken && c.Kind == CardKind.Follower
+            && (c.Traits?.Contains(artTrait) ?? false))
+            ?? runtime.AllCards.Values.FirstOrDefault(c => c.Kind == CardKind.Follower
+                && (c.Traits?.Contains(artTrait) ?? false));
+        if (artDef == null)
+            throw new InvalidOperationException("夹具失败：卡池中找不到带「创造物」兵种的随从，该断言无法验证。");
         {
-            var artEnt = artState.CreateEntity(artDef.CardId, ZoneRef.Deck, 1);
+            // 关键：实体必须放在**公开区**（墓地），而不是对手牌库。
+            // ReconcileOpponentHiddenHistory 会把「仍在暗牌区」的历史快照重拍成决定化实体 ——
+            // 那是战争迷雾隔离的正确行为（暗牌身份不得泄漏），但放进去的夹具卡会被
+            // 重新绑定成别的卡，兵种随之丢失，断言就只能测到「重绑后还剩什么」。
+            // 真实场景里创造物洗入牌堆后一旦被抽上手并打出，就已经离开暗牌区、
+            // 其历史快照依 100% 公开记忆保留原样 —— 这才是这条计数器要覆盖的情形。
+            var artEnt = artState.CreateEntity(artDef.CardId, ZoneRef.Cemetery, 1);
             artEnt.Traits.Add(artTrait);
             artState.Players[1].AddedToDeckThisMatch.Add(artEnt.TakeSnapshot());
         }
@@ -1022,10 +1074,14 @@ internal static class Stage1SelfTest
             var artClone = artState.CloneDeterminized(0, 9400 + s, runeCards, null);
             int cloneArtifacts = artClone.ReadCounter(1, artClone.Schema.Counter("artifacts_added_to_deck"));
             int histArtifacts = artClone.Players[1].AddedToDeckThisMatch.Count(snap =>
-                snap?.Def is { IsToken: false, Kind: CardKind.Follower }
+                snap?.Def is { Kind: CardKind.Follower }
                 && (snap.Traits.Contains(artTrait) || (snap.Def.Traits != null && snap.Def.Traits.Contains(artTrait))));
             if (cloneArtifacts != histArtifacts)
                 throw new InvalidOperationException($"决定化克隆的 artifacts_added_to_deck={cloneArtifacts} 与重写后的 AddedToDeckThisMatch 历史快照中的创造物数={histArtifacts} 不一致。");
+            // 关键：计数必须真的 > 0。若实现又退回 IsToken: false，这里必红。
+            if (histArtifacts <= 0)
+                throw new InvalidOperationException("创造物计数重算把衍生物创造物清零了（IsToken: false 回归）："
+                    + $"夹具用的是 IsToken={artDef.IsToken} 的 {artDef.CardId}，历史快照里应至少 1 张。");
         }
 
         // (J) 空后验（Count == 0）必须仍走信念采样，绝不能回退成「直接洗对手真实暗牌」。

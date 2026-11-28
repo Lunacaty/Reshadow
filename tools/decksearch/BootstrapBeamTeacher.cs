@@ -48,6 +48,19 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
     public bool LastSearchFoundLethal { get; private set; }
     public double LastBestScore { get; private set; }
 
+    /// <summary>
+    /// 上一次 AnswerPendingChoice 的答案是否有**束搜索支撑**：
+    ///   · true  —— 命中了根部空闲态 StepAndBranchAll 真实克隆束搜索排好的计划，
+    ///             或 SelectTarget 由 ScoreTarget 按公开场面做了明确价值排序；
+    ///   · false —— 队列未命中，退回无克隆启发式兜底（随机刷新的 DiscoverCard、
+    ///             学生改道后的未预排 SelectMode 等）。
+    ///
+    /// 外部录制器必须据此决定是否落盘高置信度标签：启发式兜底虽然能让对局正常推进，
+    /// 但它不是树搜索的结论，把它标成 0.94/0.96 的「专家正解」就是把噪声写成监督信号
+    /// —— 这正是上一版把「恒选第 0 项」灌回训练集的机制。
+    /// </summary>
+    public bool LastChoiceWasSearched { get; private set; }
+
     public BootstrapBeamTeacher(
         CardPoolRuntime pool,
         ConstructedDeck ownDeck,
@@ -97,16 +110,16 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
     /// 回合开始/结束自动触发的 SelectMode、以及 DAgger 中学生改道后专家队列被清空的情况。
     ///
     /// 能否克隆复现，判据必须是 MatchRunner.AttachPlaying 的**同一个守卫**：
-    /// 只要 runner.IsWaitingForInput 为真，AttachPlaying 就会抛
-    /// 「禁止在存在未决选择（IsWaitingForInput）的挂起态附着克隆运行器」。
+    /// 关键事实：调用本方法的每一处都在 `runner.PendingChoice != null` 之后，
+    /// 因此 `runner.IsWaitingForInput` **恒为 true**，`AttachPlaying` 必然抛异常 ——
+    /// 克隆评估在挂起态是架构上不可能的，不能写在那条路径上。
     ///
-    /// 而 IsWaitingForInput = (_preAction != null || _vm.Pending != null)，
-    /// 所以只看 runner.PreAction == null 是不够的：结算中途挂起（如 DiscoverCard 由
-    /// CardVm 的 Block(new PendingChoice{...}) 产生）正是 _vm.Pending != null 且 PreAction == null，
-    /// 那种情况下放行会直接抛异常。这里统一按 IsWaitingForInput 判定。
-    ///
-    /// 不能克隆时的退路是「按候选原始顺序取 MinSelect 个」——至少保证多选抉择拿到合法组合，
-    /// 而不是把模式序号当 EntityId 去查表。
+    /// 所以这里是一个**无需克隆的真实启发式打分器**：
+    ///   · DiscoverCard / PlayVariant：按候选卡面的角色与当前局势（血量危局、可用 PP、
+    ///     敌方场攻）打分，而不是恒取 distinct[0]；
+    ///   · SelectMode：按分支解析出的解场/回血/直伤/铺场收益，结合局势打分。
+    /// 它是启发式，不宣称等价于束搜索；外部录制器通过 `LastChoiceWasSearched`
+    /// 判断这一步是否具备树搜索支撑，据此决定是否落盘高置信度标签。
     /// </summary>
     public int[] SearchImmediateChoice(MatchRunner runner, PendingChoice prompt, int seed)
     {
@@ -114,12 +127,6 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
         if (distinct.Length == 0) return Array.Empty<int>();
         if (distinct.Length <= prompt.MinSelect)
             return distinct.Take(prompt.MinSelect).ToArray();
-
-        if (runner.IsWaitingForInput)
-        {
-            // 与 AttachPlaying 的守卫同源：挂起态无法克隆复现，只做保守合法裁剪。
-            return distinct.Take(prompt.MinSelect).ToArray();
-        }
 
         int need = prompt.MinSelect;
         List<int[]> combos = new();
@@ -145,32 +152,143 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
         }
         if (combos.Count == 0) return distinct.Take(need).ToArray();
 
-        var summary = _deckSummary ?? InferLiveSummary(runner.State, prompt.PlayerId);
+        // 逐个组合打分：分数来自「当前局面 + 候选内容」的静态评估，不做任何状态克隆。
         double bestScore = double.NegativeInfinity;
         int[] best = null;
         for (int ci = 0; ci < combos.Count; ci++)
         {
-            var clone = runner.State.CloneFastExact(Seeds.Combine(seed, 500 + ci));
-            var cRunner = MatchRunner.AttachPlaying(clone, runner);
-            if (cRunner.PendingChoice is not { } cp) continue;
-            if (!cp.Candidates.Intersect(combos[ci]).Count().Equals(combos[ci].Length)) continue;
-            if (!cRunner.SubmitChoice(cp.ChoiceId, combos[ci]) && cRunner.Phase != MatchPhase.Finished) continue;
-
-            // 消解确定性后续必选，回到可评估的空闲态。
-            int guard = 0;
-            while (cRunner.PendingChoice is { } sub && cRunner.Phase != MatchPhase.Finished && guard++ < 12)
-            {
-                var ans = RankChoiceOptions(cRunner, sub, summary).FirstOrDefault()
-                          ?? sub.Candidates.Take(sub.MinSelect).ToArray();
-                if (!cRunner.SubmitChoice(sub.ChoiceId, ans) && cRunner.Phase != MatchPhase.Finished) break;
-            }
-            if (cRunner.Vm.Status == VmStatus.Faulted) continue;
-
-            double sc = EvaluateState(clone, prompt.PlayerId, summary,
-                cRunner.Phase == MatchPhase.Finished || cRunner.ActivePlayer != prompt.PlayerId, depth: 1);
+            double sc = 0;
+            foreach (int id in combos[ci]) sc += ScoreChoiceCandidate(runner, prompt, id);
             if (sc > bestScore) { bestScore = sc; best = combos[ci]; }
         }
         return best ?? distinct.Take(need).ToArray();
+    }
+
+    /// <summary>
+    /// 挂起态下对单个候选项打分（不做任何状态克隆）。
+    ///
+    /// 分两类候选：
+    ///   · 卡号候选（DiscoverCard / PlayVariant）：候选值是 CardId，读卡面角色与费用，
+    ///     结合「己方濒死 → 优先守护/回血/解场」「敌方场面大 → 优先 AOE」等局势权重；
+    ///   · 模式候选（SelectMode）：候选值是模式下标，从当前帧或卡面 BranchModeNode 取分支，
+    ///     解析解场/回血/直伤/铺场收益后按局势加权。
+    ///
+    /// 明确不做的事：绝不读取敌方暗牌的 CardId / 攻防（战争迷雾），
+    /// 也绝不返回「恒定第 0 项」—— 那正是上一版把毒标签灌回训练集的根因。
+    /// </summary>
+    private double ScoreChoiceCandidate(MatchRunner runner, PendingChoice prompt, int candidate)
+    {
+        var st = runner.State;
+        int me = prompt.PlayerId;
+        var own = st.Players[me];
+        var foe = st.Players[1 - me];
+
+        int foeBoardAtk = foe.Board
+            .Where(e => e.Def?.Kind == CardKind.Follower && !st.HasEffectiveKeyword(e, st.Schema.Keyword("cannot_attack")))
+            .Sum(e => Math.Max(0, e.Attack));
+        int ownWardLife = own.Board
+            .Where(e => e.Def?.Kind == CardKind.Follower && st.HasEffectiveKeyword(e, st.Schema.Keyword("ward")))
+            .Sum(e => Math.Max(0, e.Life));
+        bool lethalThreat = foeBoardAtk - ownWardLife >= own.Leader.Life || own.Leader.Life <= 7;
+        int foeFollowerCount = foe.Board.Count(e => e.Def?.Kind == CardKind.Follower);
+        int availPp = st.ReadCounter(me, st.Schema.Counter("pp")) + own.BonusPp;
+
+        // ---- 模式候选：解析分支效果（SelectMode 的候选是下标）----
+        var sourceEntity = runner.PreAction?.Subject;
+        if (sourceEntity == null && runner.Vm.Frames.LastOrDefault()?.Scope.Source is { } srcRef)
+            sourceEntity = st.GetLive(srcRef.EntityId, srcRef.EntrySerial);
+        var frame = runner.Vm.Frames.LastOrDefault();
+        var branches = (frame != null && frame.Ip >= 0 && frame.Ip < frame.Code.Count
+            ? frame.Code[frame.Ip] as BranchModeNode : null)?.Options;
+        if (branches != null && candidate >= 0 && candidate < branches.Count)
+        {
+            var (aid, harm, aoeDmg, healAmt) = AnalyzeModeBranchForScoring(branches[candidate]);
+            double s = aid + harm;
+            if (aoeDmg > 0)
+                s += foe.Board.Count(e => e.Def?.Kind == CardKind.Follower
+                        && e.Life <= aoeDmg
+                        && !st.HasEffectiveKeyword(e, st.Schema.Keyword("barrier"))) * 3.0;
+            if (lethalThreat && healAmt > 0) s += healAmt * 2.0;
+            if (foeFollowerCount <= 1 && aoeDmg > 0) s -= 4.0;  // 单只杂毛不值得交 AOE
+            return s;
+        }
+
+        // ---- 卡号候选：按卡面角色与局势打分 ----
+        if (!_pool.AllCards.TryGetValue(candidate, out var def) || def == null) return 0;
+        var roles = GetRoles(candidate, def);
+        double v2 = 0;
+        int cost = def.BaseCost;
+        if (cost <= availPp) v2 += 1.0; else v2 -= 2.0;      // 打不出的牌价值低
+        if (roles.HasFlag(TacticalRole.HasWard) && lethalThreat) v2 += 6.0;
+        if (roles.HasFlag(TacticalRole.HealsLeader) && lethalThreat) v2 += 5.0;
+        if (roles.HasFlag(TacticalRole.BoardAoeClear))
+            v2 += foeFollowerCount >= 2 ? 3.0 + foeFollowerCount : -3.0;
+        if (roles.HasFlag(TacticalRole.SingleRemoval))
+            v2 += foeFollowerCount > 0 ? 2.5 : -1.0;
+        if (roles.HasFlag(TacticalRole.HasStorm)) v2 += 2.0;
+        if (roles.HasFlag(TacticalRole.TerminalBoss)) v2 += 2.5;
+        if (roles.HasFlag(TacticalRole.DrawsCards)) v2 += 1.2;
+        if (roles.HasFlag(TacticalRole.SpellboostPayoff) || roles.HasFlag(TacticalRole.ComboScaling))
+            v2 += 1.5;
+        v2 += Math.Max(0, def.BaseAttack) * 0.15 + Math.Max(0, def.BaseLife) * 0.12;
+        return v2;
+    }
+
+    /// <summary>
+    /// 解析模式分支的战术收益（解场伤害 / 单体伤害 / 主战者回血 / 铺场增益）。
+    ///
+    /// 与 OmegaEncoder 里同名逻辑同源，但这里**只用于候选排序**，
+    /// 不做任何「依据敌方隐藏信息」的判断：分支内容来自卡面 AST，
+    /// 是否命中敌方随从只按公开场面计数。
+    /// </summary>
+    private static (double Aid, double Harm, int AoeDmg, int HealAmt) AnalyzeModeBranchForScoring(
+        IEnumerable<EffectNode> nodes)
+    {
+        double aid = 0, harm = 0;
+        int aoeDmg = 0, healAmt = 0;
+        foreach (var n in nodes ?? Enumerable.Empty<EffectNode>())
+        {
+            switch (n)
+            {
+                case DealDamageNode d:
+                {
+                    int dv = d.Amount is { Op: NumOp.Const } c ? c.Value : 3;
+                    harm += dv * 0.8;
+                    aoeDmg = Math.Max(aoeDmg, dv);
+                    break;
+                }
+                case RestoreLifeNode r:
+                {
+                    int rv = r.Amount is { Op: NumOp.Const } rc ? rc.Value : 3;
+                    aid += rv * 0.6;
+                    healAmt += rv;
+                    break;
+                }
+                case MoveZoneNode m when m.IsDestroy || m.ToZone == ZoneRef.Banished:
+                    harm += 3.0;
+                    break;
+                case SpawnCardNode:
+                    aid += 2.0;
+                    break;
+                case ModifyStatsNode:
+                    aid += 1.8;
+                    break;
+                case ModifyCounterNode:
+                    aid += 1.4;
+                    break;
+                case ConditionalNode cond:
+                {
+                    var t = AnalyzeModeBranchForScoring(cond.Then);
+                    var e = AnalyzeModeBranchForScoring(cond.Else);
+                    aid += Math.Max(t.Aid, e.Aid);
+                    harm += Math.Max(t.Harm, e.Harm);
+                    aoeDmg = Math.Max(aoeDmg, Math.Max(t.AoeDmg, e.AoeDmg));
+                    healAmt += Math.Max(t.HealAmt, e.HealAmt);
+                    break;
+                }
+            }
+        }
+        return (aid, harm, aoeDmg, healAmt);
     }
 
     public int[] Mulligan(BattleState state, int player)
@@ -366,15 +484,26 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
                 && planned.Length <= prompt.MaxSelect
                 && planned.All(id => prompt.Candidates.Contains(id)))
             {
+                // 命中根部空闲态束搜索排好的计划：这才是「有搜索支撑」的答案。
+                LastChoiceWasSearched = true;
                 return planned;
             }
         }
+
+        // 以下全是队列未命中的兜底路径：如实标记为「未经束搜索验证」。
+        LastChoiceWasSearched = false;
         var summary = _deckSummary ?? InferLiveSummary(runner.State, prompt.PlayerId);
-        // 队列未命中且是「没有客观优劣」的三类抉择时，必须现场做一次真实克隆评估。
-        // 直接 RankChoiceOptions(...).FirstOrDefault() 会恒返回 distinct[0]，
-        // 等于把「永远选第 0 项」当成专家意见写进训练标签。
+
+        // 模式 / 变体 / 发现三类抉择：RankChoiceOptions 对它们只能给出候选顺序，
+        // FirstOrDefault() 恒等于第 0 项。改走无克隆启发式打分，至少按局势选出一个合理解，
+        // 而不是「永远选第 0 项」；但因为没有树搜索支撑，外部不应据此落盘高置信度标签。
         if (prompt.Kind is ChoiceKind.SelectMode or ChoiceKind.PlayVariant or ChoiceKind.DiscoverCard)
             return SearchImmediateChoice(runner, prompt, Seeds.Combine(prompt.ChoiceId, prompt.PlayerId));
+
+        // SelectTarget 是唯一例外：ScoreTarget 依据**公开场面**做过明确价值排序，
+        // 这个排序本身是可验证的专家判断（守护/斩杀/换牌都按公开信息算），故视为有支撑。
+        if (prompt.Kind == ChoiceKind.SelectTarget)
+            LastChoiceWasSearched = true;
 
         return RankChoiceOptions(runner, prompt, summary).FirstOrDefault()
             ?? prompt.Candidates.Take(prompt.MinSelect).ToArray();
@@ -511,6 +640,7 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
             answer ??= prompt.Kind is ChoiceKind.SelectMode or ChoiceKind.PlayVariant or ChoiceKind.DiscoverCard
                 ? SearchImmediateChoice(simRunner, prompt, Seeds.Combine(prompt.ChoiceId, safety))
                 : RankChoiceOptions(simRunner, prompt, summary).FirstOrDefault();
+            // 注：此处在推演里消解次级抉择，结果不进训练集，故不更新 LastChoiceWasSearched。
             answer ??= prompt.Candidates.Take(prompt.MinSelect).ToArray();
             if (!simRunner.SubmitChoice(prompt.ChoiceId, answer) && simRunner.Phase != MatchPhase.Finished)
                 return false;
@@ -744,7 +874,9 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
             sourceEntity = state.GetLive(srcRef.EntityId, srcRef.EntrySerial);
         var srcRoles = sourceEntity?.Def != null ? GetRoles(sourceEntity.Def.CardId, sourceEntity.Def) : TacticalRole.None;
 
-        var entityLookup = new[] { ZoneRef.Board, ZoneRef.Hand, ZoneRef.Cemetery, ZoneRef.Banished, ZoneRef.Leader, ZoneRef.ExArea, ZoneRef.CrestArea }
+        // 必须包含 ZoneRef.Deck：牌库定向检索的候选实体就在牌库里，漏掉会让所有候选
+        // 查表失败、打分一律为 0（退化成永远盲拿第 0 张）。
+        var entityLookup = new[] { ZoneRef.Board, ZoneRef.Hand, ZoneRef.Cemetery, ZoneRef.Banished, ZoneRef.Leader, ZoneRef.ExArea, ZoneRef.CrestArea, ZoneRef.Deck }
             .SelectMany(z => state.EnumerateZone(z, -1))
             .GroupBy(e => e.EntityId)
             .ToDictionary(g => g.Key, g => g.First());
@@ -770,10 +902,28 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
 
             if (ent.PlayerId != me)
             {
+                // 战争迷雾：敌方的暗手牌 / 牌库 / 未公开 ExArea 绝不允许按真实攻防打分。
+                // 放入 ZoneRef.Deck 之后这条守卫是硬要求 —— 否则一个针对敌方牌库的干扰抉择
+                // 会按真实 CardDef 给出最优解，等于透视。
+                if (!ent.IsRevealed && ent.Zone is ZoneRef.Hand or ZoneRef.Deck or ZoneRef.ExArea)
+                    return 1.0;
                 if (ent.Zone == ZoneRef.Leader)
                     return state.Players[1 - me].Leader.Life <= 5 ? 30.0 : 4.0;
                 bool isWard = state.HasEffectiveKeyword(ent, state.Schema.Keyword("ward"));
                 return ent.Attack * 1.5 + ent.Life * 0.7 + (isWard ? 4.5 : 0);
+            }
+
+            // 己方牌库检索：候选对本人合法可见（内核只把候选下发给本人），
+            // 按战术价值打分，让「定向检索」真正具备启发式区分度。
+            if (ent.Zone == ZoneRef.Deck && ent.PlayerId == me)
+            {
+                double deckVal = 1.0 - Math.Min(4.0, Math.Max(0, ent.Def.BaseCost)) * 0.2;
+                if (tRoles.HasFlag(TacticalRole.TerminalBoss)) deckVal += 3.0;
+                if (tRoles.HasFlag(TacticalRole.BoardAoeClear)) deckVal += 2.0;
+                if (tRoles.HasFlag(TacticalRole.DrawsCards)) deckVal += 1.5;
+                if (tRoles.HasFlag(TacticalRole.SingleRemoval)) deckVal += 1.0;
+                if (tRoles.HasFlag(TacticalRole.SpellboostPayoff) || tRoles.HasFlag(TacticalRole.ComboScaling)) deckVal += 1.2;
+                return deckVal;
             }
 
             if (ent.Zone == ZoneRef.Hand && ent.PlayerId == me)

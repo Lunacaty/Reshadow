@@ -998,8 +998,27 @@ internal sealed class ManagedCudaInferencer : IOmegaInferencer
         string adaptedRnet = Path.Combine(workDir, $"adapted_{poolSig}.rnet");
         string adaptedCkpt = Path.Combine(workDir, $"adapted_{poolSig}.pt");
         DateTime srcTime = File.GetLastWriteTimeUtc(ckptPath);
-        if (!File.Exists(adaptedRnet) || !File.Exists(adaptedCkpt) || File.GetLastWriteTimeUtc(adaptedRnet) < srcTime)
+
+        // 复用缓存必须同时满足：文件在、格式是当前 RNET 契约、且不比源 .pt 旧。
+        // 只查存在性 + 时间戳是不够的 —— .omega-work 下可能残留旧魔数/旧特征维、
+        // 或上一次被中断写了一半的 adapted_*.rnet，直接拿来 new NativeSimdInferencer
+        // 会在任务最深处抛 InvalidDataException。
+        bool adaptedUsable = File.Exists(adaptedRnet) && File.Exists(adaptedCkpt)
+            && IsValidCurrentRnet(adaptedRnet, numCards)
+            && File.GetLastWriteTimeUtc(adaptedRnet) >= srcTime;
+
+        if (!adaptedUsable)
         {
+            // 重导出必须有可用的 AST 词表：omega_core.py --mode adapt 需要它来确定目标卡池
+            // 的卡数与卡序。当 encoder == null 且词表卡数不匹配时，adaptedAst 会是 null ——
+            // 若直接把它塞进 ArgumentList，ProcessStartInfo.ArgumentList.Add(null)
+            // 会当场抛 ArgumentNullException（不是 Python 报错，而是 C# 侧崩溃）。
+            // 这里显式给出可诊断的失败，而不是把 null 传下去。
+            if (adaptedAst == null || !File.Exists(adaptedAst))
+                throw new InvalidOperationException(
+                    $"跨卡池零样本适配需要目标卡池的 OmegaEncoder 或卡数匹配的 astBankPath（目标 {numCards} 张卡）。" +
+                    $"当前 astBankPath=\"{astBankPath}\" 与目标卡池不匹配，且未提供 encoder，无法重建 AST 词表。");
+
             string scriptPath = Path.Combine(repoRoot, "tools", "reshadow_omega", "omega_core.py");
             Stage3SelfTest.RunPython([
                 scriptPath,

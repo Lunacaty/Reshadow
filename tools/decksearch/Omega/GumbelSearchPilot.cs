@@ -588,146 +588,24 @@ internal sealed class GumbelSearchPilot : ITacticalAgent
             : prompt.MinSelect;
         int pickCount = Math.Clamp(desiredCount, prompt.MinSelect, Math.Min(prompt.MaxSelect, rankedIdx.Length));
 
-        // 当启用搜索预算时（涵盖 DiscoverCard、多选模式、墓地/牌库检索、嵌套二次抉择等未预先入队情形），执行真实的 CRN 决定化分支推演。
+        // 分支推演在这里**永远不可行**，原因不是「PreAction 特殊」，而是内核的硬约束：
         //
-        // 但发动前预选（PreAction）必须排除：那不是结算中途的挂起，而是「卡还没打出」的宿主会话。
-        // 对它的每个候选做 CloneDeterminized + AttachPlaying 后，克隆 runner 上根本不存在这个 PendingChoice
-        // （新 runner 的 _preAction 为 null，PendingChoice 只读 _vm.Pending），于是 SubmitChoice 被守卫跳过、
-        // 所有候选评的是同一个未打出盘面 —— 分支推演退化成同分噪声，却仍会被 RecordStepIfEnabled
-        // 记成「有搜索支撑的改进策略」，等于给训练集灌假标签。
-        // 因此预选阶段一律不撒谎：直接用网络先验作答，并如实记录先验标签。
-        bool isPreActionChoice = runner.PreAction != null;
-        if (!isPreActionChoice && _simulationBudget >= 2 && runner.Phase == MatchPhase.Playing && obs.ActionCount > 1)
-        {
-            int me = prompt.PlayerId;
-            string foeClan = runner.State.Players[1 - me].Leader?.Def?.Clan.Name;
-            var beliefDeck = BuildBeliefDeckTuples(pred.OpponentDeckPosterior, foeClan);
-            var slotBeliefs = handTracker != null && me == runner.ActivePlayer
-                ? BuildSlotBeliefs(pred, handTracker, runner.State, me, foeClan)
-                : null;
-
-            if (pickCount == 1)
-            {
-                int candK = Math.Min(obs.ActionCount, Math.Min(6, Math.Max(2, _simulationBudget / 2)));
-                var topCandIndices = rankedIdx.Take(candK).ToArray();
-                int reps = Math.Clamp(_simulationBudget / Math.Max(2, candK * 2), 1, 2);
-                var qSums = new double[obs.ActionCount];
-                var visits = new int[obs.ActionCount];
-                int seedBase = Seeds.Combine(39001 + runner.State.TurnNumber * 97 + me * 13, prompt.ChoiceId * 31 + distinct[0]);
-
-                for (int r = 0; r < reps; r++)
-                {
-                    int wSeed = Seeds.Combine(seedBase, r * 499);
-                    var worldClone = runner.State.CloneDeterminized(me, wSeed, beliefDeck, slotBeliefs);
-                    foreach (int ci in topCandIndices)
-                    {
-                        var bState = worldClone.CloneFastExact(Seeds.Combine(wSeed, 70 + ci));
-                        var bRunner = MatchRunner.AttachPlaying(bState, runner);
-                        var bTracker = handTracker?.CloneForRollout();
-                        int[] pick = [distinct[ci]];
-                        if (bRunner.PendingChoice is { } bp && !bRunner.SubmitChoice(bp.ChoiceId, pick) && bRunner.Phase != MatchPhase.Finished)
-                            continue;
-                        SettlePendingChoicesWithNet(bRunner, null, bTracker, me);
-                        double v = QuickEvaluateAfterRootChoice(bRunner, me, bTracker);
-                        visits[ci]++;
-                        qSums[ci] += v;
-                    }
-                }
-
-                if (visits.Max() > 0)
-                {
-                    double vMix = ComputeMixedValue(pred.WinScore, probs, visits, qSums);
-                    double maxVisQ = Enumerable.Range(0, obs.ActionCount).Where(i => visits[i] > 0).Max(i => qSums[i] / visits[i]);
-                    double qScale = (DanihelkaCVisit + visits.Max()) * DanihelkaCScale;
-                    var completedLogits = new float[obs.ActionCount];
-                    for (int i = 0; i < obs.ActionCount; i++)
-                    {
-                        double qi = visits[i] > 0 ? qSums[i] / visits[i] : vMix;
-                        double terminalShift = visits[i] > 0 && maxVisQ > 1e-3 && qi <= 1e-5 ? -6.0
-                            : (visits[i] > 0 && qi >= 1.0 - 1e-4 ? 6.0 : 0.0);
-                        completedLogits[i] = (float)(logPrior[i] + qScale * qi + terminalShift);
-                    }
-                    var improvedChoicePol = SoftmaxFromLog(completedLogits);
-                    int bestIdx = topCandIndices.MaxBy(i => completedLogits[i]);
-                    RecordStepIfEnabled(runner.State, me, phaseFlag: 2, obs, improvedChoicePol);
-                    return [distinct[bestIdx]];
-                }
-            }
-            else if (pickCount > 1 && pickCount < obs.ActionCount)
-            {
-                // 多选抉择（如「选择 2 个模式」或「埋葬 2 张随从」）：枚举先验最高的前若干合法子集对比推演价值
-                var comboPool = rankedIdx.Take(Math.Min(obs.ActionCount, Math.Max(pickCount + 2, 5))).ToArray();
-                var candidateCombos = new List<int[]>();
-                void EnumCombos(int start, List<int> acc)
-                {
-                    if (candidateCombos.Count >= 12) return;
-                    if (acc.Count == pickCount) { candidateCombos.Add(acc.OrderBy(x => x).ToArray()); return; }
-                    for (int p = start; p <= comboPool.Length - (pickCount - acc.Count); p++)
-                    {
-                        acc.Add(comboPool[p]);
-                        EnumCombos(p + 1, acc);
-                        acc.RemoveAt(acc.Count - 1);
-                    }
-                }
-                EnumCombos(0, new List<int>(pickCount));
-
-                var topCombos = candidateCombos
-                    .OrderByDescending(cb => cb.Sum(idx => logPrior[idx]))
-                    .Take(4)
-                    .ToArray();
-
-                if (topCombos.Length > 1)
-                {
-                    int wSeed = Seeds.Combine(47001 + runner.State.TurnNumber * 89, prompt.ChoiceId * 19);
-                    var worldClone = runner.State.CloneDeterminized(me, wSeed, beliefDeck, slotBeliefs);
-                    var comboLogits = new float[topCombos.Length];
-                    int validCount = 0;
-                    double qScale = (DanihelkaCVisit + 1.0) * DanihelkaCScale;
-
-                    for (int cIdx = 0; cIdx < topCombos.Length; cIdx++)
-                    {
-                        var cb = topCombos[cIdx];
-                        var bState = worldClone.CloneFastExact(Seeds.Combine(wSeed, 90 + cIdx));
-                        var bRunner = MatchRunner.AttachPlaying(bState, runner);
-                        var bTracker = handTracker?.CloneForRollout();
-                        var pickIds = cb.Select(i => distinct[i]).ToArray();
-                        if (bRunner.PendingChoice is { } bp && !bRunner.SubmitChoice(bp.ChoiceId, pickIds) && bRunner.Phase != MatchPhase.Finished)
-                        {
-                            comboLogits[cIdx] = -1e6f;
-                            continue;
-                        }
-                        SettlePendingChoicesWithNet(bRunner, null, bTracker, me);
-                        double v = QuickEvaluateAfterRootChoice(bRunner, me, bTracker);
-                        float priorSum = cb.Sum(i => logPrior[i]) / pickCount;
-                        comboLogits[cIdx] = (float)(priorSum + qScale * v);
-                        validCount++;
-                    }
-
-                    if (validCount > 0)
-                    {
-                        var comboProbs = SoftmaxFromLog(comboLogits);
-                        int bestComboIdx = Enumerable.Range(0, topCombos.Length).MaxBy(i => comboLogits[i]);
-                        var bestCombo = topCombos[bestComboIdx];
-
-                        var targetDist = new float[obs.ActionCount];
-                        for (int i = 0; i < obs.ActionCount; i++)
-                            targetDist[i] = 0.04f * probs[i];
-                        for (int cIdx = 0; cIdx < topCombos.Length; cIdx++)
-                        {
-                            float share = 0.96f * comboProbs[cIdx] / pickCount;
-                            foreach (int idx in topCombos[cIdx])
-                                targetDist[idx] += share;
-                        }
-                        float zSum = targetDist.Sum();
-                        if (zSum > 0f)
-                            for (int i = 0; i < targetDist.Length; i++) targetDist[i] /= zSum;
-
-                        RecordStepIfEnabled(runner.State, me, phaseFlag: 2, obs, targetDist);
-                        return bestCombo.Select(i => distinct[i]).ToArray();
-                    }
-                }
-            }
-        }
+        //   MatchRunner.IsWaitingForInput => _preAction != null || _vm.Pending != null
+        //   MatchRunner.AttachPlaying(cloned, sourceRunner) 在 sourceRunner.IsWaitingForInput 时直接抛异常
+        //
+        // 而能走到这里说明 runner.PendingChoice != null。若 PreAction == null，则必然是
+        // _vm.Pending != null（结算中途挂起：DiscoverCard、谢幕曲、回合初末、攻击时选目标…）。
+        // 两种情况 IsWaitingForInput 都为 true —— 也就是说「从当前 runner 克隆出可继续
+        // SubmitChoice 的 runner」在内核架构上不存在任何可行路径。
+        //
+        // 旧实现在这里对每个候选做 CloneDeterminized + AttachPlaying，等于给所有
+        // 未预先入队的结算期抉择埋了一个必抛的 InvalidOperationException：一次
+        // DiscoverCard 就能炸掉整场自对弈与生态演化。
+        //
+        // 根部搜索能力并未因此丢失：主动动作（出牌/进化/启动护符）触发的首层抉择，
+        // 已经在 ChooseActionIndex -> SimulateBeliefRolloutToLeaf 的**空闲根状态**
+        // baseClone 上完成过多世界分支评估，并通过 _queuedVerifiedChoices 传回。
+        // 因此这里统一走网络先验作答，并如实记录校准先验分布（不是伪造的搜索改进分布）。
 
         // 0-搜索模式或非对局中兜底：直接忠实记录网络原始校准分布 probs，杜绝人为锐化 0.92/0.08 造成自确认坍缩
         var chosenSlice = rankedIdx.Take(pickCount).ToArray();
@@ -1150,30 +1028,6 @@ internal sealed class GumbelSearchPilot : ITacticalAgent
                         && ch.Length >= p.MinSelect && ch.Length <= p.MaxSelect
                         && ch.All(id => p.Candidates.Contains(id)))
                         simRunner.SubmitChoice(p.ChoiceId, ch);
-            }
-        }
-        else if (simRunner.PendingChoice is { Kind: ChoiceKind.DiscoverCard } discPrompt
-            && discPrompt.MinSelect == 1 && discPrompt.MaxSelect == 1)
-        {
-            var dList = discPrompt.Candidates.Distinct().ToArray();
-            double bestD = double.NegativeInfinity;
-            MatchRunner bestDiscRunner = null;
-            PublicHandTracker bestDiscTracker = null;
-            foreach (int cid in dList)
-            {
-                var dState = simRunner.State.CloneFastExact(Seeds.Combine(simSeed, 55 + cid));
-                var dRunner = MatchRunner.AttachPlaying(dState, simRunner);
-                var dTracker = simTracker?.CloneForRollout();
-                if (dRunner.PendingChoice is { } dp && !dRunner.SubmitChoice(dp.ChoiceId, [cid]) && dRunner.Phase != MatchPhase.Finished)
-                    continue;
-                SettlePendingChoicesWithNet(dRunner, null, dTracker, me);
-                double sc = QuickEvaluateAfterRootChoice(dRunner, me, dTracker);
-                if (sc > bestD) { bestD = sc; bestDiscRunner = dRunner; bestDiscTracker = dTracker; }
-            }
-            if (bestDiscRunner != null)
-            {
-                simRunner = bestDiscRunner;
-                simTracker = bestDiscTracker;
             }
         }
         SettlePendingChoicesWithNet(simRunner, null, simTracker, me);

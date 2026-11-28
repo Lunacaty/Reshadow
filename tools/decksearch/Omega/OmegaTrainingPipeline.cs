@@ -173,7 +173,7 @@ internal static class OmegaTrainingPipeline
         // Step B: 使用修复了 CRN 同随机种子对比与对称神经对手推演的 GumbelSearchPilot 运行 220 局纯净联赛自对弈！
         swPhase.Restart();
         string cleanGumbelPath = Path.Combine(workDir, "stage5_clean_gumbel.otraj");
-        using (var midInferencer = ManagedCudaInferencer.CreateBestAvailable(repoRoot, astBankPath, midCkpt, midRnet, encoder.NumCards, preferCuda: true))
+        using (var midInferencer = ManagedCudaInferencer.CreateBestAvailable(repoRoot, astBankPath, midCkpt, midRnet, encoder.NumCards, preferCuda: true, encoder: encoder))
         using (var anchorSimd = new NativeSimdInferencer(stage4Rnet))
         {
             ProgressDocLogger.Log(repoRoot, $"[Refine-B] 使用 {midInferencer.BackendName} 运行 220 局修复版 CRN-Gumbel 信念采样联赛自对弈...");
@@ -205,8 +205,15 @@ internal static class OmegaTrainingPipeline
 
         string finalProdRnet = Path.Combine(modelsDir, "sv2_01_omega.rnet");
         string finalProdCkpt = Path.Combine(modelsDir, "sv2_01_omega.pt");
-        File.Copy(finalRnet, finalProdRnet, overwrite: true);
+        // 先拷 .pt、后拷 .rnet：EnsurePoolCompatibleWeightsEx 会用
+        // 「rnet 修改时间 >= ckpt 修改时间」判断缓存是否过期。
+        // 在 Linux ext4/overlayfs（Colab）上 File.Copy 写出目标文件的 mtime 取决于
+        // 写入完成时刻，若先拷 rnet 再拷体积更大的 pt，rnet 的 mtime 会严格更早，
+        // 于是刚刚导出的全新权重被误判成「过期」，白跑一次 Python adapt。
         File.Copy(finalCkpt, finalProdCkpt, overwrite: true);
+        File.Copy(finalRnet, finalProdRnet, overwrite: true);
+        // 双保险：显式把 rnet 的时间戳对齐到不早于 ckpt，避免文件系统精度差异。
+        try { File.SetLastWriteTimeUtc(finalProdRnet, File.GetLastWriteTimeUtc(finalProdCkpt)); } catch { }
         encoder.SaveBaseVocabJson(Path.Combine(modelsDir, "sv2_01_base_vocab.json"));
 
         var rnadMetricsList = new List<JsonElement>
@@ -215,7 +222,7 @@ internal static class OmegaTrainingPipeline
             JsonDocument.Parse(File.ReadAllText(finalMetrics)).RootElement.Clone(),
         };
 
-        using var finalInferencer = ManagedCudaInferencer.CreateBestAvailable(repoRoot, astBankPath, finalProdCkpt, finalProdRnet, encoder.NumCards, preferCuda: true);
+        using var finalInferencer = ManagedCudaInferencer.CreateBestAvailable(repoRoot, astBankPath, finalProdCkpt, finalProdRnet, encoder.NumCards, preferCuda: true, encoder: encoder);
 
         var pureNetVsLegacy = EvaluatePairedDuel(
             "Pure ReshadowNet (0-Search)",
@@ -561,7 +568,7 @@ internal static class OmegaTrainingPipeline
         Gate(repoRoot, "4A 信念网络 Top-10 召回提升", ">= 2.50x", beliefLift, beliefLift >= 2.50);
 
         using (var stage4Inferencer = ManagedCudaInferencer.CreateBestAvailable(
-                   repoRoot, astBankPath, stage4Ckpt, stage4Rnet, encoder.NumCards, preferCuda: true))
+                   repoRoot, astBankPath, stage4Ckpt, stage4Rnet, encoder.NumCards, preferCuda: true, encoder: encoder))
         {
             var s4PureVsLegacy = EvaluatePairedDuel(
                 "Stage4 Pure ReshadowNet (0-Search)",
@@ -596,7 +603,7 @@ internal static class OmegaTrainingPipeline
             swStage.Restart();
             string genTraj = Path.Combine(workDir, $"stage5_gumbel_gen{gen}.otraj");
             using (var curModel = ManagedCudaInferencer.CreateBestAvailable(
-                       repoRoot, astBankPath, currentCkpt, currentRnet, encoder.NumCards, preferCuda: true))
+                       repoRoot, astBankPath, currentCkpt, currentRnet, encoder.NumCards, preferCuda: true, encoder: encoder))
             using (var anchorSimd = new NativeSimdInferencer(leagueRnets[Math.Max(0, leagueRnets.Count - 2)]))
             {
                 ProgressDocLogger.Log(repoRoot, $"[Stage 5 Gen-{gen}/{rnadGens}] 使用 {curModel.BackendName} 运行 {selfPlayGames} 局 Gumbel 信念采样联赛自对弈...");
@@ -644,15 +651,17 @@ internal static class OmegaTrainingPipeline
 
         string finalProdRnet = Path.Combine(modelsDir, "sv2_01_omega.rnet");
         string finalProdCkpt = Path.Combine(modelsDir, "sv2_01_omega.pt");
-        File.Copy(currentRnet, finalProdRnet, overwrite: true);
+        // 同上：先 .pt 后 .rnet，并显式对齐时间戳。
         File.Copy(currentCkpt, finalProdCkpt, overwrite: true);
+        File.Copy(currentRnet, finalProdRnet, overwrite: true);
+        try { File.SetLastWriteTimeUtc(finalProdRnet, File.GetLastWriteTimeUtc(finalProdCkpt)); } catch { }
         encoder.SaveBaseVocabJson(Path.Combine(modelsDir, "sv2_01_base_vocab.json"));
 
         // =========================================================================
         // Stage 5 全矩阵消融与三重学术硬门禁考核（零人工教师外挂干预！）
         // =========================================================================
         using var finalInferencer = ManagedCudaInferencer.CreateBestAvailable(
-            repoRoot, astBankPath, finalProdCkpt, finalProdRnet, encoder.NumCards, preferCuda: true);
+            repoRoot, astBankPath, finalProdCkpt, finalProdRnet, encoder.NumCards, preferCuda: true, encoder: encoder);
 
         // 消融 1 (Gate 4B 终审): 纯裸网络 (0 搜索) vs 旧贪心 AI (>= 75.0%)
         var pureNetVsLegacy = EvaluatePairedDuel(
@@ -1160,28 +1169,23 @@ internal static class OmegaTrainingPipeline
             // 但也不能直接 return 学生结果 —— 那会让这三类抉择彻底不落盘（从「假标签」变成「零样本」）。
             // 正确做法：动作交给学生网络决定，标签按**学生自己的先验分布**如实记录，
             // 语义与 GumbelSearchPilot 的 PriorOnly 完全一致。
-            // 专家是否真的无从判断，只看两件事：
-            //   ① 该抉择是否已有本模型排好的答案（HasPlannedChoiceFor）；
-            //   ② 若没有，是否处于 PreAction 前置态（克隆无法复现，SearchImmediateChoice 只能保守裁剪）。
-            // 不能再按 Kind 一刀切 —— 教师对 SelectMode / PlayVariant / DiscoverCard
-            // 本来就会在 StepAndBranchAll 里做完整束搜索，无条件清空队列等于主动丢掉它的真解。
+            // 先问专家这一步有没有束搜索支撑（而不是按 Kind 或 PreAction 猜）。
             bool expertHasPlan = bootstrapExpert != null && bootstrapExpert.HasPlannedChoiceFor(prompt);
-            bool expertCannotRecover = !expertHasPlan
-                && runner.PreAction != null
-                && prompt.Kind is ChoiceKind.SelectMode or ChoiceKind.PlayVariant;
-
-            if (expertCannotRecover)
+            if (!expertHasPlan)
             {
-                // 动作交给学生，但**不落盘**：这条样本没有专家真解，
-                // 把未训练学生的裸先验写进经验池就是自蒸馏回音室。
+                // 队列未命中：专家只能给出无克隆启发式兜底。这条样本**不落盘**，
+                // 但仍要用专家（而非未训练学生）的答案推进对局，避免自对弈被早期网络带偏。
+                //
+                // 不能退回学生作答：上一版那样做等于同时犯两个错 ——
+                // 既污染了对局走向，又把学生裸先验当监督目标自蒸馏。
                 _expert.ClearPlannedChoices();
-                return _student.AnswerPendingChoice(runner, prompt, handTracker);
+                return _expert.AnswerPendingChoice(runner, prompt, handTracker);
             }
 
             var expAns = _expert.AnswerPendingChoice(runner, prompt, handTracker);
             var distinct = prompt.Candidates.Distinct().ToArray();
             // 标签永远来自专家 —— 这是 DAgger 的定义：专家为学生实际踏入的状态标注。
-            // 无论本步由谁主导执行，这条样本的监督目标都必须是专家答案。
+            // 且只在这里（已确认队列命中、确有束搜索支撑）落盘高置信度标签。
             if (distinct.Length > 1)
             {
                 var obs = encoder.EncodePendingChoice(runner, prompt, distinct, maskedZeroShotCardIds, handTracker);
@@ -1710,11 +1714,16 @@ internal static class OmegaTrainingPipeline
                 if (recPlayer[cp] && encoder != null)
                 {
                     var distinct = prompt.Candidates.Distinct().ToArray();
-                    // 判定本步是否具备「可靠的专家意见」。缺失时必须跳过落盘，而不是写 0.94 one-hot：
-                    // 教师只有在 PreAction 前置态无法复现时才会真的无从判断（其余情形已由
-                    // BootstrapBeamTeacher.SearchImmediateChoice 现场克隆评估覆盖）。
-                    bool expertReliable = !(runner.PreAction != null
-                        && prompt.Kind is ChoiceKind.SelectMode or ChoiceKind.PlayVariant);
+                    // 落盘判据必须问教师本人「这一步是不是束搜索得出的」，而不是由外部猜测。
+                    //
+                    // 上一版写的是「PreAction 为 null 就算可靠」，理由误以为 SearchImmediateChoice
+                    // 会现场克隆评估。实际上那个方法在挂起态只能做无克隆启发式打分，
+                    // 当时更因为一句恒真的 IsWaitingForInput 早退而 100% 返回 distinct[0] ——
+                    // 于是 DiscoverCard / 结算期 SelectMode 被标成 0.94 one-hot 毒标签。
+                    //
+                    // LastChoiceWasSearched 由教师内部在「命中根部束搜索计划」或
+                    // 「SelectTarget 按公开场面排序」时置 true，其余（启发式兜底）置 false。
+                    bool expertReliable = agents[cp] is not BootstrapBeamTeacher bt || bt.LastChoiceWasSearched;
                     if (distinct.Length > 1 && expertReliable)
                     {
                         var cObs = encoder.EncodePendingChoice(runner, prompt, distinct, maskedZeroShotCardIds, trackers[cp]);

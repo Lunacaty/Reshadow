@@ -519,10 +519,26 @@ internal sealed class OmegaEncoder
             ? frame.Code[frame.Ip] as BranchModeNode : null)?.Options
             ?? ResolvePreActionModeOptions(runner, sourceEntity, prompt.Kind);
 
-        var allZoneEntities = new[] { ZoneRef.Board, ZoneRef.Hand, ZoneRef.Cemetery, ZoneRef.Banished, ZoneRef.Leader, ZoneRef.ExArea, ZoneRef.CrestArea }
+        // 必须包含 ZoneRef.Deck：牌库定向检索（「检视牌库选一张」）的候选实体就住在牌库里，
+        // 漏掉它会让 allZoneEntities.TryGetValue 恒为 false，所有检索候选的 dstTok=0、
+        // actFeats 全 0 —— 网络与教师看到的是一堆完全相同的空候选，只能盲拿第一张。
+        var allZoneEntities = new[] { ZoneRef.Board, ZoneRef.Hand, ZoneRef.Cemetery, ZoneRef.Banished, ZoneRef.Leader, ZoneRef.ExArea, ZoneRef.CrestArea, ZoneRef.Deck }
             .SelectMany(z => s.EnumerateZone(z, -1))
             .GroupBy(e => e.EntityId)
             .ToDictionary(g => g.Key, g => g.First());
+
+        // 现在牌库进入了查找表，可见性守卫就成了硬要求：敌方牌库/暗手牌/未公开 ExArea
+        // 的实体绝不能被当成「可见目标」去读真实卡号与攻防。
+        // 这里预取 handTracker 已合法锚定的敌方明牌实体（公开回手 / 公开衍生入手）。
+        var foeKnownEntityIds = new HashSet<int>();
+        if (handTracker != null)
+        {
+            var views = handTracker.SnapshotHandViews(s, runner?.IsWaitingForInput == true && runner.PreAction == null);
+            var foeHand = s.Players[1 - viewer].Hand;
+            for (int i = 0; i < foeHand.Count && i < views.Length; i++)
+                if (views[i]?.KnownCardId != null)
+                    foeKnownEntityIds.Add(foeHand[i].EntityId);
+        }
 
         int availPp = s.ReadCounter(viewer, s.Schema.Counter("pp")) + own.BonusPp;
         bool has(RuntimeEntity e, string k) => e != null && s.HasEffectiveKeyword(e, s.Schema.Keyword(k));
@@ -563,7 +579,7 @@ internal sealed class OmegaEncoder
                     }
                     else if (branches != null && cid >= 0 && cid < branches.Count)
                     {
-                        var (aid, harm, _, _) = AnalyzeModeBranch(branches[cid]);
+                        var (aid, harm, _, _, _) = AnalyzeModeBranch(s, viewer, sourceEntity, branches[cid]);
                         feats[co + 4] = (float)(harm / 10.0);
                         feats[co + 5] = (float)(aid / 10.0);
                     }
@@ -587,9 +603,28 @@ internal sealed class OmegaEncoder
                 }
                 else if (branches != null && cid >= 0 && cid < branches.Count)
                 {
-                    var (aid, harm, aoeDmg, healAmt) = AnalyzeModeBranch(branches[cid]);
-                    actFeats[af + 2] = aoeDmg > 0 ? foe.Board.Count(e => e.Def?.Kind == CardKind.Follower && e.Life <= aoeDmg && !has(e, "barrier")) / 4f : 0f;
-                    int clearedAtk = aoeDmg > 0 ? foe.Board.Where(e => e.Def?.Kind == CardKind.Follower && e.Life <= aoeDmg && !has(e, "barrier")).Sum(e => Math.Max(0, e.Attack)) : 0;
+                    var (aid, harm, aoeDmg, singleDmg, healAmt) = AnalyzeModeBranch(s, viewer, sourceEntity, branches[cid]);
+                    // AOE 清场：按真实「全场」语义统计能被清掉的敌方随从。
+                    int clearedByAoe = aoeDmg > 0
+                        ? foe.Board.Where(e => e.Def?.Kind == CardKind.Follower && e.Life <= aoeDmg && !has(e, "barrier")).Count()
+                        : 0;
+                    // 单体解场：最多只能解掉 **1 个** 敌方随从（旧实现把它当全场 AOE 统计）。
+                    int clearedBySingle = singleDmg > 0
+                        ? (foe.Board.Any(e => e.Def?.Kind == CardKind.Follower && e.Life <= singleDmg && !has(e, "barrier")) ? 1 : 0)
+                        : 0;
+                    int clearedCount = Math.Min(foe.Board.Count, clearedByAoe + clearedBySingle);
+                    actFeats[af + 2] = foe.Board.Count > 0 ? clearedCount / 4f : 0f;
+                    int clearedAtk = aoeDmg > 0
+                        ? foe.Board.Where(e => e.Def?.Kind == CardKind.Follower && e.Life <= aoeDmg && !has(e, "barrier")).Sum(e => Math.Max(0, e.Attack))
+                        : 0;
+                    if (aoeDmg <= 0 && singleDmg > 0)
+                    {
+                        // 单解只抵消「一个」目标：取血量够得着的最高攻随从。
+                        clearedAtk = foe.Board
+                            .Where(e => e.Def?.Kind == CardKind.Follower && e.Life <= singleDmg && !has(e, "barrier"))
+                            .Select(e => Math.Max(0, e.Attack))
+                            .DefaultIfEmpty(0).Max();
+                    }
                     bool survivesNextTurn = (own.Leader.Life + healAmt) > (foeBoardAtk - clearedAtk - ownWardLife);
                     actFeats[af + 3] = survivesNextTurn ? 1f : -0.8f;
                     actFeats[af + 5] = (float)((aid + harm) / 10.0);
@@ -608,6 +643,27 @@ internal sealed class OmegaEncoder
                 int dstTok = 0;
                 if (allZoneEntities.TryGetValue(cid, out var ent))
                 {
+                    // 战争迷雾可见性守卫。只有这些情况观察者才允许读真实卡面与属性：
+                    //   · 己方实体（含己方牌库检索候选：内核只把候选下发给本人，见 FogOfWarSanitizer）；
+                    //   · 已明牌；
+                    //   · 公开区域（战场 / 墓地 / 消失区 / 主战者 / 纹章区）；
+                    //   · handTracker 已合法锚定的敌方明牌（公开回手 / 公开衍生入手）。
+                    // 敌方牌库、未公开手牌、未公开 ExArea 一律走匿名掩码分支。
+                    bool isVisibleToViewer = ent.PlayerId == viewer
+                        || ent.IsRevealed
+                        || ent.Zone is ZoneRef.Board or ZoneRef.Cemetery or ZoneRef.Banished or ZoneRef.Leader or ZoneRef.CrestArea
+                        || foeKnownEntityIds.Contains(ent.EntityId);
+
+                    if (!isVisibleToViewer)
+                    {
+                        // 匿名槽：只告诉网络「这里有这么一个候选、它属于哪个区域」，
+                        // 绝不写真实卡号/费用/攻防/关键词。若该实体尚未占槽，也不为它新建
+                        // 可见 Token（那会把暗牌属性带进实体序列）。
+                        actFeats[af + 0] = (int)ent.Zone / 8f;
+                        actDst[a] = 0;
+                        continue;
+                    }
+
                     if (!entityIdToToken.TryGetValue(cid, out dstTok) && cursor < MaxEntityTokens)
                     {
                         WriteVisibleEntityToken(s, ent, viewer, cursor, zoneCode: 10f, 0, maskedZeroShotCardIds, cardIndices, padMask, feats);
@@ -755,24 +811,92 @@ internal sealed class OmegaEncoder
         return null;
     }
 
-    private static (double Aid, double Harm, int AoeDmg, int HealAmt) AnalyzeModeBranch(IEnumerable<EffectNode> nodes)
+    /// <summary>
+    /// 解析模式分支的战术收益。**必须带状态上下文**，否则会给出与真实结算相反的信号。
+    ///
+    /// 旧实现是纯静态 AST 扫描，有三个致命偏差：
+    ///   1. 不看条件与支付能力：《理光的证明》模式 2 需要「土之秘术 3」，
+    ///      0 土印时运行时会空过，而旧实现照样报「全场打 4 清场 + 苟活」；
+    ///   2. 把任何 DealDamageNode 都当敌方全场 AOE：单体解场或打主战者直伤
+    ///      会被谎报为「清掉敌方所有低血随从」；
+    ///   3. 把给随从回血当成给主战者回血，虚增苟活线。
+    ///
+    /// 现按真实语义拆成 AoEDmg / SingleDmg / HealAmt 三项，并在条件或支付不可行时
+    /// 提前终止该分支的收益计算。
+    /// </summary>
+    private (double Aid, double Harm, int AoeDmg, int SingleDmg, int HealAmt) AnalyzeModeBranch(
+        BattleState s, int viewer, RuntimeEntity source, IEnumerable<EffectNode> nodes)
     {
         double aid = 0, harm = 0;
-        int aoeDmg = 0, healAmt = 0;
+        int aoeDmg = 0, singleDmg = 0, healAmt = 0;
+
+        var scope = new VmScope
+        {
+            Owner = ZoneScope.Self,
+            Controller = viewer,
+            Source = source != null ? EntityRef.From(source) : default,
+            Trigger = source != null ? EntityRef.From(source) : default,
+        };
+        var own = s.Players[viewer];
+
+        bool ResourcePayable(ModifyCounterNode mc)
+        {
+            // 只处理「消耗类」计数器：不足即整支不可行。
+            string name = mc.Counter.Name ?? "";
+            if (mc.Op is not (CounterOp.SpendEarthRite or CounterOp.SpendNecromancy
+                or CounterOp.SpendPlayPoints or CounterOp.SpendEvolutionPoints)) return true;
+            int need = mc.Delta is { Op: NumOp.Const } d ? Math.Max(0, d.Value) : 1;
+            int have = name switch
+            {
+                "earth_sigil" => s.ReadCounter(viewer, s.Schema.Counter("earth_sigil")),
+                "shadow" => s.ReadCounter(viewer, s.Schema.Counter("shadow")),
+                "pp" => s.ReadCounter(viewer, s.Schema.Counter("pp")) + own.BonusPp,
+                "ep" => s.ReadCounter(viewer, s.Schema.Counter("ep")),
+                "sep" => s.ReadCounter(viewer, s.Schema.Counter("sep")),
+                _ => int.MaxValue,
+            };
+            return have >= need;
+        }
+
         foreach (var n in nodes ?? Enumerable.Empty<EffectNode>())
         {
+            if (n == null) continue;
+            // 条件不成立的分支不产生收益（不可判时保守按成立，与 FindFirstChooseMode 同策）。
+            if (n.If != null && !EvalBoolSafe(s, scope, n.If)) continue;
+
             switch (n)
             {
+                case ModifyCounterNode mc:
+                    if (!ResourcePayable(mc))
+                        return (aid, harm, aoeDmg, singleDmg, healAmt);   // 支付失败：后续效果全不生效
+                    aid += 1.4;
+                    break;
+
                 case DealDamageNode d:
+                {
                     int dv = d.Amount is { Op: NumOp.Const } c ? c.Value : 3;
                     harm += dv * 0.8;
-                    aoeDmg = Math.Max(aoeDmg, dv);
+                    bool hitsFoeBoard = d.Target == null
+                        || (d.Target.Owner != ZoneScope.Self && d.Target.Zone == ZoneRef.Board);
+                    if (!hitsFoeBoard) break;      // 打主战者 / 打自己：不算解场
+                    bool isAll = d.Target?.Mode == SelectMode.All && !d.IsSplit;
+                    if (isAll) aoeDmg = Math.Max(aoeDmg, dv);
+                    else singleDmg = Math.Max(singleDmg, dv);
                     break;
+                }
+
                 case RestoreLifeNode r:
+                {
                     int rv = r.Amount is { Op: NumOp.Const } rc ? rc.Value : 3;
                     aid += rv * 0.6;
-                    healAmt += rv;
+                    // 只有能落到主战者身上的回血才算苟活线；给随从回血只计入 aid。
+                    bool healsLeader = r.Target == null
+                        || (r.Target.Owner != ZoneScope.Opponent
+                            && (r.Target.Zone == ZoneRef.Leader || r.Target.IncludeLeader));
+                    if (healsLeader) healAmt += rv;
                     break;
+                }
+
                 case MoveZoneNode m when m.IsDestroy || m.ToZone == ZoneRef.Banished:
                     harm += 3.0;
                     break;
@@ -782,20 +906,44 @@ internal sealed class OmegaEncoder
                 case ModifyStatsNode:
                     aid += 1.8;
                     break;
-                case ModifyCounterNode:
-                    aid += 1.4;
-                    break;
+
                 case ConditionalNode cond:
-                    var t = AnalyzeModeBranch(cond.Then);
-                    var e = AnalyzeModeBranch(cond.Else);
-                    aid += Math.Max(t.Aid, e.Aid);
-                    harm += Math.Max(t.Harm, e.Harm);
-                    aoeDmg = Math.Max(aoeDmg, Math.Max(t.AoeDmg, e.AoeDmg));
-                    healAmt += Math.Max(t.HealAmt, e.HealAmt);
+                {
+                    // 按当前真实局面求值，只递归真正会走到的那一支。
+                    bool takeThen = EvalBoolSafe(s, scope, cond.Condition);
+                    var sub = AnalyzeModeBranch(s, viewer, source, takeThen ? cond.Then : cond.Else);
+                    aid += sub.Aid;
+                    harm += sub.Harm;
+                    aoeDmg = Math.Max(aoeDmg, sub.AoeDmg);
+                    singleDmg = Math.Max(singleDmg, sub.SingleDmg);
+                    healAmt += sub.HealAmt;
                     break;
+                }
+
+                case LoopNode lp when lp.Count is { Op: NumOp.Const, Value: > 0 and <= 10 } lc:
+                {
+                    for (int k = 0; k < lc.Value; k++)
+                    {
+                        var sub = AnalyzeModeBranch(s, viewer, source, lp.Body);
+                        aid += sub.Aid;
+                        harm += sub.Harm;
+                        aoeDmg = Math.Max(aoeDmg, sub.AoeDmg);
+                        singleDmg = Math.Max(singleDmg, sub.SingleDmg);
+                        healAmt += sub.HealAmt;
+                    }
+                    break;
+                }
             }
         }
-        return (aid, harm, aoeDmg, healAmt);
+        return (aid, harm, aoeDmg, singleDmg, healAmt);
+    }
+
+    /// <summary>条件求值：不可判（缺上下文/求值异常）时保守按成立，避免误删整段特征。</summary>
+    private static bool EvalBoolSafe(BattleState s, VmScope scope, BoolExpr cond)
+    {
+        if (cond == null) return true;
+        try { return new VmEval(s).EvalBool(cond, scope); }
+        catch { return true; }
     }
 
     private (

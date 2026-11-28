@@ -177,8 +177,15 @@ public sealed partial class BattleState
         {
             var artifactTrait = clone.Schema.Trait("创造物");
             int artifacts = 0;
+            // 口径必须与内核唯一写入点 BattleState.NotifyAddedToDeck 完全一致：
+            //   if (e.Def?.Kind == CardKind.Follower && e.Traits.Contains(Trait("创造物")))
+            // 内核统计的是**任何**带「创造物」兵种的随从，不论是否衍生卡。
+            // 而 sv1/sv2 复仇者体系里洗入牌堆的创造物（解析/古老/神秘/璀璨的创造物 #9007xxxx）
+            // 几乎全是 IsToken == true —— 旧代码多了 IsToken: false 这一条，
+            // 会把它们全部跳过，导致决定化副本里该计数器恒为 0，
+            // 依赖它计数的复仇者卡在搜索推演中直接失效。
             foreach (var snap in foe.AddedToDeckThisMatch)
-                if (snap?.Def is { IsToken: false, Kind: CardKind.Follower }
+                if (snap?.Def is { Kind: CardKind.Follower }
                     && (snap.Traits.Contains(artifactTrait)
                         || (snap.Def.Traits != null && snap.Def.Traits.Contains(artifactTrait))))
                     artifacts++;
@@ -494,15 +501,22 @@ public sealed partial class BattleState
                 // 已激活信仰卡的保底：公开面板证明它必然在套牌里，但若对手一张都还没打出，
                 // observedCopies 为 0、后验也未必给它高权重，采样很容易把它整个漏掉。
                 // 这里逐个检查，缺的第 1 张强制替换进 sampledDefs（该卡上限已由 ticket 机制计入）。
+                // 用递减游标，每张信仰卡占一个**不同**的低权重槽位。
+                // 旧写法对每个 fid 都写 sampledDefs[Count-1]：当公开面板里有 >= 2 张
+                // 未现身的信仰卡时，第 2 张会无条件覆盖第 1 张刚保底放入的位置，
+                // 直接打破「面板里每张信仰卡都必然在套牌中」这条不变量。
+                // 跳过已经是信仰卡的槽位，避免把刚写入的又换掉。
+                int replaceIdx = sampledDefs.Count - 1;
                 foreach (int fid in activeFaithCardIds)
                 {
                     if (observedCopies.GetValueOrDefault(fid) > 0) continue;
                     if (sampledDefs.Any(d => d.CardId == fid)) continue;
-                    if (sampledDefs.Count == 0) break;
                     var faithDef = clone.CardDefOf(fid);
                     if (faithDef == null) continue;
-                    // 替换掉权重最低的那一项（List 已按 Gumbel 分数降序，末尾即最低）。
-                    sampledDefs[sampledDefs.Count - 1] = faithDef;
+                    while (replaceIdx >= 0 && activeFaithCardIds.Contains(sampledDefs[replaceIdx].CardId))
+                        replaceIdx--;
+                    if (replaceIdx < 0) break;
+                    sampledDefs[replaceIdx--] = faithDef;
                 }
 
                 // 极端微型测试夹具（全卡池总容量 < 未知张数）下仅复用原未知实体自身定义兜底
@@ -621,53 +635,121 @@ public sealed partial class BattleState
         }
         if (pool.Count == 0) return;   // 连职业卡池都拿不到：保持原样，交给调用方的自测兜底
 
-        CardDef Pick()
+        // 公开区已消耗的拷贝数：与 SampleOpponentFromBelief 同口径，
+        // 用于把「有放回均匀抽样」换成「带单卡上限的无放回签池」。
+        // 旧实现直接 rng.Next(pool.Count) 有放回抽，既不扣已公开副本数也不看
+        // OverrideSelfCopyLimit，小卡池下能给对手塞进第 4 张同名虹卡。
+        int maxCopies = Math.Max(1, clone.Rules.MaxCopiesPerCard);
+        var observedCopies = new Dictionary<int, int>(32);
+        var seenPublicEntityIds = new HashSet<int>(32);
+        void RecordObserved(int entityId, CardDef def)
         {
-            // 显式走 System.Random 以保证决定化可复现。
-            int idx = rng.Next(pool.Count);
-            return pool[idx];
+            if (def == null || def.IsToken || !seenPublicEntityIds.Add(entityId)) return;
+            observedCopies[def.CardId] = Math.Min(maxCopies, observedCopies.GetValueOrDefault(def.CardId) + 1);
+        }
+        var untrackedHandIds = new HashSet<int>(foe.Hand.Count);
+        for (int i = 0; i < foe.Hand.Count; i++)
+        {
+            var h = foe.Hand[i];
+            if (h == null) continue;
+            if (slotMap != null && slotMap.TryGetValue(i, out var pv) && pv.PinnedKnownCard != null)
+            {
+                RecordObserved(h.EntityId, pv.PinnedKnownCard);
+                continue;
+            }
+            if (h.IsRevealed) RecordObserved(h.EntityId, h.OriginalDef ?? h.Def);
+            else untrackedHandIds.Add(h.EntityId);
+        }
+        foreach (var z in new[] { foe.Board, foe.Cemetery, foe.Banished, foe.CrestArea, foe.ExArea })
+            foreach (var e in z)
+                if (e != null) RecordObserved(e.EntityId, e.OriginalDef ?? e.Def);
+        foreach (var snap in foe.PlayedSnapshotsThisMatch)
+            if (snap != null && !untrackedHandIds.Contains(snap.EntityId))
+            {
+                var bd = snap.BaseCardId > 0 && (snap.Def == null || snap.Def.CardId != snap.BaseCardId)
+                    ? clone.CardDefOf(snap.BaseCardId) ?? snap.Def : snap.Def;
+                RecordObserved(snap.EntityId, bd);
+            }
+
+        // 无放回签池：每张卡最多 (cardMax - observedCopies) 张，抽到即移除。
+        var ticketPool = new List<CardDef>(pool.Count * 3);
+        foreach (var c in pool)
+        {
+            int cardMax = c.DeckModifiers?.FirstOrDefault(m => m.Kind == DeckModKind.OverrideSelfCopyLimit)?.Value ?? maxCopies;
+            int remCap = Math.Max(0, cardMax - observedCopies.GetValueOrDefault(c.CardId));
+            for (int k = 0; k < remCap; k++) ticketPool.Add(c);
+        }
+        CardDef TakeFromPool()
+        {
+            if (ticketPool.Count == 0)
+            {
+                // 签池耗尽（未知区比可采样上限还多）：退回均匀抽样，但仍是「公开池内」的卡，
+                // 不会读任何未公开实体。
+                return pool[rng.Next(pool.Count)];
+            }
+            int idx = rng.Next(ticketPool.Count);
+            var pick = ticketPool[idx];
+            ticketPool.RemoveAt(idx);
+            return pick;
         }
 
-        // 已激活但尚未现身的信仰卡保底：挑第一个可用的未知暗牌槽位强制放入。
+        // 已激活但尚未现身的信仰卡：排除条件必须覆盖**所有**公开区，
+        // 包括战场与已打出快照，并考虑变形前的 OriginalDef ——
+        // 漏掉任何一处都会把「已经现身但被变形/上场」的信仰卡又塞一遍。
         var pendingFaith = activeFaithCardIds
-            .Where(fid => !foe.Hand.Any(h => h is { IsRevealed: true } && h.Def?.CardId == fid)
-                       && !foe.Cemetery.Concat(foe.Banished).Any(x => x?.Def?.CardId == fid))
+            .Where(fid =>
+            {
+                bool Seen(IEnumerable<RuntimeEntity> zone) => zone.Any(x =>
+                    x != null && ((x.OriginalDef ?? x.Def)?.CardId == fid || x.Def?.CardId == fid));
+                if (Seen(foe.Hand) || Seen(foe.Board) || Seen(foe.Cemetery) || Seen(foe.Banished)) return false;
+                if (foe.PlayedSnapshotsThisMatch.Any(s => s != null
+                        && (s.CardId == fid || s.BaseCardId == fid))) return false;
+                return true;
+            })
             .Select(fid => clone.CardDefOf(fid))
             .Where(d => d != null)
             .ToList();
-        int faithCursor = 0;
 
+        // 先算出「可被随机填充的槽位」：排除已由 PinnedKnownCard 锚定的公开明牌槽。
+        var fillableHandIdx = new List<int>();
         for (int i = 0; i < foe.Hand.Count; i++)
         {
             var ent = foe.Hand[i];
             if (ent == null || ent.IsRevealed) continue;
             if (slotMap != null && slotMap.TryGetValue(i, out var pinned) && pinned.PinnedKnownCard != null)
             {
-                RebindHiddenEntity(clone, ent, pinned.PinnedKnownCard, ZoneRef.Hand, pinned.SpellboostReceived, pinned.FuseReceived);
+                // 锚定槽：保留公开记忆，并如实还原该槽的增幅/融合状态。
+                RebindHiddenEntity(clone, ent, pinned.PinnedKnownCard, ZoneRef.Hand,
+                    pinned.SpellboostReceived, pinned.FuseReceived);
                 continue;
             }
-            RebindHiddenEntity(clone, ent, Pick(), ZoneRef.Hand, 0);
+            fillableHandIdx.Add(i);
+        }
+
+        // 信仰保底优先占用可填充槽位（打乱后取），绝不能覆盖 PinnedKnownCard，
+        // 也不能像旧实现那样固定塞进 Hand[0]。
+        ShuffleZoneInPlace(fillableHandIdx, rng);
+        int faithUsed = 0;
+        var faithBySlot = new Dictionary<int, CardDef>();
+        foreach (var fDef in pendingFaith)
+        {
+            if (faithUsed >= fillableHandIdx.Count) break;
+            faithBySlot[fillableHandIdx[faithUsed++]] = fDef;
+        }
+
+        foreach (int i in fillableHandIdx)
+        {
+            var ent = foe.Hand[i];
+            if (ent == null) continue;
+            var chosen = faithBySlot.TryGetValue(i, out var fd) ? fd : TakeFromPool();
+            int sb = slotMap != null && slotMap.TryGetValue(i, out var sv) ? sv.SpellboostReceived : 0;
+            int fc = slotMap != null && slotMap.TryGetValue(i, out var fv) ? fv.FuseReceived : 0;
+            RebindHiddenEntity(clone, ent, chosen, ZoneRef.Hand, sb, fc);
         }
         foreach (var ent in foe.Deck)
         {
             if (ent == null) continue;
-            RebindHiddenEntity(clone, ent, Pick(), ZoneRef.Deck, 0);
-        }
-
-        // 保底落地：把每张「已公开信仰面板证明必然存在、但当前未知区里没有」的卡
-        // 覆盖到一张未知实体上。放在最后做，保证不与上面的随机填充互相覆盖。
-        if (pendingFaith.Count > 0)
-        {
-            var hiddenTargets = foe.Hand.Where(h => h is { IsRevealed: false })
-                .Concat(foe.Deck)
-                .ToList();
-            foreach (var fDef in pendingFaith)
-            {
-                if (faithCursor >= hiddenTargets.Count) break;
-                var target = hiddenTargets[faithCursor++];
-                if (target == null) continue;
-                RebindHiddenEntity(clone, target, fDef, target.Zone, 0);
-            }
+            RebindHiddenEntity(clone, ent, TakeFromPool(), ZoneRef.Deck, 0);
         }
     }
 
