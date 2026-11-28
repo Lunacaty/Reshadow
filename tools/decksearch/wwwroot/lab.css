@@ -236,3 +236,23 @@ dialog::backdrop { background: #08050fbd; }
 .belief-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .belief-chip { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #2e2244; border: 1px solid #674d93; color: #e8dafc; }
 @media (max-width: 900px) { .omega-two-col { grid-template-columns: 1fr; } .omega-bar-row { grid-template-columns: 60px 1fr 50px; } .omega-bar-row small { display: none; } }
+/* ── 训练监控（--train-omega 只读观测面）─────────────────────────── */
+.metric { flex-direction: column; align-items: flex-start; gap: 4px; }
+.metric-name { font-size: 11px; letter-spacing: .04em; text-transform: uppercase; opacity: .72; }
+.metric-note { font-size: 11px; opacity: .62; }
+
+.gate-list, .artifact-list { list-style: none; margin: 0; padding: 4px 18px 16px; display: grid; gap: 6px; }
+.gate-list li, .artifact-list li {
+  font-size: 12px; line-height: 1.5; padding: 8px 11px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--panel); font-variant-numeric: tabular-nums;
+}
+.gate-list li.pass { border-left: 3px solid #3f9b6d; }
+.gate-list li.fail { border-left: 3px solid #b85450; }
+.artifact-list li { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; opacity: .88; }
+
+.log-tail {
+  margin: 0 0 24px; padding: 16px 18px; max-height: 460px; overflow: auto;
+  background: #0d0c14; border: 1px solid var(--line); border-radius: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px; line-height: 1.55; white-space: pre-wrap; word-break: break-word;
+}

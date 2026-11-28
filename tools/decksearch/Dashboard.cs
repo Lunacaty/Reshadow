@@ -107,6 +107,40 @@ internal static class Dashboard
                 ? Results.File(ablateFile, "application/json; charset=utf-8")
                 : Error("尚未生成神经网络训练消融报告。", 404);
         });
+        // ── 训练监控（只读）──────────────────────────────────────────────
+        // --train-omega 是独立 CLI 流程：它不写入 .decksearch-runs，因此运行记录
+        // 视图看不到它。这里直接读它的落盘产物与日志，做成只读观测面。
+        //
+        // 允许用 ENV 覆盖日志路径，便于把云端（Colab）同步下来的日志挂到同一页面：
+        //   DECKSEARCH_TRAIN_LOG=/path/to/train_main.log
+        app.MapGet("/api/train/status", () =>
+        {
+            string logPath = ResolveTrainLogPath(root);
+            var st = TrainMonitor.Read(logPath);
+            return Json(st);
+        });
+        app.MapGet("/api/train/log", (int? tail) =>
+        {
+            string logPath = ResolveTrainLogPath(root);
+            var lines = TrainMonitor.TailLines(logPath, Math.Clamp(tail ?? 200, 20, 2000));
+            return Json(new { path = logPath, exists = lines != null, lines = lines ?? Array.Empty<string>() });
+        });
+        // 从云端（Colab bridge）拉取训练日志到本地。只拉不推，不干预训练进程。
+        // 凭据仅来自环境变量，响应里只回传成功与否与字节数，绝不回显 token。
+        app.MapPost("/api/train/sync", () =>
+        {
+            var cfg = CloudLogSync.ReadConfig();
+            if (cfg == null)
+                return Json(new
+                {
+                    ok = false,
+                    message = "未配置 BRIDGE_URL / BRIDGE_TOKEN 环境变量。请在启动实验台前设置它们。",
+                    configured = false,
+                });
+            string logPath = ResolveTrainLogPath(root);
+            var res = CloudLogSync.Sync(logPath);
+            return Json(new { ok = res.Ok, message = res.Message, bytes = res.Bytes, path = res.LocalPath, configured = true });
+        });
         app.MapGet("/api/runs", () => Json(runs.History()));
         app.MapGet("/api/runs/{id:guid}", (Guid id) => runs.Find(id) is { } run ? Json(run) : Error("找不到任务。", 404));
         app.MapGet("/api/runs/{id:guid}/report", (Guid id, bool? download) =>
@@ -216,6 +250,16 @@ internal static class Dashboard
         {
             throw new ArgumentException("当前实验规模超过本地界面上限。请减少组数、候选或每个阶段的对局数。");
         }
+    }
+
+    /// <summary>训练日志路径：ENV 优先，其次固定的两处约定位置。</summary>
+    private static string ResolveTrainLogPath(string root)
+    {
+        string env = Environment.GetEnvironmentVariable("DECKSEARCH_TRAIN_LOG");
+        if (!string.IsNullOrWhiteSpace(env)) return Path.GetFullPath(env);
+        string inGame = Path.Combine(root, "train_main.log");
+        if (File.Exists(inGame)) return inGame;
+        return Path.Combine(root, "..", "train_main.log");
     }
 
     private static IResult Json<T>(T body, int code = 200) => Results.Json(body, SearchSettings.JsonOptions, statusCode: code);

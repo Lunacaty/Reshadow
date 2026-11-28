@@ -28,7 +28,7 @@ export function empty(title, note, action = null) {
   return make('div', 'panel empty-state', make('div', '', make('h2', '', title), make('p', '', note), action));
 }
 
-const labels = { setup: '实验台', runs: '运行记录', results: '结果分析', replay: '对局回放' };
+const labels = { setup: '实验台', runs: '运行记录', results: '结果分析', replay: '对局回放', train: '训练监控' };
 const statusText = {
   running: '运行中', cancelling: '正在停止', completed: '已完成', incomplete: '复验未通过',
   failed: '失败', cancelled: '已停止', interrupted: '已中断',
@@ -506,6 +506,68 @@ async function showMedia() {
   }
 }
 
+// ── 训练监控 ─────────────────────────────────────────────────────────
+// --train-omega 不写入 .decksearch-runs，因此不在「运行记录」里。
+// 这里直接展示它的日志解析结果：只读观测，不控制训练。
+let trainTimer;
+
+async function refreshTrain() {
+  const summary = byId('train-summary');
+  const body = byId('train-body');
+  const logBox = byId('train-log');
+  try {
+    const st = await api('train/status');
+    if (!st.logExists) {
+      summary.replaceChildren();
+      body.replaceChildren(empty('未找到训练日志',
+        '请先运行 --train-omega，或用 DECKSEARCH_TRAIN_LOG 指向日志文件。当前查找路径：' + st.logPath));
+      logBox.textContent = '';
+      return;
+    }
+
+    const updated = st.logUpdated ? new Date(st.logUpdated) : null;
+    summary.replaceChildren(...[
+      metric('状态', st.running ? '训练中' : '未在写入', st.running ? 'ok' : 'idle'),
+      metric('当前阶段', st.phase || '—', st.phaseDetail || ''),
+      st.stageProgress
+        ? metric('阶段进度', `${st.stageProgress.done} / ${st.stageProgress.total}`,
+            `${st.progressPercent ?? 0}%（${st.stageProgress.steps} 步）`)
+        : null,
+      updated ? metric('日志更新', updated.toLocaleTimeString('zh-CN'), '') : null,
+    ].filter(Boolean));
+
+    const parts = [];
+    if (st.latestMetrics && st.latestMetrics.length) {
+      parts.push(make('div', 'panel-head', make('div', '', make('h2', '', '最近一次训练指标'))));
+      parts.push(make('div', 'metrics', ...st.latestMetrics.map(m => metric(m.name, m.text, ''))));
+    }
+    if (st.gates && st.gates.length) {
+      parts.push(make('div', 'panel-head', make('div', '', make('h2', '', '门禁结果'))));
+      parts.push(make('ul', 'gate-list', ...st.gates.map(g =>
+        make('li', g.startsWith('FAIL') ? 'gate fail' : 'gate pass', g))));
+    }
+    if (st.artifacts && st.artifacts.length) {
+      parts.push(make('div', 'panel-head', make('div', '', make('h2', '', '产物（按时间倒序）'))));
+      parts.push(make('ul', 'artifact-list', ...st.artifacts.map(a => make('li', '', a))));
+    }
+    body.replaceChildren(...(parts.length ? parts : [empty('暂无结构化信息', '日志尚未出现可解析的阶段行。')]));
+
+    const lg = await api('train/log?tail=200');
+    logBox.textContent = (lg.lines || []).join('\n');
+
+    clearTimeout(trainTimer);
+    if (view === 'train' && st.running) trainTimer = setTimeout(refreshTrain, 5000);
+  } catch (error) {
+    summary.replaceChildren();
+    body.replaceChildren(empty('读取失败', error.message));
+  }
+}
+
+function metric(name, value, note) {
+  return make('div', 'metric', make('span', 'metric-name', name), make('strong', '', value),
+    note ? make('span', 'metric-note', note) : null);
+}
+
 function route() {
   const destination = location.hash.slice(1);
   view = Object.hasOwn(labels, destination) ? destination : 'setup';
@@ -518,6 +580,7 @@ function route() {
   if (view !== 'replay') clearPlayback();
   byId('breadcrumb').textContent = labels[view];
   if (view === 'results' || view === 'replay') showMedia();
+  if (view === 'train') refreshTrain();
   window.scrollTo(0, 0);
 }
 
@@ -563,6 +626,23 @@ byId('preset-7clans')?.addEventListener('click', () => {
 byId('top-start').addEventListener('click', () => {
   location.hash = 'setup';
   byId('preset').focus();
+});
+byId('train-refresh').addEventListener('click', () => { clearTimeout(trainTimer); refreshTrain(); });
+byId('train-sync').addEventListener('click', async () => {
+  const btn = byId('train-sync');
+  btn.disabled = true;
+  const label = btn.textContent;
+  btn.textContent = '同步中…';
+  try {
+    const res = await api('train/sync', { method: 'POST' });
+    toast(res.ok ? `云端日志已同步：${res.message}` : `同步失败：${res.message}`);
+    if (res.ok) { clearTimeout(trainTimer); await refreshTrain(); }
+  } catch (error) {
+    toast(`同步失败：${error.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
 });
 for (const id of ['close-catalog', 'done-catalog']) byId(id).addEventListener('click', () => byId('catalog').close());
 for (const id of ['card-query', 'card-pack', 'card-mode']) byId(id).addEventListener('input', renderPicker);

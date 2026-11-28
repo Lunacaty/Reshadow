@@ -43,6 +43,7 @@ internal static class Program
                 Console.WriteLine($"[Omega Puzzle Result] {res.Count(x => x.Passed)}/{res.Count}");
                 return res.All(x => x.Passed) ? 0 : 1;
             }
+            if (args.Length == 2 && args[0] == "--rnet-load-probe") return RnetLoadProbe.Run(args[1]);
             if (args is ["--stage3-test"])
             {
                 Stage3SelfTest.Run(verbose: true);

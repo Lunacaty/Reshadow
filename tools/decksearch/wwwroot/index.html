@@ -17,6 +17,7 @@
       <a href="#runs" data-view="runs"><span class="nav-icon" aria-hidden="true">◴</span>运行记录<span id="history-count" class="nav-count"></span></a>
       <a href="#results" data-view="results"><span class="nav-icon" aria-hidden="true">▤</span>结果分析</a>
       <a href="#replay" data-view="replay"><span class="nav-icon" aria-hidden="true">▷</span>对局回放</a>
+      <a href="#train" data-view="train"><span class="nav-icon" aria-hidden="true">◎</span>训练监控</a>
     </nav>
     <div class="connection"><i id="connection-dot"></i><span id="connection-state">正在连接内核</span></div>
   </aside>
@@ -71,6 +72,13 @@
       <section id="view-results" hidden aria-labelledby="results-title">
         <div class="page-heading"><div><h1 id="results-title">结果分析</h1><p>比较固定对手阵容下的构筑复验成绩。</p></div><a id="download" class="button subtle" hidden>下载报告 ↓</a></div>
         <div id="results-content"></div>
+      </section>
+      <section id="view-train" hidden aria-labelledby="train-title">
+        <div class="panel-head"><div><h2 id="train-title">训练监控</h2><p>读取 <code>--train-omega</code> 的日志与落盘产物（只读）。日志路径可用环境变量 <code>DECKSEARCH_TRAIN_LOG</code> 覆盖，便于挂载云端同步下来的日志。</p></div><div style="display:flex;gap:8px"><button type="button" id="train-sync" class="button primary">从云端同步日志</button><button type="button" id="train-refresh" class="button subtle">刷新</button></div></div>
+        <div id="train-summary" class="metrics"></div>
+        <div id="train-body" class="panel"></div>
+        <div class="panel-head"><div><h2>原始日志尾部</h2><p>最近 200 行。</p></div></div>
+        <pre id="train-log" class="log-tail"></pre>
       </section>
       <section id="view-replay" hidden aria-labelledby="replay-title">
         <div class="page-heading"><div><h1 id="replay-title">对局回放</h1><p>逐步查看本次搜索记录的复验样本。</p></div><a href="#runs" class="button subtle">选择实验</a></div>
