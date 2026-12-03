@@ -56,8 +56,8 @@ public static class RegressDeckUi
     private static (bool, string) CasePersistRoundTrip()
     {
         var store = NewStore();
-        var deck = store.CreateDeck("standard", "皇家护卫", "往返测试");
-        var pool = store.GetPoolView("standard");
+        var deck = store.CreateDeck("二代", "皇家护卫", "往返测试");
+        var pool = store.GetPoolView("二代");
         var first = pool.EnumerateCollectibleCards().FirstOrDefault();
         if (first == null) return (false, "卡池无卡");
 
@@ -162,7 +162,7 @@ public static class RegressDeckUi
     private static (bool, string) CaseFilterAndCurve()
     {
         var store = NewStore();
-        var deck = store.CreateDeck("standard", "中立", "筛选测试");
+        var deck = store.CreateDeck("二代", "中立", "筛选测试");
         var vm = new DeckEditorViewModel(store, deck);
 
         vm.ActiveClanFilter = "ALL";

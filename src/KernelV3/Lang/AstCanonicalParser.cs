@@ -1004,6 +1004,7 @@ public sealed class AstCanonicalParser
             case "recover_ep": return MakeCounter("ep", 1);
             case "recover_sep": return MakeCounter("sep", 1);
             case "gain_earth_sigil": return MakeCounter("earth_sigil", 1);
+            case "spend_earth_sigil": return MakeCounter("earth_sigil", -1);
             case "gain_clues": return MakeCounter("clues", 1);
             case "spend_clues": return MakeCounter("clues", -1);
             case "gain_shadows": return MakeCounter("shadow", 1);
@@ -1349,12 +1350,26 @@ public sealed class AstCanonicalParser
         // 「本卡是不是随从」去判卡种，恒 false（175 号对照表 BUG 1 备注）。
         if (inlineKind.HasValue)
             from = from.WithWhere(new HasKindExpr { Kind = inlineKind.Value, Of = TargetSpec.Item });
-        if (MatchIdent("where")) { _whereDepth++; try { from = from.WithWhere(ParseBoolExpr()); } finally { _whereDepth--; } }
+        // where 与 -> $slot 的先后由打印器决定，这里两种都收：解析不该比语法更挑。
+        string outSlot = TargetSpec.SlotCreated;
+        bool gotWhere = false;
+        while (!IsAtEnd)
+        {
+            if (Current.Kind == PyTokKind.Arrow) { outSlot = TryOutSlot(outSlot); continue; }
+            if (!gotWhere && MatchIdent("where"))
+            {
+                _whereDepth++;
+                try { from = from.WithWhere(ParseBoolExpr()); } finally { _whereDepth--; }
+                gotWhere = true;
+                continue;
+            }
+            break;
+        }
 
         return new SpawnCardNode
         {
             SourceKind = CardSourceKind.PoolQuery, CopyFrom = from, OfferCount = offer, OfferCountExpr = offerExpr,
-            Count = count, ToZone = toZone, OutSlot = TryOutSlot(TargetSpec.SlotCreated),
+            Count = count, ToZone = toZone, OutSlot = outSlot,
         };
     }
 
@@ -2846,7 +2861,7 @@ public sealed class AstCanonicalParser
                 // 不在这里停，「has trait Mysteria by -1」会把 by 吞进名字，
                 // 于是 by 被消费两次（打印成 "by by -1"）。
                 if (parts.Count > 0 && (w == "by" || w == "to" || w == "from"
-                    || w == "into" || w == "where" || w == "with" || w == "on")) break;
+                    || w == "into" || w == "where" || w == "with" || w == "on" || w == "offer")) break;
                 bool hit = false;
                 foreach (var sw in stops) if (w == sw && parts.Count > 0) { hit = true; break; }
                 if (hit) break;

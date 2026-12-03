@@ -768,8 +768,11 @@ public static partial class Regress
             && silenced && healed && lostBoardSlot && state.EffectiveCost(card) == 1,
             $"life={discountOnLife}/{healed} board={combined}/{lostBoardSlot} stored={card.Cost}");
 
+        // 己方视角：手牌 EntityId 原样下发，可按 id 精确定位。
         var own = Net.FogOfWarSanitizer.BuildForViewer(state, match, 0, 0).Players[0].Hand.Single(e => e.EntityId == card.EntityId);
-        var hidden = Net.FogOfWarSanitizer.BuildForViewer(state, match, 1, 0).Players[0].Hand.Single(e => e.EntityId == card.EntityId);
+        // 对手视角：手牌是暗牌，EntityId 被掩码成 -100-idx，只能按真实手牌下标定位同一张卡。
+        int ownIdx = state.Players[0].Hand.FindIndex(e => ReferenceEquals(e, card));
+        var hidden = Net.FogOfWarSanitizer.BuildForViewer(state, match, 1, 0).Players[0].Hand[ownIdx];
         var scope = new VmScope { Controller = 0, Source = EntityRef.From(card) };
         bool sameCost = new VmEval(state).EvalNum(NumExpr.Prop(StatKey.Cost), scope) == 1
             && match.EvaluateHandCardPresentation(0, card, true) == (TurnRunner.HandPlayMode.Normal, 1)

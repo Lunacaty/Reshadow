@@ -40,16 +40,18 @@ internal static class OmegaModelRegistry
         string report = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(candidatePath))!, "training-report.json");
         if (OmegaResearchRun.HashFile(report) != candidate.GetProperty("reportSha256").GetString())
             throw new InvalidOperationException("Training report digest does not match the candidate.");
-        using var doc = JsonDocument.Parse(File.ReadAllText(report));
-        var metrics = doc.RootElement;
-        var duel = metrics.GetProperty("reshadowZeroVsShallowTeacher");
-        var interval = duel.GetProperty("interval");
-        if (duel.GetProperty("invalidGames").GetInt32() != 0
-            || interval.GetProperty("mean").GetDouble() <= 0.58 || interval.GetProperty("low95").GetDouble() <= 0.53
-            || metrics.GetProperty("tacticalPuzzlesPassed").GetInt32() != 12)
+        var metrics = JsonSerializer.Deserialize<OmegaTrainingReport>(File.ReadAllText(report), SearchSettings.JsonOptions);
+        if (metrics?.ProtocolVersion != OmegaEvaluationProtocol.Version
+            || metrics.ReshadowZeroVsShallowTeacher?.CompleteCoverage != true
+            || !OmegaEvaluationProtocol.DuelGate(OmegaEvaluationProtocol.Teacher, metrics.ReshadowZeroVsShallowTeacher).Passed
+            || !OmegaEvaluationProtocol.TacticsGate(metrics).Passed)
             throw new InvalidOperationException("Promotion requires the fair teacher and tactical regression gates.");
         if (OmegaResearchRun.HashFile(checkpoint) != candidate.GetProperty("checkpointSha256").GetString())
             throw new InvalidOperationException("Checkpoint digest does not match the candidate.");
+        if (metrics.TacticalEvidence != null &&
+            (!candidate.TryGetProperty("astBankSha256", out var bankDigest) ||
+             bankDigest.GetString() != metrics.TacticalEvidence.RulesSha256))
+            throw new InvalidOperationException("Tactical evidence belongs to a different rule bank.");
         string root = Stage1SelfTest.FindGameRoot();
         string models = Path.Combine(root, "tools", "decksearch", "models");
         Directory.CreateDirectory(models);

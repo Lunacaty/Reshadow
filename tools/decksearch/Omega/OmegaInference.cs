@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -25,13 +26,23 @@ internal sealed record OmegaPrediction(
     float[] HiddenSlotTopCardScores,   // [MaxEntityTokens] optional belief confidence
     short[] HiddenSlotTopCardIdx);     // [MaxEntityTokens] predicted cardIdx per opp hand slot
 
+internal enum OmegaOutput { Full = 0, Value = 1, Policy = 2 }
+
 internal interface IOmegaInferencer : IDisposable
 {
     int NumCards { get; }
     string BackendName { get; }
+    string WeightFingerprint => throw new NotSupportedException("This predictor has no frozen weight identity.");
     OmegaPrediction Evaluate(in EncodedObservation obs);
     OmegaPrediction[] EvaluateBatch(IReadOnlyList<EncodedObservation> batch);
+    Task<OmegaPrediction> EvaluateAsync(EncodedObservation obs) => Task.FromResult(Evaluate(obs));
+    Task<OmegaPrediction[]> EvaluateBatchAsync(IReadOnlyList<EncodedObservation> batch) => Task.FromResult(EvaluateBatch(batch));
+    Task<OmegaPrediction> EvaluateAsync(EncodedObservation obs, OmegaOutput output) => EvaluateAsync(obs);
+    Task<OmegaPrediction[]> EvaluateBatchAsync(IReadOnlyList<EncodedObservation> batch, OmegaOutput output) => EvaluateBatchAsync(batch);
 }
+
+internal sealed record OmegaInferenceCounters(long CudaItems, long SimdItems, long CudaFaults,
+    int InFlightLimit = 0, int PeakInFlight = 0, long ReservedPayloadByteLimit = 0);
 
 /// <summary>
 /// 纯 C# 零外部依赖原生 SIMD 推理引擎（System.Numerics.Vector 硬件加速 + 线程本地零分配缓冲）。
@@ -43,7 +54,12 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
     public int ModelDim { get; }
     public int NumHeads { get; }
     public int NumLayers { get; }
-    public string BackendName => $"NativeSIMD(d={ModelDim},L={NumLayers})";
+    public bool IsV2 { get; }
+    public int FfnDim { get; }
+    public int ActionHeads { get; }
+    public int DeckQueries { get; }
+    public string BackendName => $"NativeSIMD(v{(IsV2 ? 2 : 1)},d={ModelDim},L={NumLayers})";
+    public string WeightFingerprint { get; }
 
     private readonly float[] _astOnlyCardEmb;
     private readonly float[] _pureAstFullNormCardEmb;
@@ -56,10 +72,15 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
     {
         public float[] Ln1Gamma, Ln1Beta;
         public float[] Wqkv, Bqkv;         // [3D * D], [3D]
+        public float[] QNormGamma, KNormGamma; // V2 QK-Norm [headDim]
         public float[] Wo, Bo;             // [D * D], [D]
         public float[] Ln2Gamma, Ln2Beta;
-        public float[] FfnW1, FfnB1;       // [2D * D], [2D]
-        public float[] FfnW2, FfnB2;       // [D * 2D], [D]
+        public float[] FfnW1, FfnB1;       // V1 [2D * D], [2D]
+        public float[] FfnW2, FfnB2;       // V1 [D * 2D], [D]
+        public float[] FfnGateW, FfnGateB; // V2 SwiGLU [FfnDim * D]
+        public float[] FfnUpW, FfnUpB;     // V2 SwiGLU [FfnDim * D]
+        public float[] FfnDownW, FfnDownB; // V2 SwiGLU [D * FfnDim]
+        public float[] AdaW, AdaB;         // V3 AdaLN Conditioned RMSNorm [2D * D], [2D]
     }
 
     private readonly TransformerBlockWeights[] _layers;
@@ -80,29 +101,46 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
     private readonly float[] _wdlOutW, _wdlOutB;           // [3 * D], [3]
 
     // Opponent Belief Net
-    private readonly float[] _belObsW, _belObsB;           // [D * NumCards], [D]
+    private readonly float[] _belObsW, _belObsWT, _belObsB; // [D * NumCards], pre-transposed [NumCards * D], [D]
     private readonly float[] _belHidW, _belHidB;           // [D * 2D], [D]
     private readonly float[] _belDeckW, _belDeckB;         // [NumCards * D], [NumCards]
     private readonly float[] _belSlotFeatW, _belSlotFeatB; // [D * SlotFeatDim], [D]
 
-    // 每卡静态元数据（RNETv211 头部携带）：用于与 PyTorch 侧完全一致的合法构筑卡掩码
+    // V2 Extensions: SemanticBeliefV2 + DeckAttentionPool + ActionSetAttention
+    private readonly float[] _belSemProjW, _belSemProjB;
+    private readonly float[] _belCtxProjW, _belCtxProjB;
+    private readonly float[] _deckQueries;                 // [DeckQueries * D]
+    private readonly float[] _deckOutProjW, _deckOutProjB; // [D * (DeckQueries * D)]
+    private readonly float[] _actAttnNormGamma;
+    private readonly float[] _actAttnWqkv, _actAttnBqkv;
+    private readonly float[] _actAttnQNorm, _actAttnKNorm;
+    private readonly float[] _actAttnWo, _actAttnBo;
+    private readonly float _actAttnGate;
+    // V3 AdaLN Conditioned RMSNorm + V3.2 Bilinear src*dst + V3.3 zone_emb
+    public bool HasAdaLn { get; }
+    public bool HasBilinear { get; }
+    public bool HasZoneEmb { get; }
+    private readonly float[] _condProjW, _condProjB;         // [D * EntityFeatureDim], [D]
+    private readonly float[] _biScale;                       // [D]
+    private readonly float[] _zoneEmb;                       // [16 * D]
+
     private readonly bool[] _cardIsToken;   // [NumCards]
+    private readonly bool[] _zeroShotMasked; // [NumCards] 可选零样本留出候选屏蔽（与 Python zero_shot_mask 严格一致）
     private readonly byte[] _cardClan;      // [NumCards] 0..7，0 = 中立
-    /// <summary>
-    /// 暗牌槽位头的输入维度 = 槽位特征区（从 SlotFeatStart 到 FEAT_DIM 末尾）的长度。
-    /// 必须与 omega_core.py 的 (FEAT_DIM - SLOT_FEAT_START) 严格一致 ——
-    /// 写死 4 会在扩维后让整条权重流错位（读少 2 列，后面所有字段整体偏移）。
-    /// </summary>
     internal static int SlotFeatDim => OmegaEncoder.EntityFeatureDim - OmegaEncoder.SlotFeatStart;
 
-    private sealed class ThreadScratch(int numCards, int d, int maxTok)
+    private sealed class ThreadScratch(int numCards, int d, int maxTok, int ffnDim, int deckQueries)
     {
         public readonly float[] ObsFloat = new float[numCards];
+        public readonly float[] ObsSem = new float[d];
         public readonly float[] BelObs = new float[d];
+        public readonly float[] BelExtra = new float[d];
         public readonly float[] BelIn = new float[2 * d];
         public readonly float[] BelHid = new float[d];
         public readonly float[] DeckPostLogits = new float[numCards];
         public readonly float[] MyDeckVec = new float[d];
+        public readonly float[] DeckPooled = new float[Math.Max(1, deckQueries) * d];
+        public readonly float[] DeckScores = new float[numCards];
         public readonly float[] Slot4 = new float[SlotFeatDim];
         public readonly float[] SlotQuery = new float[d];
         public readonly float[] SlotLogits = new float[numCards];
@@ -111,8 +149,9 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
         public readonly float[] Qkv = new float[maxTok * 3 * d];
         public readonly float[] AttnOut = new float[maxTok * d];
         public readonly float[] ProjOut = new float[d];
-        public readonly float[] FfnMid = new float[2 * d];
-        public readonly float[] Scores = new float[maxTok];
+        public readonly float[] FfnMid = new float[Math.Max(2 * d, ffnDim)];
+        public readonly float[] FfnUp = new float[Math.Max(2 * d, ffnDim)];
+        public float[] Scores = new float[Math.Max(maxTok, OmegaEncoder.MaxActions)];
         public readonly float[] StateSummary = new float[2 * d];
         public readonly float[] WdlHid = new float[d];
         public readonly float[] WdlLogits = new float[3];
@@ -121,20 +160,44 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
         public readonly float[] CtxVec = new float[d];
         public readonly float[] ActVec = new float[d];
         public readonly float[] SumVec = new float[d];
+        public float[] JointActs = new float[OmegaEncoder.MaxActions * d];
+        public float[] ActNorm = new float[OmegaEncoder.MaxActions * d];
+        public float[] ActQkv = new float[OmegaEncoder.MaxActions * 3 * d];
+        public float[] ActAttnOut = new float[OmegaEncoder.MaxActions * d];
         public readonly float[] PolHid = new float[d / 2];
+        public readonly float[] CondVec = new float[d];
+        public readonly float[] AdaBuf = new float[2 * d];
+        public readonly float[] EffGamma1 = new float[d];
+        public readonly float[] EffGamma2 = new float[d];
+
+        public void EnsureActionCapacity(int actN, int dim)
+        {
+            if (actN > Scores.Length) Scores = new float[actN];
+            if (actN * dim > JointActs.Length)
+            {
+                JointActs = new float[actN * dim];
+                ActNorm = new float[actN * dim];
+                ActQkv = new float[actN * 3 * dim];
+                ActAttnOut = new float[actN * dim];
+            }
+        }
     }
 
     private readonly ThreadLocal<ThreadScratch> _scratch;
 
-    public NativeSimdInferencer(string rnetFilePath)
+    public NativeSimdInferencer(string rnetFilePath, IReadOnlyCollection<int> maskedZeroShotIndices = null)
     {
+        WeightFingerprint = OmegaResearchRun.HashFile(rnetFilePath);
         using var fs = File.OpenRead(rnetFilePath);
         using var br = new BinaryReader(fs);
         string magic = new string(br.ReadChars(8));
-        if (magic != "RNETv211")
+        if (magic != "RNETv211" && magic != "RNETv212" && magic != "RNETv213" && magic != "RNETv214" && magic != "RNETv215")
             throw new InvalidDataException(
-                $"不支持的模型权重头：{magic}（期望 RNETv211）。旧版 RNETv210 不含特征维度契约与卡牌元数据，" +
-                "请重新执行导出（omega_core.py --mode adapt/daemon 或 train_omega.py）。");
+                $"不支持的模型权重头：{magic}（期望 RNETv211..215）。请重新执行导出。");
+        IsV2 = magic == "RNETv212" || magic == "RNETv213" || magic == "RNETv214" || magic == "RNETv215";
+        HasAdaLn = magic == "RNETv213" || magic == "RNETv214" || magic == "RNETv215";
+        HasBilinear = magic == "RNETv214" || magic == "RNETv215";
+        HasZoneEmb = magic == "RNETv215";
 
         NumCards = br.ReadInt32();
         ModelDim = br.ReadInt32();
@@ -144,9 +207,19 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
         int aDim = br.ReadInt32();
         int slotFeatDim = br.ReadInt32();
         int d = ModelDim;
+        if (IsV2)
+        {
+            FfnDim = br.ReadInt32();
+            ActionHeads = br.ReadInt32();
+            DeckQueries = br.ReadInt32();
+        }
+        else
+        {
+            FfnDim = 2 * d;
+            ActionHeads = 4;
+            DeckQueries = 1;
+        }
 
-        // 维度契约必须与编译期常量逐一比对：只校验 num_cards 挡不住 28->30 这类特征扩维，
-        // 那会让 _featProjW 之后的所有张量整体字节错位，读出一堆垃圾浮点数却静默跑下去。
         if (fDim != OmegaEncoder.EntityFeatureDim)
             throw new InvalidDataException(
                 $"RNET 特征维度不匹配：文件 {fDim}，当前代码 {OmegaEncoder.EntityFeatureDim}。请重新训练并导出权重。");
@@ -157,7 +230,6 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
             throw new InvalidDataException(
                 $"RNET 暗牌槽位特征维度不匹配：文件 {slotFeatDim}，当前代码 {SlotFeatDim}。请重新训练并导出权重。");
 
-        // 每卡 1 字节元数据：bit0..3 = clanIdx，bit7 = isToken
         var metaBytes = new byte[NumCards];
         int metaRead = br.Read(metaBytes, 0, NumCards);
         if (metaRead != NumCards)
@@ -168,6 +240,12 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
         {
             _cardClan[i] = (byte)(metaBytes[i] & 0x0F);
             _cardIsToken[i] = (metaBytes[i] & 0x80) != 0;
+        }
+        if (maskedZeroShotIndices != null && maskedZeroShotIndices.Count > 0)
+        {
+            _zeroShotMasked = new bool[NumCards];
+            foreach (int zi in maskedZeroShotIndices)
+                if (zi >= 0 && zi < NumCards) _zeroShotMasked[zi] = true;
         }
 
         float[] ReadVec(int len)
@@ -187,21 +265,43 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
         _featProjB = ReadVec(d);
         _clanEmb = ReadVec(8 * d);
 
+        int headDim = d / NumHeads;
         _layers = new TransformerBlockWeights[NumLayers];
-        for (int i = 0; i < NumLayers; i++)
+        if (IsV2)
         {
-            _layers[i] = new TransformerBlockWeights
+            for (int i = 0; i < NumLayers; i++)
             {
-                Ln1Gamma = ReadVec(d), Ln1Beta = ReadVec(d),
-                Wqkv = ReadVec(3 * d * d), Bqkv = ReadVec(3 * d),
-                Wo = ReadVec(d * d), Bo = ReadVec(d),
-                Ln2Gamma = ReadVec(d), Ln2Beta = ReadVec(d),
-                FfnW1 = ReadVec(2 * d * d), FfnB1 = ReadVec(2 * d),
-                FfnW2 = ReadVec(d * 2 * d), FfnB2 = ReadVec(d),
-            };
+                _layers[i] = new TransformerBlockWeights
+                {
+                    Ln1Gamma = ReadVec(d),
+                    Wqkv = ReadVec(3 * d * d), Bqkv = ReadVec(3 * d),
+                    QNormGamma = ReadVec(headDim), KNormGamma = ReadVec(headDim),
+                    Wo = ReadVec(d * d), Bo = ReadVec(d),
+                    Ln2Gamma = ReadVec(d),
+                    FfnGateW = ReadVec(FfnDim * d), FfnGateB = ReadVec(FfnDim),
+                    FfnUpW = ReadVec(FfnDim * d), FfnUpB = ReadVec(FfnDim),
+                    FfnDownW = ReadVec(d * FfnDim), FfnDownB = ReadVec(d),
+                };
+            }
+            _finalLnGamma = ReadVec(d);
         }
-        _finalLnGamma = ReadVec(d);
-        _finalLnBeta = ReadVec(d);
+        else
+        {
+            for (int i = 0; i < NumLayers; i++)
+            {
+                _layers[i] = new TransformerBlockWeights
+                {
+                    Ln1Gamma = ReadVec(d), Ln1Beta = ReadVec(d),
+                    Wqkv = ReadVec(3 * d * d), Bqkv = ReadVec(3 * d),
+                    Wo = ReadVec(d * d), Bo = ReadVec(d),
+                    Ln2Gamma = ReadVec(d), Ln2Beta = ReadVec(d),
+                    FfnW1 = ReadVec(2 * d * d), FfnB1 = ReadVec(2 * d),
+                    FfnW2 = ReadVec(d * 2 * d), FfnB2 = ReadVec(d),
+                };
+            }
+            _finalLnGamma = ReadVec(d);
+            _finalLnBeta = ReadVec(d);
+        }
 
         _srcProjW = ReadVec(d * d); _srcProjB = ReadVec(d);
         _dstProjW = ReadVec(d * d); _dstProjB = ReadVec(d);
@@ -216,20 +316,52 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
         _wdlOutW = ReadVec(3 * d); _wdlOutB = ReadVec(3);
 
         _belObsW = ReadVec(d * NumCards); _belObsB = ReadVec(d);
+        // 232.md 维度7 优化：加载时预转置 _belObsW -> [NumCards * D]，稀疏累加走连续 SIMD 访存，消除 Cache Miss
+        _belObsWT = new float[NumCards * d];
+        for (int r = 0; r < d; r++)
+            for (int c = 0; c < NumCards; c++)
+                _belObsWT[c * d + r] = _belObsW[r * NumCards + c];
         _belHidW = ReadVec(d * 2 * d); _belHidB = ReadVec(d);
         _belDeckW = ReadVec(NumCards * d); _belDeckB = ReadVec(NumCards);
         _belSlotFeatW = ReadVec(d * SlotFeatDim); _belSlotFeatB = ReadVec(d);
-        // v211 起尾部纯 AST 表是格式契约的一部分，必须存在（不再静默回退到 _astOnlyCardEmb，
-        // 那会让零样本卡在推理期用到带 ID 残差的表征，悄悄破坏 Gate 5C 的前提）。
         _pureAstFullNormCardEmb = ReadVec(NumCards * d);
 
-        // 读完必须恰好到文件末尾：多出的字节说明格式与代码不匹配（例如写入了新字段但读取端未更新），
-        // 静默忽略会让后续任何格式演进都变成「看起来能跑」的假象。
+        if (IsV2)
+        {
+            int actHeadDim = d / ActionHeads;
+            _belSemProjW = ReadVec(d * d); _belSemProjB = ReadVec(d);
+            _belCtxProjW = ReadVec(d * fDim); _belCtxProjB = ReadVec(d);
+            _deckQueries = ReadVec(DeckQueries * d);
+            _deckOutProjW = ReadVec(d * DeckQueries * d); _deckOutProjB = ReadVec(d);
+            _actAttnNormGamma = ReadVec(d);
+            _actAttnWqkv = ReadVec(3 * d * d); _actAttnBqkv = ReadVec(3 * d);
+            _actAttnQNorm = ReadVec(actHeadDim); _actAttnKNorm = ReadVec(actHeadDim);
+            _actAttnWo = ReadVec(d * d); _actAttnBo = ReadVec(d);
+            _actAttnGate = ReadVec(1)[0];
+            if (HasAdaLn)
+            {
+                _condProjW = ReadVec(d * fDim); _condProjB = ReadVec(d);
+                for (int i = 0; i < NumLayers; i++)
+                {
+                    _layers[i].AdaW = ReadVec(2 * d * d);
+                    _layers[i].AdaB = ReadVec(2 * d);
+                }
+            }
+            if (HasBilinear)
+            {
+                _biScale = ReadVec(d);
+            }
+            if (HasZoneEmb)
+            {
+                _zoneEmb = ReadVec(16 * d);
+            }
+        }
+
         if (fs.Position != fs.Length)
             throw new InvalidDataException(
                 $"RNET 文件尾部存在 {fs.Length - fs.Position} 个未消费字节，格式与当前读取端不匹配。");
 
-        _scratch = new ThreadLocal<ThreadScratch>(() => new ThreadScratch(NumCards, d, OmegaEncoder.MaxEntityTokens));
+        _scratch = new ThreadLocal<ThreadScratch>(() => new ThreadScratch(NumCards, d, OmegaEncoder.MaxEntityTokens, FfnDim, DeckQueries));
     }
 
     public OmegaPrediction[] EvaluateBatch(IReadOnlyList<EncodedObservation> batch)
@@ -240,7 +372,20 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
         return res;
     }
 
-    public OmegaPrediction Evaluate(in EncodedObservation obs)
+    public Task<OmegaPrediction> EvaluateAsync(EncodedObservation obs, OmegaOutput output)
+        => Task.FromResult(Evaluate(obs, output));
+
+    public Task<OmegaPrediction[]> EvaluateBatchAsync(IReadOnlyList<EncodedObservation> batch, OmegaOutput output)
+    {
+        var res = new OmegaPrediction[batch.Count];
+        for (int i = 0; i < batch.Count; i++)
+            res[i] = Evaluate(batch[i], output);
+        return Task.FromResult(res);
+    }
+
+    public OmegaPrediction Evaluate(in EncodedObservation obs) => Evaluate(obs, OmegaOutput.Full);
+
+    public OmegaPrediction Evaluate(in EncodedObservation obs, OmegaOutput output)
     {
         using var timing = OmegaTiming.Begin("simd-inference");
         var sc = _scratch.Value!;
@@ -249,9 +394,37 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
         int fDim = OmegaEncoder.EntityFeatureDim;
         int aDim = OmegaEncoder.ActionFeatureDim;
 
-        // 1. OpponentBeliefNet
-        for (int c = 0; c < NumCards; c++) sc.ObsFloat[c] = obs.ObservedOppBag[c] / 3f;
-        Linear(_belObsW, _belObsB, sc.ObsFloat, sc.BelObs, d, NumCards);
+        // 1. OpponentBeliefNet (+ V2 AST semantic pooling & global context)
+        // 231/232.md 维度5/7 优化：ObservedOppBag 稀疏度 >95%，按预转置 _belObsWT 连续 SIMD 累加
+        Array.Copy(_belObsB, 0, sc.BelObs, 0, d);
+        var belObsSpan = sc.BelObs.AsSpan(0, d);
+        for (int c = 0; c < NumCards; c++)
+        {
+            int cnt = obs.ObservedOppBag[c];
+            if (cnt <= 0) continue;
+            SimdOps.AddScaled(belObsSpan, _belObsWT.AsSpan(c * d, d), cnt / 3f);
+        }
+        if (IsV2)
+        {
+            Array.Clear(sc.ObsSem, 0, d);
+            float obsCnt = 0f;
+            for (int c = 0; c < NumCards; c++)
+            {
+                int cnt = obs.ObservedOppBag[c];
+                if (cnt <= 0) continue;
+                obsCnt += cnt;
+                var aSpan = _astOnlyCardEmb.AsSpan(c * d, d);
+                SimdOps.AddScaled(sc.ObsSem.AsSpan(0, d), aSpan, cnt);
+            }
+            if (obsCnt > 0f)
+            {
+                SimdOps.ScaleInPlace(sc.ObsSem.AsSpan(0, d), 1f / obsCnt);
+            }
+            Linear(_belSemProjW, _belSemProjB, sc.ObsSem, sc.BelExtra, d, d);
+            SimdOps.Add(sc.BelObs, sc.BelExtra, sc.BelObs);
+            LinearSpan(_belCtxProjW, _belCtxProjB, obs.EntityFeatures.AsSpan(0, fDim), sc.BelExtra, d, fDim);
+            SimdOps.Add(sc.BelObs, sc.BelExtra, sc.BelObs);
+        }
 
         int clanOff = Math.Clamp((int)obs.OpponentClanIdx, 0, 7) * d;
         Array.Copy(_clanEmb, clanOff, sc.BelIn, 0, d);
@@ -269,7 +442,7 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
         var deckPosterior = new float[NumCards];
         for (int c = 0; c < NumCards; c++)
         {
-            if (_cardIsToken[c])
+            if (_cardIsToken[c] || (_zeroShotMasked != null && _zeroShotMasked[c]))
             {
                 deckPosterior[c] = 0f;
                 continue;
@@ -295,27 +468,82 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
         var slotTopScore = new float[maxTok];
 
         Array.Clear(sc.MyDeckVec, 0, d);
-        int deckTotal = 0;
-        for (int c = 0; c < NumCards; c++)
+        if (IsV2)
         {
-            int cnt = obs.OwnDeckBag[c];
-            if (cnt <= 0) continue;
-            deckTotal += cnt;
-            var cardSpan = _fullCardEmb.AsSpan(c * d, d);
-            for (int k = 0; k < d; k++) sc.MyDeckVec[k] += cardSpan[k] * cnt;
+            bool anyDeck = false;
+            for (int c = 0; c < NumCards; c++) if (obs.OwnDeckBag[c] > 0) { anyDeck = true; break; }
+            if (anyDeck)
+            {
+                float invSqrtD = 1f / MathF.Sqrt(d);
+                for (int q = 0; q < DeckQueries; q++)
+                {
+                    var qVec = _deckQueries.AsSpan(q * d, d);
+                    float maxS = -1e9f;
+                    for (int c = 0; c < NumCards; c++)
+                    {
+                        int cnt = obs.OwnDeckBag[c];
+                        if (cnt <= 0) { sc.DeckScores[c] = -1e9f; continue; }
+                        float s = SimdOps.Dot(qVec, _fullCardEmb.AsSpan(c * d, d)) * invSqrtD + MathF.Log(1f + cnt);
+                        sc.DeckScores[c] = s;
+                        if (s > maxS) maxS = s;
+                    }
+                    float sumW = 0f;
+                    for (int c = 0; c < NumCards; c++)
+                    {
+                        if (obs.OwnDeckBag[c] <= 0) { sc.DeckScores[c] = 0f; continue; }
+                        float w = MathF.Exp(sc.DeckScores[c] - maxS);
+                        sc.DeckScores[c] = w;
+                        sumW += w;
+                    }
+                    float invW = sumW > 0f ? 1f / sumW : 0f;
+                    var pDst = sc.DeckPooled.AsSpan(q * d, d);
+                    pDst.Clear();
+                    for (int c = 0; c < NumCards; c++)
+                    {
+                        float w = sc.DeckScores[c] * invW;
+                        if (w <= 0f) continue;
+                        var cSpan = _fullCardEmb.AsSpan(c * d, d);
+                        SimdOps.AddScaled(pDst, cSpan, w);
+                    }
+                }
+                Linear(_deckOutProjW, _deckOutProjB, sc.DeckPooled, sc.MyDeckVec, d, DeckQueries * d);
+            }
         }
-        if (deckTotal > 0)
+        else
         {
-            float inv = 1f / deckTotal;
-            for (int k = 0; k < d; k++) sc.MyDeckVec[k] *= inv;
+            int deckTotal = 0;
+            for (int c = 0; c < NumCards; c++)
+            {
+                int cnt = obs.OwnDeckBag[c];
+                if (cnt <= 0) continue;
+                deckTotal += cnt;
+                var cardSpan = _fullCardEmb.AsSpan(c * d, d);
+                SimdOps.AddScaled(sc.MyDeckVec.AsSpan(0, d), cardSpan, cnt);
+            }
+            if (deckTotal > 0)
+            {
+                SimdOps.ScaleInPlace(sc.MyDeckVec.AsSpan(0, d), 1f / deckTotal);
+            }
         }
 
+        Span<float> fBuf = stackalloc float[fDim];
         for (int t = 0; t < activeLen; t++)
         {
             if (obs.PadMask[t]) continue;
             var dst = sc.X.AsSpan(t * d, d);
             var fSpan = obs.EntityFeatures.AsSpan(t * fDim, fDim);
-            LinearSpan(_featProjW, _featProjB, fSpan, dst, d, fDim);
+            if (HasZoneEmb)
+            {
+                int zId = Math.Clamp((int)MathF.Round(fSpan[0]), 0, 15);
+                fSpan.CopyTo(fBuf);
+                fBuf[0] = 0f;
+                LinearSpan(_featProjW, _featProjB, fBuf, dst, d, fDim);
+                SimdOps.Add(dst, _zoneEmb.AsSpan(zId * d, d), dst);
+            }
+            else
+            {
+                LinearSpan(_featProjW, _featProjB, fSpan, dst, d, fDim);
+            }
 
             if (t == 2)
             {
@@ -344,10 +572,11 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
 
                 float maxLogit = -1e9f;
                 int bestCard = 0;
+                float invSqrtD = 1f / MathF.Sqrt(d);
                 for (int c = 0; c < NumCards; c++)
                 {
                     if (deckPosterior[c] < 0.02f) { sc.SlotLogits[c] = -1e9f; continue; }
-                    float dot = SimdOps.Dot(sc.SlotQuery, _astOnlyCardEmb.AsSpan(c * d, d)) / MathF.Sqrt(d)
+                    float dot = SimdOps.Dot(sc.SlotQuery, _astOnlyCardEmb.AsSpan(c * d, d)) * invSqrtD
                                 + MathF.Log(deckPosterior[c] + 1e-4f);
                     sc.SlotLogits[c] = dot;
                     if (dot > maxLogit) { maxLogit = dot; bestCard = c; }
@@ -370,26 +599,64 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
                         float prob = sc.SlotLogits[c] * invZ;
                         if (prob <= 0f) continue;
                         var cVec = _fullCardEmb.AsSpan(c * d, d);
-                        for (int k = 0; k < d; k++) dst[k] += prob * cVec[k];
+                        SimdOps.AddScaled(dst, cVec, prob);
                     }
                 }
             }
         }
 
-        // 3. Pre-LN Multi-Head Transformer Backbone
+        // 3. Pre-LN Multi-Head Transformer Backbone (+ V3 AdaLN Conditioned RMSNorm)
         int headDim = d / NumHeads;
         float scale = 1f / MathF.Sqrt(headDim);
+        if (HasAdaLn)
+        {
+            LinearSpan(_condProjW, _condProjB, obs.EntityFeatures.AsSpan(0, fDim), sc.CondVec, d, fDim);
+            int cOff = Math.Clamp((int)obs.OpponentClanIdx, 0, 7) * d;
+            for (int i = 0; i < d; i++)
+                sc.CondVec[i] = Silu(sc.CondVec[i] + _clanEmb[cOff + i]);
+        }
 
         for (int l = 0; l < NumLayers; l++)
         {
             var lw = _layers[l];
+            float[] ln1G = lw.Ln1Gamma;
+            float[] ln2G = lw.Ln2Gamma;
+            if (HasAdaLn)
+            {
+                LinearSpan(lw.AdaW, lw.AdaB, sc.CondVec, sc.AdaBuf, 2 * d, d);
+                for (int i = 0; i < d; i++)
+                {
+                    sc.EffGamma1[i] = lw.Ln1Gamma[i] * (1f + sc.AdaBuf[i]);
+                    sc.EffGamma2[i] = lw.Ln2Gamma[i] * (1f + sc.AdaBuf[d + i]);
+                }
+                ln1G = sc.EffGamma1;
+                ln2G = sc.EffGamma2;
+            }
             for (int t = 0; t < activeLen; t++)
-                if (!obs.PadMask[t])
+            {
+                if (obs.PadMask[t]) continue;
+                if (IsV2)
+                    RmsNorm(sc.X.AsSpan(t * d, d), ln1G, sc.NormBuf.AsSpan(t * d, d));
+                else
                     LayerNorm(sc.X.AsSpan(t * d, d), lw.Ln1Gamma, lw.Ln1Beta, sc.NormBuf.AsSpan(t * d, d));
+            }
 
             for (int t = 0; t < activeLen; t++)
-                if (!obs.PadMask[t])
-                    LinearSpan(lw.Wqkv, lw.Bqkv, sc.NormBuf.AsSpan(t * d, d), sc.Qkv.AsSpan(t * 3 * d, 3 * d), 3 * d, d);
+            {
+                if (obs.PadMask[t]) continue;
+                LinearSpan(lw.Wqkv, lw.Bqkv, sc.NormBuf.AsSpan(t * d, d), sc.Qkv.AsSpan(t * 3 * d, 3 * d), 3 * d, d);
+                if (IsV2)
+                {
+                    for (int h = 0; h < NumHeads; h++)
+                    {
+                        int hOff = h * headDim;
+                        var qS = sc.Qkv.AsSpan(t * 3 * d + hOff, headDim);
+                        var kS = sc.Qkv.AsSpan(t * 3 * d + d + hOff, headDim);
+                        RmsNorm(qS, lw.QNormGamma, qS);
+                        RmsNorm(kS, lw.KNormGamma, kS);
+                    }
+                }
+            }
 
             Array.Clear(sc.AttnOut, 0, activeLen * d);
             for (int h = 0; h < NumHeads; h++)
@@ -422,7 +689,7 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
                         float w = sc.Scores[ki] * invS;
                         if (w < 1e-6f) continue;
                         var vSpan = sc.Qkv.AsSpan(ki * 3 * d + 2 * d + hOff, headDim);
-                        for (int m = 0; m < headDim; m++) outSpan[m] += w * vSpan[m];
+                        SimdOps.AddScaled(outSpan, vSpan, w);
                     }
                 }
             }
@@ -434,16 +701,32 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
                 var xSpan = sc.X.AsSpan(t * d, d);
                 SimdOps.Add(xSpan, sc.ProjOut, xSpan);
 
-                LayerNorm(xSpan, lw.Ln2Gamma, lw.Ln2Beta, sc.NormBuf.AsSpan(t * d, d));
-                LinearGeluSpan(lw.FfnW1, lw.FfnB1, sc.NormBuf.AsSpan(t * d, d), sc.FfnMid, 2 * d, d);
-                LinearSpan(lw.FfnW2, lw.FfnB2, sc.FfnMid, sc.ProjOut, d, 2 * d);
+                if (IsV2)
+                {
+                    RmsNorm(xSpan, ln2G, sc.NormBuf.AsSpan(t * d, d));
+                    LinearSiLU(lw.FfnGateW, lw.FfnGateB, sc.NormBuf.AsSpan(t * d, d), sc.FfnMid.AsSpan(0, FfnDim), FfnDim, d);
+                    LinearSpan(lw.FfnUpW, lw.FfnUpB, sc.NormBuf.AsSpan(t * d, d), sc.FfnUp.AsSpan(0, FfnDim), FfnDim, d);
+                    SimdOps.MulInPlace(sc.FfnMid.AsSpan(0, FfnDim), sc.FfnUp.AsSpan(0, FfnDim));
+                    LinearSpan(lw.FfnDownW, lw.FfnDownB, sc.FfnMid.AsSpan(0, FfnDim), sc.ProjOut, d, FfnDim);
+                }
+                else
+                {
+                    LayerNorm(xSpan, lw.Ln2Gamma, lw.Ln2Beta, sc.NormBuf.AsSpan(t * d, d));
+                    LinearGeluSpan(lw.FfnW1, lw.FfnB1, sc.NormBuf.AsSpan(t * d, d), sc.FfnMid, 2 * d, d);
+                    LinearSpan(lw.FfnW2, lw.FfnB2, sc.FfnMid, sc.ProjOut, d, 2 * d);
+                }
                 SimdOps.Add(xSpan, sc.ProjOut, xSpan);
             }
         }
 
         for (int t = 0; t < activeLen; t++)
-            if (!obs.PadMask[t])
+        {
+            if (obs.PadMask[t]) continue;
+            if (IsV2)
+                RmsNorm(sc.X.AsSpan(t * d, d), _finalLnGamma, sc.X.AsSpan(t * d, d));
+            else
                 LayerNorm(sc.X.AsSpan(t * d, d), _finalLnGamma, _finalLnBeta, sc.X.AsSpan(t * d, d));
+        }
 
         // 4. WDL Value Head
         Array.Copy(sc.X, 0, sc.StateSummary, 0, d);
@@ -458,6 +741,10 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
         float lossP = e0 / wSum, drawP = e1 / wSum, winP = e2 / wSum;
         float winScore = winP + 0.5f * drawP;
 
+        // 232.md 维度7 优化：Value-only 请求直接短路返回，跳过全部策略头投影与 O(K^2) ActionSetAttention
+        if (output == OmegaOutput.Value)
+            return new OmegaPrediction(Array.Empty<float>(), lossP, drawP, winP, winScore, Array.Empty<float>(), Array.Empty<float>(), Array.Empty<short>());
+
         // 5. Pointer + Tactical Edge Policy Head
         int actN = obs.ActionCount;
         var polLogits = new float[actN];
@@ -470,24 +757,117 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
         LinearSpan(_ctxProjW, _ctxProjB, sc.X.AsSpan(0, d), sc.CtxVec, d, d);
 
         int halfD = d / 2;
-        for (int a = 0; a < actN; a++)
+        if (IsV2 && actN > 0)
         {
-            if (!obs.LegalActionMask[a]) { polLogits[a] = -1e9f; continue; }
-            int sIdx = Math.Clamp((int)obs.ActionSrcTokens[a], 0, activeLen - 1);
-            int dIdx = Math.Clamp((int)obs.ActionDstTokens[a], 0, activeLen - 1);
-            int kIdx = Math.Clamp((int)obs.ActionKinds[a], 0, 15);
+            sc.EnsureActionCapacity(actN, d);
+            for (int a = 0; a < actN; a++)
+            {
+                if (!obs.LegalActionMask[a]) continue;
+                int sIdx = Math.Clamp((int)obs.ActionSrcTokens[a], 0, activeLen - 1);
+                int dIdx = Math.Clamp((int)obs.ActionDstTokens[a], 0, activeLen - 1);
+                int kIdx = Math.Clamp((int)obs.ActionKinds[a], 0, 15);
+                LinearSpan(_actFeatProjW, _actFeatProjB, obs.ActionFeatures.AsSpan(a * aDim, aDim), sc.ActVec, d, aDim);
+                var sSpan = sc.SrcCache.AsSpan(sIdx * d, d);
+                var dSpan = sc.DstCache.AsSpan(dIdx * d, d);
+                var kSpan = _kindEmb.AsSpan(kIdx * d, d);
+                var jDst = sc.JointActs.AsSpan(a * d, d);
+                if (HasBilinear)
+                {
+                    for (int i = 0; i < d; i++)
+                        jDst[i] = Silu(sSpan[i] + dSpan[i] + sSpan[i] * dSpan[i] * _biScale[i] + kSpan[i] + sc.ActVec[i] + sc.CtxVec[i]);
+                }
+                else
+                {
+                    for (int i = 0; i < d; i++)
+                        jDst[i] = Silu(sSpan[i] + dSpan[i] + kSpan[i] + sc.ActVec[i] + sc.CtxVec[i]);
+                }
+            }
 
-            LinearSpan(_actFeatProjW, _actFeatProjB, obs.ActionFeatures.AsSpan(a * aDim, aDim), sc.ActVec, d, aDim);
-            var sSpan = sc.SrcCache.AsSpan(sIdx * d, d);
-            var dSpan = sc.DstCache.AsSpan(dIdx * d, d);
-            var kSpan = _kindEmb.AsSpan(kIdx * d, d);
-            for (int i = 0; i < d; i++)
-                sc.SumVec[i] = Silu(sSpan[i] + dSpan[i] + kSpan[i] + sc.ActVec[i] + sc.CtxVec[i]);
+            // V2 ActionSetAttention over legal actions
+            int actHeadDim = d / ActionHeads;
+            float actScale = 1f / MathF.Sqrt(actHeadDim);
+            for (int a = 0; a < actN; a++)
+            {
+                if (!obs.LegalActionMask[a]) continue;
+                RmsNorm(sc.JointActs.AsSpan(a * d, d), _actAttnNormGamma, sc.ActNorm.AsSpan(a * d, d));
+                LinearSpan(_actAttnWqkv, _actAttnBqkv, sc.ActNorm.AsSpan(a * d, d), sc.ActQkv.AsSpan(a * 3 * d, 3 * d), 3 * d, d);
+                for (int h = 0; h < ActionHeads; h++)
+                {
+                    int hOff = h * actHeadDim;
+                    var qS = sc.ActQkv.AsSpan(a * 3 * d + hOff, actHeadDim);
+                    var kS = sc.ActQkv.AsSpan(a * 3 * d + d + hOff, actHeadDim);
+                    RmsNorm(qS, _actAttnQNorm, qS);
+                    RmsNorm(kS, _actAttnKNorm, kS);
+                }
+            }
+            Array.Clear(sc.ActAttnOut, 0, actN * d);
+            for (int h = 0; h < ActionHeads; h++)
+            {
+                int hOff = h * actHeadDim;
+                for (int qi = 0; qi < actN; qi++)
+                {
+                    if (!obs.LegalActionMask[qi]) continue;
+                    var qSpan = sc.ActQkv.AsSpan(qi * 3 * d + hOff, actHeadDim);
+                    float maxS = -1e9f;
+                    for (int ki = 0; ki < actN; ki++)
+                    {
+                        if (!obs.LegalActionMask[ki]) { sc.Scores[ki] = -1e9f; continue; }
+                        float s = SimdOps.Dot(qSpan, sc.ActQkv.AsSpan(ki * 3 * d + d + hOff, actHeadDim)) * actScale;
+                        sc.Scores[ki] = s;
+                        if (s > maxS) maxS = s;
+                    }
+                    float sumS = 0f;
+                    for (int ki = 0; ki < actN; ki++)
+                    {
+                        if (!obs.LegalActionMask[ki]) { sc.Scores[ki] = 0f; continue; }
+                        float e = MathF.Exp(sc.Scores[ki] - maxS);
+                        sc.Scores[ki] = e;
+                        sumS += e;
+                    }
+                    float invS = sumS > 0 ? 1f / sumS : 0f;
+                    var outSpan = sc.ActAttnOut.AsSpan(qi * d + hOff, actHeadDim);
+                    for (int ki = 0; ki < actN; ki++)
+                    {
+                        float w = sc.Scores[ki] * invS;
+                        if (w < 1e-6f) continue;
+                        var vSpan = sc.ActQkv.AsSpan(ki * 3 * d + 2 * d + hOff, actHeadDim);
+                        SimdOps.AddScaled(outSpan, vSpan, w);
+                    }
+                }
+            }
+            for (int a = 0; a < actN; a++)
+            {
+                if (!obs.LegalActionMask[a]) { polLogits[a] = -1e9f; continue; }
+                LinearSpan(_actAttnWo, _actAttnBo, sc.ActAttnOut.AsSpan(a * d, d), sc.ProjOut, d, d);
+                var jSpan = sc.JointActs.AsSpan(a * d, d);
+                for (int i = 0; i < d; i++) sc.SumVec[i] = jSpan[i] + _actAttnGate * sc.ProjOut[i];
+                LinearSiLU(_polHidW, _polHidB, sc.SumVec, sc.PolHid, halfD, d);
+                polLogits[a] = SimdOps.Dot(sc.PolHid, _polOutW) + _polOutB;
+            }
+        }
+        else
+        {
+            for (int a = 0; a < actN; a++)
+            {
+                if (!obs.LegalActionMask[a]) { polLogits[a] = -1e9f; continue; }
+                int sIdx = Math.Clamp((int)obs.ActionSrcTokens[a], 0, activeLen - 1);
+                int dIdx = Math.Clamp((int)obs.ActionDstTokens[a], 0, activeLen - 1);
+                int kIdx = Math.Clamp((int)obs.ActionKinds[a], 0, 15);
 
-            LinearSiLU(_polHidW, _polHidB, sc.SumVec, sc.PolHid, halfD, d);
-            polLogits[a] = SimdOps.Dot(sc.PolHid, _polOutW) + _polOutB;
+                LinearSpan(_actFeatProjW, _actFeatProjB, obs.ActionFeatures.AsSpan(a * aDim, aDim), sc.ActVec, d, aDim);
+                var sSpan = sc.SrcCache.AsSpan(sIdx * d, d);
+                var dSpan = sc.DstCache.AsSpan(dIdx * d, d);
+                var kSpan = _kindEmb.AsSpan(kIdx * d, d);
+                for (int i = 0; i < d; i++)
+                    sc.SumVec[i] = Silu(sSpan[i] + dSpan[i] + kSpan[i] + sc.ActVec[i] + sc.CtxVec[i]);
+
+                LinearSiLU(_polHidW, _polHidB, sc.SumVec, sc.PolHid, halfD, d);
+                polLogits[a] = SimdOps.Dot(sc.PolHid, _polOutW) + _polOutB;
+            }
         }
 
+        if (output == OmegaOutput.Policy)
+            return new OmegaPrediction(polLogits, float.NaN, float.NaN, float.NaN, float.NaN, [], [], []);
         return new OmegaPrediction(polLogits, lossP, drawP, winP, winScore, deckPosterior, slotTopScore, slotTopIdx);
     }
 
@@ -496,13 +876,101 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
 
     private static void LinearSpan(float[] w, float[] b, ReadOnlySpan<float> x, Span<float> y, int outDim, int inDim)
     {
-        for (int o = 0; o < outDim; o++)
+        int o = 0;
+        if (Vector.IsHardwareAccelerated && inDim >= Vector<float>.Count)
+        {
+            int vecLen = (inDim / Vector<float>.Count) * Vector<float>.Count;
+            var vx = MemoryMarshal.Cast<float, Vector<float>>(x.Slice(0, vecLen));
+            int vCount = vx.Length;
+            // 4-row 寄存器分块：一次加载 vx[v] 复用计算 4 行输出，减少 4x 输入访存
+            for (; o + 3 < outDim; o += 4)
+            {
+                int r0 = o * inDim, r1 = (o + 1) * inDim, r2 = (o + 2) * inDim, r3 = (o + 3) * inDim;
+                var w0 = MemoryMarshal.Cast<float, Vector<float>>(w.AsSpan(r0, vecLen));
+                var w1 = MemoryMarshal.Cast<float, Vector<float>>(w.AsSpan(r1, vecLen));
+                var w2 = MemoryMarshal.Cast<float, Vector<float>>(w.AsSpan(r2, vecLen));
+                var w3 = MemoryMarshal.Cast<float, Vector<float>>(w.AsSpan(r3, vecLen));
+                var a0 = Vector<float>.Zero;
+                var a1 = Vector<float>.Zero;
+                var a2 = Vector<float>.Zero;
+                var a3 = Vector<float>.Zero;
+                for (int v = 0; v < vCount; v++)
+                {
+                    var xv = vx[v];
+                    a0 += w0[v] * xv;
+                    a1 += w1[v] * xv;
+                    a2 += w2[v] * xv;
+                    a3 += w3[v] * xv;
+                }
+                float s0 = Vector.Sum(a0) + b[o];
+                float s1 = Vector.Sum(a1) + b[o + 1];
+                float s2 = Vector.Sum(a2) + b[o + 2];
+                float s3 = Vector.Sum(a3) + b[o + 3];
+                for (int i = vecLen; i < inDim; i++)
+                {
+                    float xi = x[i];
+                    s0 += w[r0 + i] * xi;
+                    s1 += w[r1 + i] * xi;
+                    s2 += w[r2 + i] * xi;
+                    s3 += w[r3 + i] * xi;
+                }
+                y[o] = s0;
+                y[o + 1] = s1;
+                y[o + 2] = s2;
+                y[o + 3] = s3;
+            }
+        }
+        for (; o < outDim; o++)
             y[o] = SimdOps.Dot(w.AsSpan(o * inDim, inDim), x) + b[o];
     }
 
     private static void LinearSiLU(float[] w, float[] b, ReadOnlySpan<float> x, Span<float> y, int outDim, int inDim)
     {
-        for (int o = 0; o < outDim; o++)
+        // 232.md 维度7 优化：SwiGLU 门控最热循环补齐 4-row SIMD 寄存器分块
+        int o = 0;
+        if (Vector.IsHardwareAccelerated && inDim >= Vector<float>.Count)
+        {
+            int vecLen = (inDim / Vector<float>.Count) * Vector<float>.Count;
+            var vx = MemoryMarshal.Cast<float, Vector<float>>(x.Slice(0, vecLen));
+            int vCount = vx.Length;
+            for (; o + 3 < outDim; o += 4)
+            {
+                int r0 = o * inDim, r1 = (o + 1) * inDim, r2 = (o + 2) * inDim, r3 = (o + 3) * inDim;
+                var w0 = MemoryMarshal.Cast<float, Vector<float>>(w.AsSpan(r0, vecLen));
+                var w1 = MemoryMarshal.Cast<float, Vector<float>>(w.AsSpan(r1, vecLen));
+                var w2 = MemoryMarshal.Cast<float, Vector<float>>(w.AsSpan(r2, vecLen));
+                var w3 = MemoryMarshal.Cast<float, Vector<float>>(w.AsSpan(r3, vecLen));
+                var a0 = Vector<float>.Zero;
+                var a1 = Vector<float>.Zero;
+                var a2 = Vector<float>.Zero;
+                var a3 = Vector<float>.Zero;
+                for (int v = 0; v < vCount; v++)
+                {
+                    var xv = vx[v];
+                    a0 += w0[v] * xv;
+                    a1 += w1[v] * xv;
+                    a2 += w2[v] * xv;
+                    a3 += w3[v] * xv;
+                }
+                float s0 = Vector.Sum(a0) + b[o];
+                float s1 = Vector.Sum(a1) + b[o + 1];
+                float s2 = Vector.Sum(a2) + b[o + 2];
+                float s3 = Vector.Sum(a3) + b[o + 3];
+                for (int i = vecLen; i < inDim; i++)
+                {
+                    float xi = x[i];
+                    s0 += w[r0 + i] * xi;
+                    s1 += w[r1 + i] * xi;
+                    s2 += w[r2 + i] * xi;
+                    s3 += w[r3 + i] * xi;
+                }
+                y[o] = Silu(s0);
+                y[o + 1] = Silu(s1);
+                y[o + 2] = Silu(s2);
+                y[o + 3] = Silu(s3);
+            }
+        }
+        for (; o < outDim; o++)
             y[o] = Silu(SimdOps.Dot(w.AsSpan(o * inDim, inDim), x) + b[o]);
     }
 
@@ -527,6 +995,25 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
         for (int i = 0; i < n; i++) { float d = x[i] - mean; varSum += d * d; }
         float invStd = 1f / MathF.Sqrt(varSum / n + 1e-5f);
         for (int i = 0; i < n; i++) y[i] = (x[i] - mean) * invStd * gamma[i] + beta[i];
+    }
+
+    private static void RmsNorm(ReadOnlySpan<float> x, float[] gamma, Span<float> y)
+    {
+        int n = x.Length;
+        float sq = SimdOps.Dot(x, x);
+        float invRms = 1f / MathF.Sqrt(sq / n + 1e-5f);
+        int i = 0;
+        if (Vector.IsHardwareAccelerated && n >= Vector<float>.Count)
+        {
+            int vecLen = (n / Vector<float>.Count) * Vector<float>.Count;
+            var vx = MemoryMarshal.Cast<float, Vector<float>>(x.Slice(0, vecLen));
+            var vg = MemoryMarshal.Cast<float, Vector<float>>(gamma.AsSpan(0, vecLen));
+            var vy = MemoryMarshal.Cast<float, Vector<float>>(y.Slice(0, vecLen));
+            var vScale = new Vector<float>(invRms);
+            for (int v = 0; v < vx.Length; v++) vy[v] = vx[v] * vScale * vg[v];
+            i = vecLen;
+        }
+        for (; i < n; i++) y[i] = x[i] * invRms * gamma[i];
     }
 
     public void Dispose() => _scratch.Dispose();
@@ -568,6 +1055,52 @@ internal static class SimdOps
         for (; i < n; i++) dst[i] = a[i] + b[i];
     }
 
+    public static void AddScaled(Span<float> dst, ReadOnlySpan<float> src, float scale)
+    {
+        int n = Math.Min(dst.Length, src.Length);
+        int i = 0;
+        if (Vector.IsHardwareAccelerated && n >= Vector<float>.Count)
+        {
+            int vecLen = (n / Vector<float>.Count) * Vector<float>.Count;
+            var vd = MemoryMarshal.Cast<float, Vector<float>>(dst.Slice(0, vecLen));
+            var vs = MemoryMarshal.Cast<float, Vector<float>>(src.Slice(0, vecLen));
+            var vScale = new Vector<float>(scale);
+            for (int v = 0; v < vd.Length; v++) vd[v] += vs[v] * vScale;
+            i = vecLen;
+        }
+        for (; i < n; i++) dst[i] += src[i] * scale;
+    }
+
+    public static void ScaleInPlace(Span<float> dst, float scale)
+    {
+        int n = dst.Length;
+        int i = 0;
+        if (Vector.IsHardwareAccelerated && n >= Vector<float>.Count)
+        {
+            int vecLen = (n / Vector<float>.Count) * Vector<float>.Count;
+            var vd = MemoryMarshal.Cast<float, Vector<float>>(dst.Slice(0, vecLen));
+            var vScale = new Vector<float>(scale);
+            for (int v = 0; v < vd.Length; v++) vd[v] *= vScale;
+            i = vecLen;
+        }
+        for (; i < n; i++) dst[i] *= scale;
+    }
+
+    public static void MulInPlace(Span<float> dst, ReadOnlySpan<float> b)
+    {
+        int n = Math.Min(dst.Length, b.Length);
+        int i = 0;
+        if (Vector.IsHardwareAccelerated && n >= Vector<float>.Count)
+        {
+            int vecLen = (n / Vector<float>.Count) * Vector<float>.Count;
+            var vd = MemoryMarshal.Cast<float, Vector<float>>(dst.Slice(0, vecLen));
+            var vb = MemoryMarshal.Cast<float, Vector<float>>(b.Slice(0, vecLen));
+            for (int v = 0; v < vd.Length; v++) vd[v] *= vb[v];
+            i = vecLen;
+        }
+        for (; i < n; i++) dst[i] *= b[i];
+    }
+
     public static float Sum(ReadOnlySpan<float> a)
     {
         int n = a.Length;
@@ -597,29 +1130,53 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
     private readonly int _port;
     private readonly int _maxBatch;
     private readonly double _batchWaitUs;
+    private readonly int _pipelines;
     private readonly object _workerInitLock = new();
-    private Channel<(EncodedObservation Obs, TaskCompletionSource<OmegaPrediction> Tcs)> _channel;
+    private Channel<(EncodedObservation Obs, OmegaOutput Output, TaskCompletionSource<OmegaPrediction> Tcs)> _channel;
     private readonly CancellationTokenSource _cts = new();
-    private Task _workerTask;
-    private readonly ConcurrentBag<TcpClient> _socketPool = new();
+    private Task[] _workerTasks;
+    private readonly ConcurrentDictionary<TaskCompletionSource<OmegaPrediction>, byte> _pending = new();
+    private readonly SemaphoreSlim _admission;
+    private int _inFlight, _peakInFlight;
+    internal int InFlightLimit { get; }
+    internal long ReservedPayloadByteLimit { get; }
+    internal int PeakInFlight => Volatile.Read(ref _peakInFlight);
 
-    public CudaTcpBatchClient(string host, int port, int numCards, int maxBatch = 128, double batchWaitUs = 250)
+    public CudaTcpBatchClient(string host, int port, int numCards, int maxBatch = 128, double batchWaitUs = 250,
+        int maxInFlight = 0, long maxPayloadBytes = 64 * 1024 * 1024, int pipelines = 1)
     {
+        if (maxBatch is < 1 or > 128 || numCards < 1 || batchWaitUs < 0 || maxInFlight < 0)
+            throw new ArgumentException("Invalid CUDA broker limits.");
         _host = host;
         _port = port;
         NumCards = numCards;
         _maxBatch = maxBatch;
         _batchWaitUs = batchWaitUs;
+        _pipelines = Math.Clamp(pipelines, 1, 8);
+        // Reserve the largest wire contract, even for reduced-output requests.
+        long payloadPerRequest = ReservationPerRequest(numCards);
+        if (maxPayloadBytes < payloadPerRequest) throw new ArgumentException("CUDA byte budget cannot hold one request.");
+        InFlightLimit = (int)Math.Min(maxInFlight == 0 ? maxBatch * 8 : maxInFlight, maxPayloadBytes / payloadPerRequest);
+        ReservedPayloadByteLimit = InFlightLimit * payloadPerRequest;
+        _admission = new SemaphoreSlim(InFlightLimit, InFlightLimit);
     }
+
+    internal static long ReservationPerRequest(int numCards) => 3L * OmegaEncoder.MaxEntityTokens +
+            4L * OmegaEncoder.MaxEntityTokens * OmegaEncoder.EntityFeatureDim + 2L * numCards + 2 +
+            4L * OmegaEncoder.MaxActions * (1 + OmegaEncoder.ActionFeatureDim) +
+            4L * (3 + OmegaEncoder.MaxActions + numCards + 2 * OmegaEncoder.MaxEntityTokens);
 
     private void EnsureWorkerStarted()
     {
-        if (_workerTask != null) return;
+        if (_workerTasks != null) return;
         lock (_workerInitLock)
         {
-            if (_workerTask != null) return;
-            _channel = Channel.CreateBounded<(EncodedObservation, TaskCompletionSource<OmegaPrediction>)>(_maxBatch * 8);
-            _workerTask = Task.Run(DispatchLoopAsync);
+            if (_workerTasks != null) return;
+            _channel = Channel.CreateBounded<(EncodedObservation, OmegaOutput, TaskCompletionSource<OmegaPrediction>)>(_maxBatch * 8);
+            int pipelines = int.TryParse(Environment.GetEnvironmentVariable("OMEGA_CUDA_PIPELINES"), out int p) ? Math.Clamp(p, 1, 8) : _pipelines;
+            _workerTasks = new Task[pipelines];
+            for (int i = 0; i < pipelines; i++)
+                _workerTasks[i] = Task.Run(DispatchLoopAsync);
         }
     }
 
@@ -627,30 +1184,46 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
     {
         using var timing = OmegaTiming.Begin("cuda-queue-and-request");
         EnsureWorkerStarted();
-        var tcs = new TaskCompletionSource<OmegaPrediction>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _channel.Writer.WriteAsync((obs, tcs)).AsTask().GetAwaiter().GetResult();
-        return tcs.Task.GetAwaiter().GetResult();
+        return SubmitAsync(obs).GetAwaiter().GetResult();
     }
+
+    internal async Task<OmegaPrediction> SubmitAsync(EncodedObservation obs, OmegaOutput output = OmegaOutput.Full)
+    {
+        EnsureWorkerStarted();
+        using (OmegaTiming.Begin("cuda-admission-wait"))
+            await _admission.WaitAsync(_cts.Token).ConfigureAwait(false);
+        var tcs = new TaskCompletionSource<OmegaPrediction>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int active = Interlocked.Increment(ref _inFlight);
+        int peak;
+        do { peak = Volatile.Read(ref _peakInFlight); }
+        while (active > peak && Interlocked.CompareExchange(ref _peakInFlight, active, peak) != peak);
+        _pending.TryAdd(tcs, 0);
+        try
+        {
+            await _channel.Writer.WriteAsync((obs, output, tcs), _cts.Token).ConfigureAwait(false);
+            return await tcs.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            _pending.TryRemove(tcs, out _);
+            Interlocked.Decrement(ref _inFlight);
+            _admission.Release();
+        }
+    }
+
+    public Task<OmegaPrediction> EvaluateAsync(EncodedObservation obs) => SubmitAsync(obs);
+    public Task<OmegaPrediction[]> EvaluateBatchAsync(IReadOnlyList<EncodedObservation> batch)
+        => Task.WhenAll(batch.Select(obs => SubmitAsync(obs)));
+
+    public Task<OmegaPrediction> EvaluateAsync(EncodedObservation obs, OmegaOutput output) => SubmitAsync(obs, output);
+    public Task<OmegaPrediction[]> EvaluateBatchAsync(IReadOnlyList<EncodedObservation> batch, OmegaOutput output)
+        => Task.WhenAll(batch.Select(obs => SubmitAsync(obs, output)));
 
     public OmegaPrediction[] EvaluateBatch(IReadOnlyList<EncodedObservation> batch)
     {
         if (batch.Count == 0) return Array.Empty<OmegaPrediction>();
-        if (!_socketPool.TryTake(out var client) || !client.Connected)
-        {
-            client?.Dispose();
-            client = ConnectSocket();
-        }
-        try
-        {
-            var res = SendBatchOverStream(client.GetStream(), batch, NumCards);
-            _socketPool.Add(client);
-            return res;
-        }
-        catch
-        {
-            client.Dispose();
-            throw;
-        }
+        // Enqueue every leaf before waiting, so independent games share the same GPU batch.
+        return Task.WhenAll(batch.Select(obs => SubmitAsync(obs))).GetAwaiter().GetResult();
     }
 
     private TcpClient ConnectSocket()
@@ -665,7 +1238,7 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
     {
         TcpClient client = null;
         NetworkStream stream = null;
-        var list = new List<(EncodedObservation Obs, TaskCompletionSource<OmegaPrediction> Tcs)>(_maxBatch);
+        var list = new List<(EncodedObservation Obs, OmegaOutput Output, TaskCompletionSource<OmegaPrediction> Tcs)>(_maxBatch);
         try
         {
             while (await _channel.Reader.WaitToReadAsync(_cts.Token))
@@ -691,9 +1264,12 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
                         client = ConnectSocket();
                         stream = client.GetStream();
                     }
-                    var preds = SendBatchOverStream(stream!, list.Select(x => x.Obs).ToArray(), NumCards);
-                    for (int i = 0; i < list.Count; i++)
-                        list[i].Tcs.TrySetResult(preds[i]);
+                    foreach (var group in list.GroupBy(item => item.Output))
+                    {
+                        var requests = group.ToArray();
+                        var preds = await SendBatchOverStreamAsync(stream!, requests.Select(x => x.Obs).ToArray(), NumCards, group.Key, _cts.Token).ConfigureAwait(false);
+                        for (int i = 0; i < requests.Length; i++) requests[i].Tcs.TrySetResult(preds[i]);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -706,13 +1282,16 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
         catch (OperationCanceledException) { }
         finally
         {
+            _channel.Writer.TryComplete();
+            foreach (var item in list) item.Tcs.TrySetCanceled();
             client?.Dispose();
             while (_channel.Reader.TryRead(out var pending))
                 pending.Tcs.TrySetCanceled();
         }
     }
 
-    private static OmegaPrediction[] SendBatchOverStream(NetworkStream stream, IReadOnlyList<EncodedObservation> batch, int numCards)
+    private static async Task<OmegaPrediction[]> SendBatchOverStreamAsync(
+        NetworkStream stream, IReadOnlyList<EncodedObservation> batch, int numCards, OmegaOutput output, CancellationToken ct)
     {
         using var timing = OmegaTiming.Begin("cuda-socket", batch.Count);
         OmegaTiming.Batch(batch.Count);
@@ -720,68 +1299,96 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
         int maxTok = OmegaEncoder.MaxEntityTokens;
         int maxAct = OmegaEncoder.MaxActions;
 
-        using var ms = new MemoryStream(b * 8500 + 16);
-        using var bw = new BinaryWriter(ms);
-        bw.Write(0x4F4D4732); // Magic 'OMG2'
-        bw.Write(b);
-        bw.Write(numCards);
+        int itemBytes = maxTok * sizeof(short) + maxTok + maxTok * OmegaEncoder.EntityFeatureDim * sizeof(float)
+            + 2 * numCards + 2 + 3 * maxAct + maxAct * OmegaEncoder.ActionFeatureDim * sizeof(float) + maxAct;
+        int reqTotalBytes = 12 + b * itemBytes;
+        int respFloatsPerItem = output == OmegaOutput.Value ? 3 : output == OmegaOutput.Policy ? maxAct : 3 + maxAct + numCards + 2 * maxTok;
+        int totalBytes = 4 + b * respFloatsPerItem * sizeof(float);
 
-        Span<byte> boolScratch = stackalloc byte[Math.Max(maxTok, maxAct)];
+        byte[] reqBuf = ArrayPool<byte>.Shared.Rent(reqTotalBytes);
+        byte[] respBuf = ArrayPool<byte>.Shared.Rent(totalBytes);
+        try
+        {
+            int pos = PackBatchRequest(reqBuf, batch, b, numCards, maxTok, maxAct, output);
+            // 235.md 维度2 修复：async Stream I/O 不受 TcpClient SendTimeout/ReceiveTimeout 约束，必须显式挂每批 15s 超时防无限挂死
+            using var ioTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            ioTimeout.CancelAfter(15000);
+            var ioCt = ioTimeout.Token;
+            await stream.WriteAsync(reqBuf.AsMemory(0, pos), ioCt).ConfigureAwait(false);
+            await stream.FlushAsync(ioCt).ConfigureAwait(false);
+            await stream.ReadExactlyAsync(respBuf.AsMemory(0, totalBytes), ioCt).ConfigureAwait(false);
+            return UnpackBatchResponse(respBuf, totalBytes, batch, b, numCards, maxTok, maxAct, respFloatsPerItem, output);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(reqBuf);
+            ArrayPool<byte>.Shared.Return(respBuf);
+        }
+    }
+
+    private static int PackBatchRequest(
+        byte[] reqBuf, IReadOnlyList<EncodedObservation> batch, int b, int numCards, int maxTok, int maxAct, OmegaOutput output)
+    {
+        int pos = 0;
+        BinaryPrimitives.WriteInt32LittleEndian(reqBuf.AsSpan(pos, 4), output == OmegaOutput.Full ? 0x4F4D4732 : output == OmegaOutput.Value ? 0x4F4D4733 : 0x4F4D4734); pos += 4;
+        BinaryPrimitives.WriteInt32LittleEndian(reqBuf.AsSpan(pos, 4), b); pos += 4;
+        BinaryPrimitives.WriteInt32LittleEndian(reqBuf.AsSpan(pos, 4), numCards); pos += 4;
+
         for (int i = 0; i < b; i++)
         {
             var o = batch[i];
-            ms.Write(MemoryMarshal.AsBytes(o.CardIndices.AsSpan()));
-            for (int t = 0; t < maxTok; t++) boolScratch[t] = o.PadMask[t] ? (byte)1 : (byte)0;
-            ms.Write(boolScratch.Slice(0, maxTok));
-            ms.Write(MemoryMarshal.AsBytes(o.EntityFeatures.AsSpan()));
-            ms.Write(o.OwnDeckBag);
-            ms.Write(o.ObservedOppBag);
-            ms.WriteByte(o.OpponentClanIdx);
-            ms.WriteByte((byte)o.ActionCount);
-            ms.Write(o.ActionKinds);
-            ms.Write(o.ActionSrcTokens);
-            ms.Write(o.ActionDstTokens);
-            ms.Write(MemoryMarshal.AsBytes(o.ActionFeatures.AsSpan()));
-            for (int a = 0; a < maxAct; a++) boolScratch[a] = o.LegalActionMask[a] ? (byte)1 : (byte)0;
-            ms.Write(boolScratch.Slice(0, maxAct));
+            if (o.ActionCount > maxAct || o.ActionKinds.Length > maxAct)
+                throw new InvalidOperationException($"PackBatchRequest overflow: ActionCount={o.ActionCount}, ActionKinds={o.ActionKinds.Length} > maxAct={maxAct}");
+            var cardBytes = MemoryMarshal.AsBytes(o.CardIndices.AsSpan());
+            cardBytes.CopyTo(reqBuf.AsSpan(pos)); pos += cardBytes.Length;
+            for (int t = 0; t < maxTok; t++) reqBuf[pos++] = o.PadMask[t] ? (byte)1 : (byte)0;
+            var entBytes = MemoryMarshal.AsBytes(o.EntityFeatures.AsSpan());
+            entBytes.CopyTo(reqBuf.AsSpan(pos)); pos += entBytes.Length;
+            o.OwnDeckBag.CopyTo(reqBuf, pos); pos += o.OwnDeckBag.Length;
+            o.ObservedOppBag.CopyTo(reqBuf, pos); pos += o.ObservedOppBag.Length;
+            reqBuf[pos++] = o.OpponentClanIdx;
+            reqBuf[pos++] = (byte)o.ActionCount;
+            o.ActionKinds.CopyTo(reqBuf, pos); pos += o.ActionKinds.Length;
+            o.ActionSrcTokens.CopyTo(reqBuf, pos); pos += o.ActionSrcTokens.Length;
+            o.ActionDstTokens.CopyTo(reqBuf, pos); pos += o.ActionDstTokens.Length;
+            var actBytes = MemoryMarshal.AsBytes(o.ActionFeatures.AsSpan());
+            actBytes.CopyTo(reqBuf.AsSpan(pos)); pos += actBytes.Length;
+            for (int a = 0; a < maxAct; a++) reqBuf[pos++] = o.LegalActionMask[a] ? (byte)1 : (byte)0;
         }
-        bw.Flush();
-        var buf = ms.GetBuffer();
-        stream.Write(buf, 0, (int)ms.Length);
-        stream.Flush();
+        return pos;
+    }
 
-        int respFloatsPerItem = 3 + maxAct + numCards + 2 * maxTok;
-        int totalBytes = 4 + b * respFloatsPerItem * sizeof(float);
-        var respBuf = new byte[totalBytes];
-        int read = 0;
-        while (read < totalBytes)
-        {
-            int n = stream.Read(respBuf, read, totalBytes - read);
-            if (n <= 0) throw new EndOfStreamException("CUDA 推理守护进程连接断开。");
-            read += n;
-        }
-
+    private static OmegaPrediction[] UnpackBatchResponse(
+        byte[] respBuf, int totalBytes, IReadOnlyList<EncodedObservation> batch, int b, int numCards, int maxTok, int maxAct, int respFloatsPerItem, OmegaOutput output)
+    {
         int respB = BinaryPrimitives.ReadInt32LittleEndian(respBuf.AsSpan(0, 4));
         if (respB != b) throw new InvalidDataException($"批大小不匹配：{respB} != {b}");
 
-        var floats = new float[b * respFloatsPerItem];
-        Buffer.BlockCopy(respBuf, 4, floats, 0, respBuf.Length - 4);
-
+        var floats = MemoryMarshal.Cast<byte, float>(respBuf.AsSpan(4, totalBytes - 4));
         var results = new OmegaPrediction[b];
         for (int i = 0; i < b; i++)
         {
             int baseIdx = i * respFloatsPerItem;
+            if (output != OmegaOutput.Full)
+            {
+                float[] policy = output == OmegaOutput.Policy ? floats.Slice(baseIdx, batch[i].ActionCount).ToArray() : [];
+                float loss = output == OmegaOutput.Value ? floats[baseIdx] : float.NaN;
+                float draw = output == OmegaOutput.Value ? floats[baseIdx + 1] : float.NaN;
+                float win = output == OmegaOutput.Value ? floats[baseIdx + 2] : float.NaN;
+                results[i] = new(policy, loss, draw, win, win + .5f * draw, [], [], []);
+                continue;
+            }
             float lossP = floats[baseIdx + 0];
             float drawP = floats[baseIdx + 1];
             float winP = floats[baseIdx + 2];
             int actN = batch[i].ActionCount;
             var logits = new float[actN];
-            Array.Copy(floats, baseIdx + 3, logits, 0, actN);
+            floats.Slice(baseIdx + 3, actN).CopyTo(logits);
             var deckPost = new float[numCards];
-            Array.Copy(floats, baseIdx + 3 + maxAct, deckPost, 0, numCards);
+            floats.Slice(baseIdx + 3 + maxAct, numCards).CopyTo(deckPost);
             int slotScoreOff = baseIdx + 3 + maxAct + numCards;
             var slotScores = new float[maxTok];
-            Array.Copy(floats, slotScoreOff, slotScores, 0, maxTok);
+            floats.Slice(slotScoreOff, maxTok).CopyTo(slotScores);
             int slotIdxOff = slotScoreOff + maxTok;
             var slotIndices = new short[maxTok];
             for (int t = 0; t < maxTok; t++)
@@ -796,18 +1403,18 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
     public void Dispose()
     {
         _channel?.Writer.TryComplete();
-        _cts.Cancel();
-        try { _workerTask?.Wait(500); } catch { }
-        while (_socketPool.TryTake(out var c)) c.Dispose();
-        _cts.Dispose();
+        try { _cts.Cancel(); } catch { }
+        foreach (var request in _pending.Keys) request.TrySetCanceled();
+        try { if (_workerTasks != null) Task.WaitAll(_workerTasks, 500); } catch { }
+        try { _admission.Dispose(); } catch { }
+        try { _cts.Dispose(); } catch { }
     }
 }
 
 /// <summary>
 /// 混合异构推理器（Hybrid CPU-SIMD + 按需懒启动 CUDA-FP16-TensorCore）：
-///   - 单状态低延迟查询 Evaluate(obs) 直接走多核无锁零分配 NativeSimdInferencer（&lt;0.3ms，零 Socket/GIL 阻塞）；
-///   - 多叶节点批量查询 EvaluateBatch(batch &gt;= 6) 按需懒启动并直通常驻 CUDA FP16 守护进程（并发拼批支持多线程吞吐），
-///     在低预算/纯单步模式下零显存占用、绝不启动闲置 Python 守护进程！
+///   单条和批量请求共享 CUDA 队列，等待预测时释放执行线程。
+///   OMEGA_CUDA_AGGREGATE=0 时小批走 SIMD；启动或连接故障记录计数并熔断回退。
 /// </summary>
 internal sealed class ManagedCudaInferencer : IOmegaInferencer
 {
@@ -820,16 +1427,22 @@ internal sealed class ManagedCudaInferencer : IOmegaInferencer
     // 只有显式设置 OMEGA_CUDA_AGGREGATE=0 才退回纯 SIMD。
     // 旧版默认 false，导致守护进程从不启动、GPU 全程 0 MiB —— 那是配置失误而非设计意图。
     private readonly bool _aggregateSingles = Environment.GetEnvironmentVariable("OMEGA_CUDA_AGGREGATE") != "0";
+    private readonly bool _cudaGraphs = Environment.GetEnvironmentVariable("OMEGA_CUDA_GRAPHS") != "0";
     private readonly object _daemonLock = new();
     private Process _daemon;
     private int _port;
-    private CudaTcpBatchClient _cudaClient;
-    private bool _cudaStartFailed;
+    private volatile CudaTcpBatchClient _cudaClient;
+    private volatile bool _cudaStartFailed;
     private readonly NativeSimdInferencer _simdFast;
+    private readonly long _maxPayloadBytes;
+    private readonly int _fixedPolicyBatch;
+    private readonly int _fixedInferenceBatch;
+    internal bool HasFixedCudaPolicyShape => !_allowCuda || _fixedPolicyBatch > 0 || _fixedInferenceBatch > 0;
     public int NumCards => _simdFast.NumCards;
+    public string WeightFingerprint { get; }
     public string BackendName => _cudaClient != null
-        ? $"Hybrid(CUDA-FP16:{_port} + {_simdFast.BackendName})"
-        : (_allowCuda ? $"Hybrid(LazyCUDA>=6 + {_simdFast.BackendName})" : _simdFast.BackendName);
+        ? $"Hybrid(CUDA-FP16:{_port},graphs={_cudaGraphs} + {_simdFast.BackendName})"
+        : (_allowCuda ? $"Hybrid(LazyCUDA,graphs={_cudaGraphs} + {_simdFast.BackendName})" : _simdFast.BackendName);
 
     private ManagedCudaInferencer(
         string scriptPath,
@@ -843,6 +1456,20 @@ internal sealed class ManagedCudaInferencer : IOmegaInferencer
         _ckptPath = ckptPath;
         _allowCuda = allowCuda;
         _simdFast = simdFast;
+        string policyBatch = Environment.GetEnvironmentVariable("OMEGA_POLICY_FIXED_BATCH");
+        if (policyBatch != null && (!int.TryParse(policyBatch, out _fixedPolicyBatch) || _fixedPolicyBatch is < 0 or > 128))
+            throw new ArgumentException("OMEGA_POLICY_FIXED_BATCH must be in [0,128].");
+        string inferenceBatch = Environment.GetEnvironmentVariable("OMEGA_INFERENCE_FIXED_BATCH");
+        if (inferenceBatch != null && (!int.TryParse(inferenceBatch, out _fixedInferenceBatch) || _fixedInferenceBatch is < 0 or > 128))
+            throw new ArgumentException("OMEGA_INFERENCE_FIXED_BATCH must be in [0,128].");
+        _maxPayloadBytes = 64L * 1024 * 1024;
+        string byteSetting = Environment.GetEnvironmentVariable("OMEGA_CUDA_MAX_INFLIGHT_BYTES");
+        if (allowCuda && byteSetting != null && (!long.TryParse(byteSetting, out _maxPayloadBytes) ||
+            _maxPayloadBytes < CudaTcpBatchClient.ReservationPerRequest(simdFast.NumCards)))
+            throw new ArgumentException("OMEGA_CUDA_MAX_INFLIGHT_BYTES must hold at least one complete request.");
+        WeightFingerprint = OmegaEvidence.Fingerprint(new { native = simdFast.WeightFingerprint,
+            checkpoint = OmegaResearchRun.HashFile(ckptPath), bank = OmegaResearchRun.HashFile(astBankPath),
+            forward = OmegaResearchRun.HashFile(scriptPath), allowCuda, _aggregateSingles, _cudaGraphs, _fixedPolicyBatch, _fixedInferenceBatch });
     }
 
     /// <summary>冷启动失败后允许的额外重试次数（避免一次显存抖动就永久降级 CPU）。</summary>
@@ -860,12 +1487,19 @@ internal sealed class ManagedCudaInferencer : IOmegaInferencer
             try
             {
                 _port = PickFreePort();
-                _daemon = Stage3SelfTest.StartDaemon(_scriptPath, _astBankPath, _ckptPath, _port, fp16: true);
+                // 首次懒启动是「GPU 真的在用」的唯一证据；此前一条日志都没有，
+                // 只能靠外部 nvidia-smi 猜，且在 Colab 上很难分辨是没启动还是启动后熔断。
+                Console.Error.WriteLine($"[Omega] 启动 CUDA 守护进程：port={_port} ast={Path.GetFileName(_astBankPath)} ckpt={Path.GetFileName(_ckptPath)}");
+                _daemon = Stage3SelfTest.StartDaemon(_scriptPath, _astBankPath, _ckptPath, _port, fp16: true,
+                    line => Console.Error.WriteLine($"[Omega-daemon] {line}"));
+                Console.Error.WriteLine($"[Omega] CUDA 守护进程已就绪：port={_port}");
                 int maxBatch = int.TryParse(Environment.GetEnvironmentVariable("OMEGA_CUDA_MAX_BATCH"), out int n)
                     ? Math.Clamp(n, 1, 128) : 128;
                 double wait = int.TryParse(Environment.GetEnvironmentVariable("OMEGA_CUDA_WAIT_US"), out int us)
                     ? Math.Clamp(us, 0, 2000) : 250;
-                _cudaClient = new CudaTcpBatchClient("127.0.0.1", _port, NumCards, maxBatch, wait);
+                int pipes = int.TryParse(Environment.GetEnvironmentVariable("OMEGA_CUDA_PIPELINES"), out int pCnt)
+                    ? Math.Clamp(pCnt, 1, 8) : 2;
+                _cudaClient = new CudaTcpBatchClient("127.0.0.1", _port, NumCards, maxBatch, wait, maxPayloadBytes: _maxPayloadBytes, pipelines: pipes);
                 _cudaStartAttempts = 0;
                 return _cudaClient;
             }
@@ -882,12 +1516,16 @@ internal sealed class ManagedCudaInferencer : IOmegaInferencer
         }
     }
 
-    private void DisableFaultedCudaClient(CudaTcpBatchClient faulted)
+    private void DisableFaultedCudaClient(CudaTcpBatchClient faulted, Exception cause = null)
     {
         lock (_daemonLock)
         {
             if (!ReferenceEquals(_cudaClient, faulted)) return;
-            _cudaStartFailed = true;
+            _cudaStartAttempts++;
+            bool permanent = _cudaStartAttempts >= CudaStartMaxAttempts;
+            // 235.md 维度2 修复：允许瞬时超时/断连后最多重启 CudaStartMaxAttempts 次，避免单次抖动把数小时任务永久打回 CPU
+            Console.Error.WriteLine($"[Omega] CUDA 守护进程故障（第 {_cudaStartAttempts}/{CudaStartMaxAttempts} 次，{(permanent ? "永久退回 " + _simdFast.BackendName : "下次调用将尝试重启")}）：{cause?.GetType().Name}: {cause?.Message}");
+            if (permanent) _cudaStartFailed = true;
             _cudaClient = null;
             try { faulted.Dispose(); } catch { }
             if (_daemon != null)
@@ -899,32 +1537,75 @@ internal sealed class ManagedCudaInferencer : IOmegaInferencer
     }
 
     public OmegaPrediction Evaluate(in EncodedObservation obs)
-    {
-        if (_aggregateSingles && TryGetOrStartCudaClient() is { } client)
-        {
-            try { return client.Evaluate(obs); }
-            catch { DisableFaultedCudaClient(client); }
-        }
-        return _simdFast.Evaluate(obs);
-    }
+        => EvaluateAsync(obs).GetAwaiter().GetResult();
 
     public OmegaPrediction[] EvaluateBatch(IReadOnlyList<EncodedObservation> batch)
+        => EvaluateBatchAsync(batch).GetAwaiter().GetResult();
+
+    private long _cudaItems, _simdItems, _faults;
+    internal OmegaInferenceCounters Counters => new(Interlocked.Read(ref _cudaItems),
+        Interlocked.Read(ref _simdItems), Interlocked.Read(ref _faults),
+        _cudaClient?.InFlightLimit ?? 0, _cudaClient?.PeakInFlight ?? 0, _cudaClient?.ReservedPayloadByteLimit ?? 0);
+
+    public Task<OmegaPrediction> EvaluateAsync(EncodedObservation obs) => EvaluateAsync(obs, OmegaOutput.Full);
+
+    public async Task<OmegaPrediction> EvaluateAsync(EncodedObservation obs, OmegaOutput output)
     {
-        if (batch.Count == 0) return Array.Empty<OmegaPrediction>();
-        if (batch.Count >= CudaBatchThreshold && TryGetOrStartCudaClient() is { } client)
+        if (obs.ActionCount <= OmegaEncoder.MaxActions && _aggregateSingles && TryGetOrStartCudaClient() is { } client)
         {
             try
             {
-                return client.EvaluateBatch(batch);
+                var prediction = await client.EvaluateAsync(obs, output).ConfigureAwait(false);
+                Interlocked.Increment(ref _cudaItems);
+                return prediction;
             }
-            catch
-            {
-                // 守护进程断开或异常退出时立即熔断清理，杜绝后续每次批推理重复触发本地端口 TCP 超时重连！
-                DisableFaultedCudaClient(client);
-                return _simdFast.EvaluateBatch(batch);
-            }
+            catch (Exception ex) { Interlocked.Increment(ref _faults); DisableFaultedCudaClient(client, ex); }
         }
-        return _simdFast.EvaluateBatch(batch);
+        Interlocked.Increment(ref _simdItems);
+        return _simdFast.Evaluate(obs, output);
+    }
+
+    public Task<OmegaPrediction[]> EvaluateBatchAsync(IReadOnlyList<EncodedObservation> batch) => EvaluateBatchAsync(batch, OmegaOutput.Full);
+
+    public async Task<OmegaPrediction[]> EvaluateBatchAsync(IReadOnlyList<EncodedObservation> batch, OmegaOutput output)
+    {
+        if (batch.Count == 0) return [];
+        if (batch.Any(obs => obs.ActionCount > OmegaEncoder.MaxActions))
+        {
+            // The fixed-width CUDA transport cannot represent a wide action set.
+            var predictions = new OmegaPrediction[batch.Count];
+            var small = new List<EncodedObservation>();
+            var smallIndices = new List<int>();
+            for (int i = 0; i < batch.Count; i++)
+            {
+                if (batch[i].ActionCount > OmegaEncoder.MaxActions)
+                {
+                    predictions[i] = _simdFast.Evaluate(batch[i], output);
+                    Interlocked.Increment(ref _simdItems);
+                }
+                else
+                {
+                    small.Add(batch[i]);
+                    smallIndices.Add(i);
+                }
+            }
+            var smallPredictions = await EvaluateBatchAsync(small, output).ConfigureAwait(false);
+            for (int i = 0; i < smallIndices.Count; i++)
+                predictions[smallIndices[i]] = smallPredictions[i];
+            return predictions;
+        }
+        if ((_aggregateSingles || batch.Count >= CudaBatchThreshold) && TryGetOrStartCudaClient() is { } client)
+        {
+            try
+            {
+                var predictions = await client.EvaluateBatchAsync(batch, output).ConfigureAwait(false);
+                Interlocked.Add(ref _cudaItems, batch.Count);
+                return predictions;
+            }
+            catch (Exception ex) { Interlocked.Increment(ref _faults); DisableFaultedCudaClient(client, ex); }
+        }
+        Interlocked.Add(ref _simdItems, batch.Count);
+        return await _simdFast.EvaluateBatchAsync(batch, output).ConfigureAwait(false);
     }
 
     public void Dispose()
@@ -1084,7 +1765,7 @@ internal sealed class ManagedCudaInferencer : IOmegaInferencer
             using var br = new BinaryReader(fs);
             if (fs.Length < 8 + 7 * 4) return false;
             string magic = new string(br.ReadChars(8));
-            if (magic != "RNETv211") return false;
+            if (magic != "RNETv211" && magic != "RNETv212" && magic != "RNETv213" && magic != "RNETv214" && magic != "RNETv215") return false;
             int cards = br.ReadInt32();
             br.ReadInt32();     // d_model
             br.ReadInt32();     // n_heads

@@ -282,6 +282,9 @@ public sealed class VmEval
                     bool matched = refs.Any(r =>
                     {
                         var d = RefDef(r);
+                        // 原始卡号的唯一真值口径 = StatKey.BaseCardId（OriginalDef 优先），
+                        // 与读取端完全一致；IsTreatedAs 额外覆盖「视为某张卡」的别名（treated_as）。
+                        if (RefStat(r, StatKey.BaseCardId) == wantId) return true;
                         return d != null && d.IsTreatedAs(wantId);
                     });
                     return c.Op == CompareOp.Eq ? matched : !matched;

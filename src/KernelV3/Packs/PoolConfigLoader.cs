@@ -139,7 +139,7 @@ public static class PoolConfigLoader
 
         return new CardPoolConfig
         {
-            PoolId = S(r, "pool_id") is { Length: > 0 } pid ? pid : "standard",
+            PoolId = S(r, "pool_id") is { Length: > 0 } pid ? pid : "二代",
             Name = S(r, "name") is { Length: > 0 } nm ? nm : "标准卡池",
             Rules = rules,
             EnabledPackIds = enabled,
@@ -171,7 +171,7 @@ public static class PoolConfigLoader
         {
             DeckId = S(r, "deck_id") is { Length: > 0 } did ? did : Guid.NewGuid().ToString("N").Substring(0, 8),
             Name = S(r, "name") is { Length: > 0 } nm ? nm : "新建牌组",
-            PoolId = S(r, "pool_id") is { Length: > 0 } pid ? pid : "standard",
+            PoolId = S(r, "pool_id") is { Length: > 0 } pid ? pid : "二代",
             LeaderClan = S(r, "leader_clan") is { Length: > 0 } lc ? lc : "中立",
             ChosenExtraClans = chosen,
             Cards = cards,
@@ -186,15 +186,20 @@ public static class PoolConfigLoader
     /// 同 LoadAllPools，但把**每个卡池来自哪个文件**一并带出。
     ///
     /// 用途：保存规则时要写回原文件。文件名与 pool_id 未必同名
-    /// （official-standard.pool.json 里的 pool_id 是 "standard"），
+    /// （文件名与 pool_id 未必同名），
     /// 按 pool_id 拼文件名会在磁盘上造出两个 id 相同的文件互相打架。
     /// </summary>
-    public static List<(CardPoolConfig cfg, string path)> LoadAllPoolsWithPaths(string dir)
+    public static List<(CardPoolConfig cfg, string path)> LoadAllPoolsWithPaths(string dataRoot)
     {
         var list = new List<(CardPoolConfig, string)>();
-        if (!Directory.Exists(dir)) return list;
-        foreach (var f in Directory.GetFiles(dir, "*.pool.json").OrderBy(x => x, StringComparer.Ordinal))
-            list.Add((LoadPool(f), f));
+        if (!Directory.Exists(dataRoot)) return list;
+
+        // 唯一布局：data/<卡池目录>/<卡池名>.pool.json
+        foreach (var poolDir in Directory.GetDirectories(dataRoot).OrderBy(x => x, StringComparer.Ordinal))
+        {
+            foreach (var f in Directory.GetFiles(poolDir, "*.pool.json").OrderBy(x => x, StringComparer.Ordinal))
+                list.Add((LoadPool(f), f));
+        }
         return list;
     }
 

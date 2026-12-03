@@ -318,7 +318,7 @@ public sealed class GlobalCatalog
 /// <summary>卡池视图：GlobalCatalog 之上的轻量环境（启用包集合 + 规则）。</summary>
 public sealed class CardPool
 {
-    public string PoolId { get; init; } = "standard";
+    public string PoolId { get; init; } = "二代";
     public string Name { get; init; } = "标准卡池";
     public GlobalCatalog Catalog { get; init; }
     public MatchRules BaseRules { get; init; } = MatchRules.CreateStandard();

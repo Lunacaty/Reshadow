@@ -14,6 +14,9 @@ public sealed record HiddenSlotBelief(
     CardDef PinnedKnownCard = null,
     int FuseReceived = 0);
 
+public sealed record OmegaHiddenHand(int Index, CardDef Card, int Spellboosts, int FuseCount, int DrawnFromDeckEpoch = 0);
+public sealed record OmegaHiddenWorld(IReadOnlyList<OmegaHiddenHand> Hand, IReadOnlyList<CardDef> Deck);
+
 public sealed partial class BattleState
 {
     /// <summary>
@@ -48,12 +51,21 @@ public sealed partial class BattleState
         IReadOnlyList<HiddenSlotBelief> opponentSlotBeliefs = null)
         => CloneInternal(viewerPlayerId, rolloutSeed, reDeterminizeHiddenZones: true, opponentDeckPosterior, opponentSlotBeliefs);
 
+    public BattleState CloneExplicitHiddenWorld(int viewerPlayerId, int rolloutSeed, OmegaHiddenWorld world)
+    {
+        ArgumentNullException.ThrowIfNull(world);
+        if (viewerPlayerId is not (0 or 1) || rolloutSeed == 0)
+            throw new ArgumentException("An explicit world needs a valid observer and nonzero seed.");
+        return CloneInternal(viewerPlayerId, rolloutSeed, true, null, null, world);
+    }
+
     private BattleState CloneInternal(
         int viewerPlayerId,
         int rolloutSeed,
         bool reDeterminizeHiddenZones,
         IReadOnlyList<(CardDef Card, double ExpectedCopies)> opponentDeckPosterior,
-        IReadOnlyList<HiddenSlotBelief> opponentSlotBeliefs)
+        IReadOnlyList<HiddenSlotBelief> opponentSlotBeliefs,
+        OmegaHiddenWorld explicitWorld = null)
     {
         if (CurrentCombatAttacker != null || CurrentCombatDefender != null || CurrentCombat != null)
             throw new InvalidOperationException("禁止在战斗结算中途克隆 BattleState。");
@@ -125,7 +137,27 @@ public sealed partial class BattleState
         // 空列表意味着「网络认为没有可采信的候选」，此时回退到 DeterminizeShuffleOpponent
         // 会直接拿对手真实的暗牌手牌与牌库洗牌，突破战争迷雾隔离。
         // 只有调用方真的传 null（无信念可用，例如不带模型的确定性推演）才允许退回纯洗牌。
-        if (opponentDeckPosterior != null)
+        if (explicitWorld != null)
+        {
+            var slots = foe.Hand.Select((e, i) => (e, i)).Where(x => !x.e.IsRevealed).Select(x => x.i);
+            if (explicitWorld.Deck.Count != foe.Deck.Count ||
+                !slots.SequenceEqual(explicitWorld.Hand.Select(h => h.Index)) ||
+                explicitWorld.Hand.Any(h => h.Card == null) ||
+                explicitWorld.Deck.Any(c => c == null) ||
+                foe.ExArea.Any(e => !e.IsRevealed))
+                throw new ArgumentException("The explicit world does not fit the supported hidden zones.");
+            foreach (var hand in explicitWorld.Hand)
+            {
+                RebindHiddenEntity(clone, foe.Hand[hand.Index], hand.Card, ZoneRef.Hand, hand.Spellboosts, hand.FuseCount);
+                foe.Hand[hand.Index].DrawnFromReplacedDeckEpoch = hand.DrawnFromDeckEpoch;
+            }
+            for (int i = 0; i < foe.Deck.Count; i++)
+            {
+                RebindHiddenEntity(clone, foe.Deck[i], explicitWorld.Deck[i], ZoneRef.Deck, 0);
+                foe.Deck[i].DrawnFromReplacedDeckEpoch = 0;
+            }
+        }
+        else if (opponentDeckPosterior != null)
         {
             SampleOpponentFromBelief(clone, foe, opponentDeckPosterior, opponentSlotBeliefs, clone.Rng);
             SampleUnrevealedExArea(clone, foe);

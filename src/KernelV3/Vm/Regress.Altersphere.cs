@@ -148,13 +148,19 @@ public static partial class Regress
                     && card.Zone == ZoneRef.Hand && state.ReadCounter(0, ppCounter) == pp && vm.Pending == null;
 
             var target = expectedPay == 2 ? low : expectedPay == 7 ? high : null;
-            bool correctVisibleForm = true;
-            if (target != null)
-            {
-                var own = Net.FogOfWarSanitizer.BuildForViewer(state, match, 0, 0).Players[0].Hand.Single(e => e.EntityId == card.EntityId);
-                var hidden = Net.FogOfWarSanitizer.BuildForViewer(state, match, 1, 0).Players[0].Hand.Single(e => e.EntityId == card.EntityId);
-                correctVisibleForm = own.CardId == def.CardId && own.AccelerateCost == expectedPay && hidden.AccelerateCost == null;
-            }
+
+            // 手牌报价必须在**打出之前**读取：PlayCard 之后这张卡已经离手（进战场或墓地），
+            // 手牌 DTO 里自然不再有它 —— 在打完之后再按 EntityId 找手牌必然抛异常。
+            var own = Net.FogOfWarSanitizer.BuildForViewer(state, match, 0, 0).Players[0]
+                .Hand.SingleOrDefault(e => e.EntityId == card.EntityId);
+            // 对手视角是暗牌，EntityId 被掩码，按真实手牌下标定位同一张。
+            int cardIdx = state.Players[0].Hand.FindIndex(e => ReferenceEquals(e, card));
+            var hidden = cardIdx >= 0
+                ? Net.FogOfWarSanitizer.BuildForViewer(state, match, 1, 0).Players[0].Hand[cardIdx]
+                : null;
+            bool correctVisibleForm = target == null
+                || (own != null && own.CardId == def.CardId && own.AccelerateCost == expectedPay
+                    && hidden != null && hidden.AccelerateCost == null);
             bool choosesCorrectly = target == null
                 ? preview.Prompt == null && vm.Pending == null
                 : preview.Prompt?.Candidates.SequenceEqual(new[] { target.EntityId }) == true

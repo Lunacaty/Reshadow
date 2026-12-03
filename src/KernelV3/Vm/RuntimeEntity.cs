@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Frozen;
 using ShadowverseFan.KernelV3.Core;
 
 namespace ShadowverseFan.KernelV3.Vm;
@@ -74,12 +75,14 @@ public sealed class EntitySnapshot
     public bool IsSilenced { get; init; }
     public bool IsBuffed { get; init; }
     public bool PlayedWithEnhance { get; init; }
+    /// <summary>该实体是否源自对局初始牌组（用于排除发现/衍生非 Token 卡对对手牌库统计的污染）。</summary>
+    public bool IsOriginFromDeck { get; init; }
     public IReadOnlyCollection<SymbolId<KeywordTag>> Keywords { get; init; }
         = Array.Empty<SymbolId<KeywordTag>>();
     public IReadOnlyCollection<SymbolId<TraitTag>> Traits { get; init; }
         = Array.Empty<SymbolId<TraitTag>>();
     public IReadOnlyDictionary<SymbolId<CounterTag>, int> Counters { get; init; }
-        = new Dictionary<SymbolId<CounterTag>, int>();
+        = FrozenDictionary<SymbolId<CounterTag>, int>.Empty;
 
     /// <summary>
     /// 带参关键词的数值（max_attacks_per_turn=3 / damage_cap=2 / damage_taken_bonus=1 …）。
@@ -89,7 +92,7 @@ public sealed class EntitySnapshot
     /// 从对手场上复制一个「可攻击 3 次」的随从，复制体退化回 1 次。
     /// </summary>
     public IReadOnlyDictionary<SymbolId<KeywordTag>, int> KeywordValues { get; init; }
-        = new Dictionary<SymbolId<KeywordTag>, int>();
+        = FrozenDictionary<SymbolId<KeywordTag>, int>.Empty;
 
     /// <summary>
     /// 限时修正（本回合 +2/+2、「到下回合结束前获得疾驰」等）。
@@ -178,6 +181,8 @@ public sealed class RuntimeEntity
     public int LifeBeforeDestruction { get; set; }
     /// <summary>是否曾因永久能力获得正向攻防加成。</summary>
     public bool HasAbilityBuff { get; set; }
+    /// <summary>该实体是否源自对局初始牌组（由 FillDeck 标记，衍生/发现卡为 false）。</summary>
+    public bool IsOriginFromDeck { get; set; }
 
     /// <summary>当前是否因能力（永久增益 / 限时增益 / 光环）获得正向攻防加成。</summary>
     public bool HasEffectiveAbilityBuff()
@@ -397,6 +402,7 @@ public sealed class RuntimeEntity
             IsEvolved = IsEvolved,
             IsSuperEvolved = IsSuperEvolved,
             IsSilenced = IsSilenced,
+            IsOriginFromDeck = IsOriginFromDeck,
             IsManeuvering = IsManeuvering,
             AttackedThisTurn = AttackedThisTurn,
             LastSpawnedCardId = LastSpawnedCardId,
@@ -472,6 +478,7 @@ public sealed class RuntimeEntity
             IsEvolved = IsEvolved,
             IsSuperEvolved = IsSuperEvolved,
             IsSilenced = IsSilenced,
+            IsOriginFromDeck = IsOriginFromDeck,
             IsBuffed = HasEffectiveAbilityBuff(),
             PlayedWithEnhance = PlayedWithEnhance,
             Keywords = new List<SymbolId<KeywordTag>>(Keywords),

@@ -6,7 +6,8 @@ namespace ShadowverseFan.DeckSearch.Omega;
 internal sealed record TransferDeck(string Family, ConstructedDeck Deck);
 internal sealed record TransferPanel(string Kind, int Seed, int BlocksPerDeck, int Workers,
     string TrainingRoster, TransferDeck[] Decks, TransferDeck[] Opponents, int[] UnseenCardIds = null,
-    int[][] HeldOutCoreCombinations = null, string[] ExposureManifests = null);
+    int[][] HeldOutCoreCombinations = null, string[] ExposureManifests = null,
+    bool RuleAblations = false, int RuleAblationBlocks = 0, string[] EnabledPacks = null);
 
 internal static class OmegaTransferStudy
 {
@@ -23,6 +24,8 @@ internal static class OmegaTransferStudy
 
         string root = Stage1SelfTest.FindGameRoot();
         var settings = OmegaTrainingPipeline.CreateStandardSubsetSettings(root);
+        if (panel.EnabledPacks is { Length: > 0 })
+            settings = settings with { EnabledPacks = panel.EnabledPacks };
         var pools = Enumerable.Range(0, panel.Workers).Select(_ => settings.LoadPool(root)).ToArray();
         var views = pools.Select(p => p.ToCardPoolView()).ToArray();
         var encoder = new OmegaEncoder(pools[0]);
@@ -54,26 +57,82 @@ internal static class OmegaTransferStudy
             throw new InvalidDataException("Held-out combinations must occur on the test side and be absent from the training roster.");
         var evidence = new Dictionary<string, string>();
         var exposed = new HashSet<int>();
-        foreach (string relative in panel.ExposureManifests ?? [])
+        string exposureBundle = Environment.GetEnvironmentVariable("OMEGA_EXPOSURE_BUNDLE");
+        string[] exposurePaths = panel.ExposureManifests ?? [];
+        if (!string.IsNullOrWhiteSpace(exposureBundle))
+        {
+            if (exposurePaths.Length != 0) throw new InvalidDataException("Multiple exposure manifest providers.");
+            exposurePaths = JsonSerializer.Deserialize<string[]>(File.ReadAllText(exposureBundle))
+                ?? throw new InvalidDataException("Empty exposure bundle.");
+        }
+        bool completeExposure = exposurePaths.Length > 0;
+        bool completeGradientIsolation = exposurePaths.Length > 0, recordedGradientExposure = false;
+        bool completeCoreExposure = exposurePaths.Length > 0, recordedCoreExposure = false;
+        foreach (string relative in exposurePaths)
         {
             string path = Path.GetFullPath(relative, Path.GetDirectoryName(configPath)!);
             using var metrics = JsonDocument.Parse(File.ReadAllText(path));
             exposed.UnionWith(metrics.RootElement.GetProperty("recordedExposureCardIds").EnumerateArray().Select(x => x.GetInt32()));
-            evidence.Add(relative, OmegaResearchRun.HashFile(path));
+            completeExposure &= OmegaExposureAudit.IsComplete(metrics.RootElement,
+                OmegaResearchRun.HashFile(challengerPath), OmegaResearchRun.HashFile(Path.ChangeExtension(challengerPath, ".pt")),
+                OmegaResearchRun.HashFile(rosterPath), OmegaResearchRun.HashFile(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(challengerPath))!,
+                    Path.GetFileNameWithoutExtension(challengerPath) + "_base_vocab.json")));
+            if (panel.Kind == "C")
+            {
+                completeGradientIsolation &= OmegaExposureAudit.GradientIsolationComplete(metrics.RootElement, novelIds);
+                recordedGradientExposure |= metrics.RootElement.TryGetProperty("gradientIsolationStatus", out var gradientStatus) &&
+                    gradientStatus.GetString() == "failed";
+            }
+            if (panel.Kind == "D")
+            {
+                completeCoreExposure &= OmegaExposureAudit.CoreIsolationComplete(metrics.RootElement, combinations);
+                recordedCoreExposure |= metrics.RootElement.TryGetProperty("heldOutCoreExposures", out var coreEvidence) &&
+                    coreEvidence.ValueKind == JsonValueKind.Array && coreEvidence.EnumerateArray().Any(core =>
+                        core.ValueKind == JsonValueKind.Object && core.TryGetProperty("rows", out var rows) &&
+                        rows.TryGetInt32(out int n) && n > 0);
+            }
+            evidence.Add(path, OmegaResearchRun.HashFile(path));
         }
         var knownExposure = novelIds.Where(exposed.Contains).Order().ToArray();
+        if (panel.RuleAblations && (panel.Kind != "C" || novelIds.Count < 2 || knownExposure.Length != 0 ||
+            recordedGradientExposure || !(completeExposure && completeGradientIsolation)))
+            throw new InvalidDataException("Rule ablations require physically isolated panel-C cards with verified training exposure evidence.");
 
         string run = OmegaResearchRun.CreateRunDirectory(root, "transfer");
         string candidate = Path.Combine(run, "candidate.rnet");
         string reference = Path.Combine(run, "reference.rnet");
-        File.Copy(challengerPath, candidate);
-        File.Copy(referencePath, reference);
-        using var model = new NativeSimdInferencer(candidate);
-        using var refModel = new NativeSimdInferencer(reference);
+        using var candidateSnapshot = new OmegaFrozenModel(root, run, "candidate", challengerPath, encoder);
+        using var referenceSnapshot = new OmegaFrozenModel(root, run, "reference", referencePath, encoder);
+        var model = candidateSnapshot.Model;
+        var refModel = referenceSnapshot.Model;
         if (model.NumCards != encoder.NumCards || refModel.NumCards != encoder.NumCards)
             throw new InvalidDataException("Transfer weights must match the test card bank.");
+        var gamesWithNovelPlay = new int[2];
         var results = new TransferBlock[checked(decks.Length * panel.BlocksPerDeck)];
-        Parallel.For(0, pools.Length, w =>
+        var schedule = Enumerable.Range(0, results.Length).Select(i =>
+        {
+            int di = i / panel.BlocksPerDeck, block = i % panel.BlocksPerDeck;
+            var ours = decks[di]; var foe = opponents[(di + block) % opponents.Length];
+            return new OmegaScheduleBlock(i, Seeds.Combine(panel.Seed, i), ours.Key, foe.Key, ours.Deck.LeaderClan, foe.Deck.LeaderClan);
+        }).ToArray();
+        using var journal = OmegaEvidence.OpenDuel(Path.Combine(run, "duels", "transfer"), "candidate", "reference", schedule,
+            [configPath, rosterPath, .. evidence.Keys, .. candidateSnapshot.Artifacts, .. referenceSnapshot.Artifacts], decks.Concat(opponents).ToArray());
+        // A common frozen reference is one shared paired control, not a new
+        // independent sample for every training seed. Its cost is paid once.
+        string cacheRoot = Environment.GetEnvironmentVariable("OMEGA_REFERENCE_CACHE");
+        var referenceInputs = new { protocol = "transfer-common-reference-v1", schedule,
+            panel = OmegaResearchRun.HashFile(configPath), roster = OmegaResearchRun.HashFile(rosterPath),
+            artifacts = referenceSnapshot.Artifacts.Select(OmegaResearchRun.HashFile).ToArray(),
+            simulations = 8, exactLethal = false, maxDecisions = 900,
+            decks = decks.Concat(opponents).Select(OmegaEvidence.DescribeDeck).ToArray(),
+            runtime = OmegaEvidence.RuntimeIdentity(new HashSet<string>(StringComparer.Ordinal) { "OMEGA_EXPOSURE_BUNDLE", "OMEGA_REFERENCE_CACHE" }) };
+        string referenceKey = OmegaEvidence.Fingerprint(referenceInputs);
+        using var referenceJournal = string.IsNullOrWhiteSpace(cacheRoot) ? null :
+            new OmegaDuelJournal(Path.Combine(cacheRoot, referenceKey), referenceKey, gamesPerBlock: 2);
+        if (referenceJournal != null) OmegaResearchRun.WriteJson(Path.Combine(referenceJournal.EvidenceDirectory, "inputs.json"), referenceInputs);
+        string rules = OmegaReplayTrace.Rules(pools[0]);
+        int newlyPlayedReferenceGames = 0;
+        Parallel.ForEachAsync(Enumerable.Range(0, pools.Length), new ParallelOptions { MaxDegreeOfParallelism = pools.Length }, async (w, workerCancellation) =>
         {
             for (int i = w; i < results.Length; i += pools.Length)
             {
@@ -83,9 +142,41 @@ internal static class OmegaTransferStudy
                 int seed = Seeds.Combine(panel.Seed, i);
                 var ours = decks[di];
                 var foe = opponents[oi];
-                results[i] = new(panel.Decks[di].Family, ours.Key, foe.Key, seed, Play(model), Play(refModel));
+                var fixture = schedule[i];
+                var blockResult = journal.Restore(fixture);
+                if (blockResult == null)
+                {
+                    var watch = System.Diagnostics.Stopwatch.StartNew();
+                    var replays = new List<OmegaReplayReference>(4);
+                    int[] actual = await Play(model, "candidate", journal.EvidenceDirectory, replays).ConfigureAwait(false);
+                    var referenceBlock = referenceJournal?.Restore(fixture);
+                    if (referenceBlock == null)
+                    {
+                        var controlTraces = new List<OmegaReplayReference>(2);
+                        var controlTimer = System.Diagnostics.Stopwatch.StartNew();
+                        int[] controlWinners = await Play(refModel, "reference", referenceJournal?.EvidenceDirectory ?? journal.EvidenceDirectory,
+                            controlTraces).ConfigureAwait(false);
+                        Interlocked.Add(ref newlyPlayedReferenceGames, 2);
+                        referenceBlock = new(i, seed, ours.Key, foe.Key, fixture.ClanA, fixture.ClanB,
+                            controlWinners, controlTimer.Elapsed.TotalSeconds, controlTraces.ToArray());
+                        referenceJournal?.Commit(referenceBlock);
+                    }
+                    replays.AddRange(referenceBlock.Replays.Select(r => referenceJournal == null ? r :
+                        OmegaReplayTrace.Import(referenceJournal.EvidenceDirectory, journal.EvidenceDirectory, r)));
+                    int[] control = referenceBlock.Winners;
+                    blockResult = new(i, seed, ours.Key, foe.Key, fixture.ClanA, fixture.ClanB,
+                        [.. actual, .. control], watch.Elapsed.TotalSeconds, replays.ToArray());
+                    journal.Commit(blockResult);
+                }
+                if (novelIds.Count != 0 && blockResult.Replays is { Length: 4 })
+                    for (int game = 0; game < blockResult.Replays.Length; game++)
+                        if (blockResult.Replays[game] is { } replay &&
+                            OmegaReplayTrace.PlayedAny(journal.EvidenceDirectory, replay, novelIds))
+                            Interlocked.Increment(ref gamesWithNovelPlay[game / 2]);
+                results[i] = new(panel.Decks[di].Family, ours.Key, foe.Key, seed,
+                    blockResult.Winners[..2], blockResult.Winners[2..]);
 
-                int[] Play(IOmegaInferencer inf)
+                async Task<int[]> Play(IOmegaInferencer inf, string role, string traceDirectory, List<OmegaReplayReference> replays)
                 {
                     var scores = new int[2];
                     for (int first = 0; first < 2; first++)
@@ -94,13 +185,18 @@ internal static class OmegaTransferStudy
                             simulationBudget: 8, enableExactLethalVerifier: false);
                         var opponent = new GumbelSearchPilot(pools[w], encoder, refModel, foe.Deck,
                             simulationBudget: 8, enableExactLethalVerifier: false);
-                        (_, scores[first]) = OmegaTrainingPipeline.PlayAndRecordMatch(
-                            pools[w], views[w], null, ours, foe, pilot, opponent, seed, first);
+                        var trace = new OmegaReplayTrace();
+                        (_, scores[first]) = await OmegaTrainingPipeline.PlayAndRecordMatchAsync(
+                            pools[w], views[w], null, ours, foe, pilot, opponent, seed, first, replayTrace: trace).ConfigureAwait(false);
+                        replays.Add(trace.Save(traceDirectory, $"{i:D8}-{role}-{first}", rules,
+                            ours, foe, seed, first, 900, scores[first]));
                     }
                     return scores;
                 }
             }
-        });
+        }).GetAwaiter().GetResult();
+        candidateSnapshot.RequireHealthy();
+        referenceSnapshot.RequireHealthy();
 
         var groups = results.GroupBy(x => x.Family, StringComparer.Ordinal).Select(group =>
         {
@@ -110,8 +206,11 @@ internal static class OmegaTransferStudy
                 lower95 = 2 * ci.Low95 - 1, upper95 = 2 * ci.High95 - 1,
                 invalidBlocks = group.Count() - values.Length };
         }).ToArray();
-        var status = groups.Any(g => g.invalidBlocks > 0 || g.upper95 <= -0.03) || (panel.Kind == "C" && knownExposure.Length > 0) ? "failed"
-            : groups.All(g => g.lower95 > -0.03) && (panel.Kind != "C" || evidence.Count > 0) ? "passed" : "insufficient-precision";
+        bool failedIsolation = panel.Kind == "C" && (knownExposure.Length > 0 || recordedGradientExposure) || panel.Kind == "D" && recordedCoreExposure;
+        bool missingIsolation = panel.Kind == "C" && !(completeExposure && completeGradientIsolation) || panel.Kind == "D" && !(completeExposure && completeCoreExposure);
+        var status = groups.Any(g => g.invalidBlocks > 0 || g.upper95 <= -0.03) || failedIsolation ? "failed"
+            : missingIsolation ? "missing-evidence"
+            : groups.All(g => g.lower95 > -0.03) ? "passed" : "insufficient-precision";
         var ranking = results.GroupBy(x => x.Deck).Where(g => g.All(x => x.Valid)).Select(g => new
         {
             deck = g.Key, candidateScore = g.Average(x => x.CandidateScore), referenceScore = g.Average(x => x.ReferenceScore)
@@ -133,7 +232,17 @@ internal static class OmegaTransferStudy
         OmegaResearchRun.WriteJson(Path.Combine(run, "transfer-report.json"), new
         {
             protocol = "frozen-transfer-v1", panel, status, groups, results, overlaps,
-            recordedExposureEvidence = evidence, recordedExposureOfDeclaredUnseen = knownExposure,
+            candidateBackend = model.BackendName, referenceBackend = refModel.BackendName,
+            candidateCounters = (model as ManagedCudaInferencer)?.Counters,
+            referenceCounters = (refModel as ManagedCudaInferencer)?.Counters,
+            commonReference = new { enabled = referenceJournal != null, referenceKey, newlyPlayedReferenceGames,
+                reusedReferenceGames = (referenceJournal?.RestoredBlocks ?? 0) * 2,
+                interpretation = "shared paired control across candidates; never count cache hits as newly played games" },
+            recordedExposureEvidence = evidence, completeExposureAudit = completeExposure,
+            completeGradientIsolation, recordedGradientExposure,
+            completeCoreExposureAudit = completeCoreExposure, recordedCoreExposure,
+            recordedExposureOfDeclaredUnseen = knownExposure,
+            gamesPlayingNovelCards = new { candidate = gamesWithNovelPlay[0], reference = gamesWithNovelPlay[1] },
             initialNovelCopies = decks.Select(d => new
             {
                 d.Key, copies = d.Deck.Cards.Where(x => novelIds.Contains(x.cardId)).Sum(x => x.count),
@@ -147,8 +256,58 @@ internal static class OmegaTransferStudy
             candidateSha256 = OmegaResearchRun.HashFile(candidate),
             referenceSha256 = OmegaResearchRun.HashFile(reference)
         });
+        if (panel.RuleAblations)
+            RunRuleAblations(root, run, panel, pools, encoder, decks, opponents, challengerPath, novelIds, configPath);
         ProgressDocLogger.Log("", $"Transfer {panel.Kind}: {status}. {run}");
         return status == "passed" ? 0 : status == "insufficient-precision" ? 2 : 1;
+    }
+
+    private static void RunRuleAblations(string root, string run, TransferPanel panel, CardPoolRuntime[] pools,
+        OmegaEncoder encoder, Candidate[] decks, Candidate[] opponents, string weights, HashSet<int> novelIds, string configPath)
+    {
+        string checkpoint = Path.ChangeExtension(weights, ".pt");
+        if (!File.Exists(checkpoint)) throw new FileNotFoundException("Rule ablations require the frozen policy checkpoint.", checkpoint);
+        string bank = Path.Combine(run, "rule-ablation-bank.json");
+        encoder.SaveAstBankJson(bank);
+        var indices = novelIds.Order().Select(id => encoder.CardIdToIndex[id].ToString()).ToArray();
+        var population = decks.Concat(opponents).DistinctBy(deck => deck.Key).ToArray();
+        int clans = population.Select(deck => deck.Deck.LeaderClan).Distinct().Count();
+        int strata = clans * (clans + 1) / 2;
+        int minimum = OmegaEvaluationProtocol.BlocksForHoeffdingRadius(strata, .03);
+        int blocks = panel.RuleAblationBlocks == 0 ? minimum : panel.RuleAblationBlocks;
+        if (blocks < strata) throw new ArgumentOutOfRangeException(nameof(panel.RuleAblationBlocks));
+        string script = Path.Combine(Directory.GetParent(root)!.FullName, "tools", "reshadow_omega", "omega_core.py");
+        string Export(string candidate, bool ablate)
+        {
+            string target = Path.Combine(run, candidate + ".rnet");
+            var args = new List<string> { script, "--mode", "adapt", "--ast-bank", bank,
+                "--ckpt", checkpoint, "--rnet", target, "--unseen-id-only", "--zero-shot-indices" };
+            args.AddRange(indices);
+            if (ablate) args.AddRange(["--rule-ablation", candidate]);
+            Stage3SelfTest.RunPython(args);
+            return target;
+        }
+        string fullPath = Export("full-ast", false);
+        using var full = new NativeSimdInferencer(fullPath);
+        var reports = new Dictionary<string, AblationMatchupSummary>();
+        foreach (string controlName in new[] { "attributes", "shuffled" })
+        {
+            string controlPath = Export(controlName, true);
+            using var control = new NativeSimdInferencer(controlPath);
+            reports[controlName] = OmegaTrainingPipeline.EvaluatePairedDuel("full-ast", controlName, pools,
+                population, blocks, panel.Seed, (rt, deck) => new OmegaHistoryPilot(encoder, full),
+                (rt, deck) => new OmegaHistoryPilot(encoder, control),
+                evidenceDirectory: Path.Combine(run, "duels", "rule-ablation", controlName),
+                evidenceFiles: [configPath, checkpoint, bank, script, fullPath, controlPath]);
+        }
+        OmegaResearchRun.WriteJson(Path.Combine(run, "rule-ablation-report.json"), new
+        {
+            protocol = OmegaEvaluationProtocol.Version,
+            novelCardIds = novelIds.Order(), blocks, minimumBlocksAtThreePercentagePoints = minimum,
+            precision = blocks < minimum ? "screening" : "registered-precision",
+            candidateDecksWithNovelCards = decks.Count(d => d.Deck.Cards.Any(c => novelIds.Contains(c.cardId))),
+            comparisons = reports
+        });
     }
 
     internal static Candidate ToCandidate(ConstructedDeck deck, CardPool pool)

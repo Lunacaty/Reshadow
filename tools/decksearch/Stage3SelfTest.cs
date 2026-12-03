@@ -285,7 +285,7 @@ internal static class Stage3SelfTest
         return list;
     }
 
-    internal static Process StartDaemon(string scriptPath, string astBankPath, string ckptPath, int port, bool fp16)
+    internal static Process StartDaemon(string scriptPath, string astBankPath, string ckptPath, int port, bool fp16, Action<string> onStderrLine = null)
     {
         var psi = new ProcessStartInfo
         {
@@ -325,7 +325,14 @@ internal static class Stage3SelfTest
         {
             if (e.Data != null && e.Data.StartsWith("READY", StringComparison.Ordinal)) stdoutSeenReady = true;
         };
-        proc.ErrorDataReceived += (_, e) => { if (e.Data != null) lock (stderrBuf) stderrBuf.AppendLine(e.Data); };
+        proc.ErrorDataReceived += (_, e) =>
+        {
+            if (e.Data == null) return;
+            lock (stderrBuf) stderrBuf.AppendLine(e.Data);
+            // 守护进程在请求处理中抛异常时只会关连接，C# 侧看到的是 EndOfStreamException，
+            // 真正的 Python traceback 留在 stderrBuf 里、进程不退出就永不显示。转发出去。
+            try { onStderrLine?.Invoke(e.Data); } catch { }
+        };
         proc.BeginErrorReadLine();
         proc.BeginOutputReadLine();
 

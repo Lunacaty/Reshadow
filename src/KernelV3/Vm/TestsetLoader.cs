@@ -36,18 +36,14 @@ public static class TestsetLoader
         public IReadOnlyList<string> AltModeTypes { get; init; }
     }
 
-    /// <summary>找 data/cards/testset_cards.json（从当前目录向上找仓库根）。</summary>
+    /// <summary>
+    /// 测试集文件位置唯一：&lt;内容根&gt;/data/cards/testset_cards.json。
+    /// 不做任何向上级目录搜索。
+    /// </summary>
     public static string ResolvePath(string startDir = null)
     {
-        var dir = startDir ?? AppContext.BaseDirectory;
-        for (int i = 0; i < 10 && !string.IsNullOrEmpty(dir); i++)
-        {
-            var p = Path.Combine(dir, "data", "cards", "testset_cards.json");
-            if (File.Exists(p)) return p;
-            var parent = Path.GetDirectoryName(dir);
-            if (parent == dir) break;
-            dir = parent;
-        }
+        var p = Path.Combine(ShadowverseFan.Ui.ContentPaths.DataRoot, "cards", "testset_cards.json");
+        if (File.Exists(p)) return p;
         throw new FileNotFoundException(
             "找不到 data/cards/testset_cards.json。测试集加载器必须读真实文件，不允许手抄卡面。");
     }

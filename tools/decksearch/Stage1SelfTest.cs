@@ -12,19 +12,10 @@ namespace ShadowverseFan.DeckSearch;
 
 internal static class Stage1SelfTest
 {
-    private static readonly string[] Sv2Clans =
-        ["精灵", "皇家护卫", "巫师", "龙族", "梦魇", "主教", "超越者"];
-
     internal static void Run(bool verbose = false)
     {
         string gameRoot = FindGameRoot();
-        var settings = new SearchSettings
-        {
-            PoolFile = Path.Combine(gameRoot, "data", "pools", "official-standard.pool.json"),
-            PacksDirectory = Path.Combine(gameRoot, "data", "packs"),
-            EnabledPacks = ["sv2-basic", "sv2-01"],
-            Ais = Sv2Clans.Select(c => new AiSettings { Id = c, LeaderClan = c, IncludeNeutral = true }).ToArray(),
-        };
+        var settings = Omega.OmegaTrainingPipeline.CreateStandardSubsetSettings(gameRoot);
 
         var runtime = settings.LoadPool(gameRoot);
         var view = runtime.ToCardPoolView();
@@ -178,7 +169,7 @@ internal static class Stage1SelfTest
 
         // 验证信念后验采样能把对手未知暗牌替换为候选卡池分布，且不泄漏原真实卡组
         var runeCards = runtime.AllCards.Values
-            .Where(c => !c.IsToken && c.Clan.Name == "巫师" && (c.PackId == "sv2-basic" || c.PackId == "sv2-01"))
+            .Where(c => !c.IsToken && c.Clan.Name == "巫师" && c.PackId is "sv2-basic" or "sv2-01" or "基本卡" or "传说揭幕")
             .Take(15)
             .Select(c => (c, 2.5))
             .ToArray();
@@ -691,7 +682,7 @@ internal static class Stage1SelfTest
             throw new InvalidOperationException($"OmegaEncoder 未能通过 ArtCardId 映射场上合成号段纹章卡号：slot={crestSlot}, cardIdx={(crestSlot >= 0 ? cObs.CardIndices[crestSlot] : -99)}");
 
         // (E) official-standard.pool.json 不应混入 testset-v2
-        var stdPoolCfg = PoolConfigLoader.LoadPool(Path.Combine(gameRoot, "data", "pools", "official-standard.pool.json"));
+        var stdPoolCfg = PoolConfigLoader.LoadPool(Omega.OmegaTrainingPipeline.CreateStandardSubsetSettings(gameRoot).PoolFile);
         if (stdPoolCfg.EnabledPackIds.Any(p => p.StartsWith("testset", StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("official-standard.pool.json 仍混入回归测试假卡包 testset！");
 

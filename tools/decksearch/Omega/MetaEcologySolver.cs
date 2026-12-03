@@ -178,20 +178,30 @@ internal static class MetaEcologySolver
         if (avgZ > 0)
             for (int i = 0; i < m; i++) q[i] = qAvg[i] / avgZ;
 
-        // 耦合死忠层阻尼不动点精化 + Frank-Wolfe 单调最优跟踪抛光，确保 epsilon-Floor NashConv 严格单调收敛
-        void SettleCoupledFixedPoint()
+        // 231/232.md 维度5/6 加固：耦合死忠层自适应阻尼不动点精化（128 轮 + 显式残差与收敛返回）
+        (double Residual, bool Converged) SettleCoupledFixedPoint()
         {
-            for (int fp = 0; fp < 18; fp++)
+            double alpha = 0.65;
+            double prevMaxDiff = double.PositiveInfinity;
+            double lastDiff = double.PositiveInfinity;
+            for (int fp = 0; fp < 128; fp++)
             {
                 ComposeDistribution(q, u, clanGroups, adaptiveMass, perClanFloor, loyalTemp, loyal, pi);
-                double alpha = fp < 12 ? 0.65 : 1.0;
+                double maxDiff = 0.0;
                 for (int i = 0; i < m; i++)
                 {
                     double sum = 0;
                     for (int j = 0; j < m; j++) sum += payoff[i, j] * pi[j];
-                    u[i] = alpha * sum + (1.0 - alpha) * u[i];
+                    double nextU = alpha * sum + (1.0 - alpha) * u[i];
+                    maxDiff = Math.Max(maxDiff, Math.Abs(nextU - u[i]));
+                    u[i] = nextU;
                 }
+                lastDiff = maxDiff;
+                if (maxDiff < 1e-8) return (maxDiff, true);
+                if (maxDiff > prevMaxDiff * 0.99 && alpha > 0.12) alpha *= 0.7;
+                prevMaxDiff = maxDiff;
             }
+            return (lastDiff, lastDiff < 1e-6);
         }
 
         var bestQ = (double[])q.Clone();
@@ -271,12 +281,13 @@ internal static class MetaEcologySolver
     internal static HodgeMetrics ComputeHodgeDecomposition(IReadOnlyList<ArchetypeSlot> pool, double[,] payoff)
     {
         int m = pool.Count;
+        // 231.md 维度6 加固：先对胜率矩阵做严格反对称化 a_ij = (M_ij - M_ji) / 2，保证 Hodge 正交分解严格成立
         var s = new double[m];
         for (int i = 0; i < m; i++)
         {
             double acc = 0;
-            for (int j = 0; j < m; j++) acc += (payoff[i, j] - 0.5);
-            s[i] = acc / m;
+            for (int j = 0; j < m; j++) acc += 0.5 * (payoff[i, j] - payoff[j, i]);
+            s[i] = acc / Math.Max(1, m);
         }
 
         double totalNormSq = 0, transNormSq = 0, cycNormSq = 0;
@@ -284,7 +295,7 @@ internal static class MetaEcologySolver
         {
             for (int j = 0; j < m; j++)
             {
-                double a = payoff[i, j] - 0.5;
+                double a = 0.5 * (payoff[i, j] - payoff[j, i]);
                 double aTrans = s[i] - s[j];
                 double aCyc = a - aTrans;
                 totalNormSq += a * a;
@@ -334,29 +345,50 @@ internal static class OmegaEcologyLab
     internal static OmegaMetaReport RunLegendsRiseTabulaRasa(int metaGenerations = 6, bool verbose = true)
     {
         string gameRoot = Stage1SelfTest.FindGameRoot();
+        var subset = OmegaTrainingPipeline.CreateStandardSubsetSettings(gameRoot);
         var settings = new SearchSettings
         {
             Seed = 20260418,
-            Workers = Math.Clamp(Environment.ProcessorCount, 4, 16),
+            // GPU 批推理的吞吐上限由「在途请求数 / 批延迟」决定，不只看核数：
+            // 守护进程每批约 20ms 固定成本、边际成本几乎为零（测得上限 ~5000 条/秒），
+            // 而 worker 数决定能凑多大的批。默认仍按核数，可用环境变量在实验时放大。
+            Workers = EnvInt("OMEGA_WORKERS", Math.Clamp(Environment.ProcessorCount, 8, 32), 1, 128),
             Generations = metaGenerations,
             ScreeningPairs = 3,
             FinalPairs = 16,
-            SimulationBudget = 8,
-            PoolFile = Path.Combine(gameRoot, "data", "pools", "official-standard.pool.json"),
-            PacksDirectory = Path.Combine(gameRoot, "data", "packs"),
-            EnabledPacks = ["sv2-basic", "sv2-01"],
+            SimulationBudget = EnvInt("OMEGA_SIM_BUDGET", 8, 0, 64),
+            // 正式演化沿用训练的两个包，并在加载后核对实际包清单。
+            PoolFile = subset.PoolFile,
+            PacksDirectory = subset.PacksDirectory,
+            EnabledPacks = subset.EnabledPacks,
             Ais = SevenClans.Select(c => new AiSettings { Id = c, LeaderClan = c, IncludeNeutral = true }).ToArray(),
         };
 
+        static int EnvInt(string name, int fallback, int min, int max)
+            => int.TryParse(Environment.GetEnvironmentVariable(name), out int v)
+                ? Math.Clamp(v, min, max)
+                : fallback;
+
+        // CLI 跑生态演化时同样要能被实验台看到：此前 onProgress 是 null，
+        // 而 WritePublishedDashboardRun 只在全部结束后写一次 "completed"，
+        // 于是演化进行中 /api/runs 一直是空的 —— 网页里看不到正在跑的任务。
+        // 这里把进度实时落盘为 status="running"，结束再覆盖为 "completed"。
+        var liveRun = new EcologyLiveRunPublisher(gameRoot, settings);
+        liveRun.Start();
         var (omegaReport, compatReport, sampleReplay) = RunCore(
             gameRoot,
             settings,
             metaGenerations,
             allowCheckpointResume: Environment.GetEnvironmentVariable("OMEGA_RESUME_ECOLOGY") == "1",
-            onLog: msg => ProgressDocLogger.Log(Directory.GetParent(gameRoot)!.FullName, msg),
-            onProgress: null,
+            onLog: msg =>
+            {
+                ProgressDocLogger.Log(Directory.GetParent(gameRoot)!.FullName, msg);
+                liveRun.AppendLog(msg);
+            },
+            onProgress: liveRun.Report,
             onSample: null,
-            cancellation: CancellationToken.None);
+            cancellation: CancellationToken.None,
+            requireStandardSubset: true);
 
         string reportDir = OmegaResearchRun.CreateRunDirectory(gameRoot, "ecology");
         string outMetaPath = Path.Combine(reportDir, "ecology-report.json");
@@ -425,11 +457,16 @@ internal static class OmegaEcologyLab
         Action<SearchProgress> onProgress,
         Action<object> onSample,
         CancellationToken cancellation,
-        Func<CardPoolRuntime> customPoolLoader = null)
+        Func<CardPoolRuntime> customPoolLoader = null,
+        bool requireStandardSubset = false)
     {
         var sw = Stopwatch.StartNew();
+        var allocation = OmegaAllocationOptions.Load();
         string repoRoot = Directory.GetParent(gameRoot)!.FullName;
-        string workDir = allowCheckpointResume ? Path.Combine(gameRoot, ".omega-work")
+        string resumeDirectory = Environment.GetEnvironmentVariable("OMEGA_ECOLOGY_RESUME_FROM");
+        allowCheckpointResume |= !string.IsNullOrWhiteSpace(resumeDirectory);
+        string workDir = resumeDirectory != null ? Path.GetFullPath(resumeDirectory)
+            : allowCheckpointResume ? Path.Combine(gameRoot, ".omega-work")
             : OmegaResearchRun.CreateRunDirectory(gameRoot, "ecology");
         Directory.CreateDirectory(workDir);
         var (ckptModelPath, rnetPath) = OmegaModelRegistry.Resolve(gameRoot);
@@ -443,8 +480,8 @@ internal static class OmegaEcologyLab
             throw new FileNotFoundException("未找到训练完成的 sv2_01_omega.rnet，请先运行 --train-omega。", rnetPath);
 
         int workers = settings.Workers > 0
-            ? Math.Clamp(settings.Workers, 1, 32)
-            : Math.Clamp(Environment.ProcessorCount, 4, 16);
+            ? Math.Clamp(settings.Workers, 1, 128)
+            : Math.Clamp(Environment.ProcessorCount, 8, 32);
         int simBudget = Math.Clamp(settings.SimulationBudget, 0, 64);
         int maxDecisions = Math.Clamp(settings.MaxDecisions, 80, 10000);
         int screenPairs = Math.Clamp(settings.ScreeningPairs, 1, 32);
@@ -464,6 +501,8 @@ internal static class OmegaEcologyLab
             .ToArray();
 
         var masterPool = workerPools[0];
+        if (requireStandardSubset) OmegaTrainingPipeline.RequireStandardSubset(masterPool);
+        onLog?.Invoke($"[Omega 卡池] {masterPool.PoolId}，启用包 {string.Join(", ", masterPool.EnabledPackIds.Order())}，卡 {masterPool.AllCards.Count}，可构筑 {masterPool.AllCards.Values.Count(c => !c.IsToken)}");
         var masterView = masterPool.ToCardPoolView();
         var encoder = new OmegaEncoder(masterPool);
         var sharedProfiles = encoder.SemanticProfiles.ToDictionary(k => k.Key, v => v.Value);
@@ -475,8 +514,11 @@ internal static class OmegaEcologyLab
             : Path.Combine(workDir, $"ast_bank_{poolSig}.json");
         encoder.SaveAstBankJson(astBankPath);
 
+        var effective = ManagedCudaInferencer.EnsurePoolCompatibleWeightsEx(
+            repoRoot, astBankPath, ckptModelPath, rnetPath, encoder.NumCards, encoder, cancellation);
         using var inferencer = ManagedCudaInferencer.CreateBestAvailable(
-            repoRoot, astBankPath, ckptModelPath, rnetPath, encoder.NumCards, preferCuda: true, encoder: encoder, cancellation: cancellation);
+            repoRoot, effective.AstBankPath, effective.CkptPath, effective.RnetPath, encoder.NumCards,
+            preferCuda: true, encoder: encoder, cancellation: cancellation);
         onLog?.Invoke($"[Omega 引擎启动] 推理后端：{inferencer.BackendName}，并行线程：{workers}，单步搜索预算：N={simBudget}，演化轮数：{metaGenerations}");
 
         var profiles = settings.Ais;
@@ -502,8 +544,11 @@ internal static class OmegaEcologyLab
             for (int n = 0; n < FourNiches.Length; n++)
             {
                 Candidate cand = null;
-                if (df != null && n < df.SeedDecks.Length && usedKeys.Add(df.SeedDecks[n].Key))
-                    cand = df.SeedDecks[n];
+                if (df != null && n < df.SeedDecks.Length)
+                {
+                    var seeded = df.SeedDecks[n] with { Key = OmegaEvidence.DeckKey(df.SeedDecks[n].Deck) };
+                    if (usedKeys.Add(seeded.Key)) cand = seeded;
+                }
                 for (int tries = 0; cand == null && tries < 64; tries++)
                 {
                     var p = gen.SampleTabulaRasa(rng, FourNiches[n].Pace, FourNiches[n].Burst);
@@ -528,12 +573,24 @@ internal static class OmegaEcologyLab
         var surrogateGenReports = new List<JsonElement>();
         var roundSnapshots = new List<EcologyRoundSnapshot>();
         string weightsHash = OmegaResearchRun.HashFile(rnetPath);
-        var runIdentity = JsonSerializer.SerializeToUtf8Bytes(new
+        var runInputs = new
         {
-            settings, weightsHash, astHash = OmegaResearchRun.HashFile(astBankPath)
-        }, SearchSettings.JsonOptions);
-        string runKey = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(runIdentity))[..16];
+            protocol = "ecology-paired-journal-v1", settings, weightsHash, allocation, requireStandardSubset,
+            actualWeights = OmegaResearchRun.HashFile(effective.RnetPath),
+            actualCheckpoint = File.Exists(effective.CkptPath) ? OmegaResearchRun.HashFile(effective.CkptPath) : null,
+            astHash = OmegaResearchRun.HashFile(effective.AstBankPath),
+            inferenceSource = File.Exists(Path.Combine(repoRoot, "tools", "reshadow_omega", "omega_core.py"))
+                ? OmegaResearchRun.HashFile(Path.Combine(repoRoot, "tools", "reshadow_omega", "omega_core.py")) : null,
+            surrogateSource = settings.ConstructionMethod == "surrogate"
+                ? OmegaResearchRun.HashFile(Path.Combine(repoRoot, "tools", "reshadow_omega", "surrogate_cmamae.py")) : null,
+            runtime = OmegaEvidence.RuntimeIdentity()
+        };
+        string runFingerprint = OmegaEvidence.Fingerprint(runInputs);
+        string runKey = runFingerprint[..16];
         string ckptFile = Path.Combine(workDir, $"omega_meta_ckpt_{runKey}.json");
+        string evidenceRoot = Path.Combine(workDir, "ecology-blocks", runKey);
+        using var evidenceLease = new OmegaDuelJournal(evidenceRoot, runFingerprint);
+        OmegaResearchRun.WriteJson(Path.Combine(evidenceRoot, "inputs.json"), runInputs);
 
         var validMasterPacks = masterPool.EnabledPackIds
             .Where(p => !p.StartsWith("testset", StringComparison.OrdinalIgnoreCase))
@@ -558,6 +615,8 @@ internal static class OmegaEcologyLab
                     && (string.IsNullOrEmpty(saved.PoolId) || string.Equals(saved.PoolId, masterPool.PoolId, StringComparison.OrdinalIgnoreCase))
                     && (saved.Seed == 0 || saved.Seed == settings.Seed)
                     && packsCompat;
+                if (!configCompat || saved.Elites?.Length != elites.Count || saved.CompletedGeneration > metaGenerations)
+                    throw new InvalidDataException("Ecology checkpoint pool, seed, roster shape or generation is incompatible.");
                 if (configCompat && saved.Elites?.Length == elites.Count && saved.CompletedGeneration <= metaGenerations)
                 {
                     Candidate RestoreDeck(SavedDeckRecord rec)
@@ -573,7 +632,8 @@ internal static class OmegaEcologyLab
                             Cards = cards,
                         };
                         var prof = DeckRuleResolver.ResolveAndValidate(dObj, masterView);
-                        string key = string.Join(",", cards.Select(x => $"{x.cardId}x{x.count}"));
+                        if (!prof.IsValid) throw new InvalidDataException("Checkpoint contains an illegal deck.");
+                        string key = OmegaEvidence.DeckKey(dObj);
                         var cand = new Candidate(ai, dObj, prof, key);
                         allObservedDecks[key] = cand;
                         return cand;
@@ -600,9 +660,9 @@ internal static class OmegaEcologyLab
                     onLog?.Invoke($"[Stage 6 无损续跑] 已精确恢复 Gen-1..Gen-{saved.CompletedGeneration} 检查点（含真实职业与全部对局分布，累计 {totalGames} 局）。");
                 }
             }
-            catch
+            catch (Exception error)
             {
-                // 若旧检查点不兼容，从第 1 代干净重跑
+                throw new InvalidDataException("The requested ecology checkpoint cannot be restored safely.", error);
             }
         }
 
@@ -613,6 +673,7 @@ internal static class OmegaEcologyLab
         for (int genIdx = startGen; genIdx <= metaGenerations; genIdx++)
         {
             cancellation.ThrowIfCancellationRequested();
+            rng = new Random(Seeds.Combine(settings.Seed, genIdx));
             int genStartGames = totalGames;
             int genStartInvalid = invalidPairs;
             int estChallengers = profiles.Length * challengersPerGroup;
@@ -624,8 +685,12 @@ internal static class OmegaEcologyLab
 
             // 跨代渐进加密精英矩阵样本数（消除 2~3 对小样本波动造成的“赢家诅咒”永久锁死，并降低代理模型训练标签方差）
             int matPairs = Math.Min(finalMatPairs, screenPairs + (genIdx - 1));
+            int matBaseline = totalGames;
+            int matEstimated = estGenGames;
             totalGames += EnsureMatrixEvaluated(workerPools, encoder, sharedProfiles, inferencer, elites,
-                minPairs: matPairs, baseSeed: 900000 + genIdx * 50000, simBudget, maxDecisions, pairCache, ref invalidPairs, cancellation);
+                minPairs: matPairs, baseSeed: 900000 + genIdx * 50000, simBudget, maxDecisions, pairCache, ref invalidPairs, cancellation, evidenceRoot,
+                added => onProgress?.Invoke(new SearchProgress("search", genIdx, matBaseline + added,
+                    added, Math.Max(matEstimated, added), invalidPairs)));
             onProgress?.Invoke(new SearchProgress("search", genIdx, totalGames, totalGames - genStartGames, Math.Max(estGenGames, totalGames - genStartGames), invalidPairs));
 
             var matrix = BuildPayoffMatrix(elites, pairCache);
@@ -635,11 +700,12 @@ internal static class OmegaEcologyLab
             onLog?.Invoke($"[Stage 6 Gen-{genIdx}] 当前均衡前三职业：{topClanSummary} (NashConv={eq.EpsilonFloorNashConv:E2}, Hodge循环度={eq.Hodge.CyclicRpsRatio:P1})");
 
             JsonElement proposedProp = default;
+            var surrogateSources = new Dictionary<string, string>(StringComparer.Ordinal);
             if (settings.ConstructionMethod == "surrogate")
             {
                 string reqJson = Path.Combine(workDir, $"cmamae_req_g{genIdx}.json");
                 string outJson = Path.Combine(workDir, $"cmamae_out_g{genIdx}.json");
-                ExportSurrogateRequest(reqJson, elites, eq, pairCache, allObservedDecks, generators, profiles, encoder, masterPool, sharedProfiles);
+                ExportSurrogateRequest(reqJson, elites, eq, pairCache, allObservedDecks, generators, profiles, encoder, masterPool, sharedProfiles, inferencer.WeightFingerprint, genIdx);
 
                 Stage3SelfTest.RunPython([
                     surrogatePy,
@@ -690,7 +756,9 @@ internal static class OmegaEcologyLab
                             "map-elites" => factory.Propose(rng, parent),
                             _ => factory.Propose(rng, null)
                         };
-                        if (proposal == null || !seen.Add(proposal.Key)) continue;
+                        if (proposal == null) continue;
+                        proposal = proposal with { Key = OmegaEvidence.DeckKey(proposal.Deck) };
+                        if (!seen.Add(proposal.Key)) continue;
                         proposals.Add(proposal);
                         allObservedDecks[proposal.Key] = proposal;
                     }
@@ -711,8 +779,9 @@ internal static class OmegaEcologyLab
                     };
                     var prof = DeckRuleResolver.ResolveAndValidate(dObj, masterView);
                     if (!prof.IsValid || !gen.SatisfiesConstraints(dObj)) continue;
-                    string key = string.Join(",", dObj.Cards.Select(x => $"{x.cardId}x{x.count}"));
+                    string key = OmegaEvidence.DeckKey(dObj);
                     var cand = new Candidate(ai, dObj, prof, key);
+                    surrogateSources[key] = item.GetProperty("source").GetString();
                     allObservedDecks[key] = cand;
                     challengersByGroup[gIdx].Add(cand);
                 }
@@ -720,9 +789,32 @@ internal static class OmegaEcologyLab
 
             // Sequential Halving Phase 1: 全部分组挑战者并行对阵头部环境代表
             var allPhase1 = challengersByGroup.SelectMany(x => x).ToArray();
+            int phase1Base = totalGames;
+            int invPhase1 = invalidPairs;
             totalGames += EvaluateCandidatesAgainstPanelParallel(workerPools, encoder, sharedProfiles, inferencer,
-                allPhase1, metaPanel, minPairsPerFoe: screenPairs, seedBase: 1200000 + genIdx * 9000, simBudget, maxDecisions, pairCache, ref invalidPairs, cancellation);
+                allPhase1, metaPanel, minPairsPerFoe: screenPairs, seedBase: 1200000 + genIdx * 9000, simBudget, maxDecisions, pairCache, ref invalidPairs, cancellation, eq, allocation, evidenceRoot,
+                added =>
+                {
+                    int done1 = phase1Base + added;
+                    onProgress?.Invoke(new SearchProgress("search", genIdx, done1, done1 - genStartGames, Math.Max(estGenGames, done1 - genStartGames), invPhase1));
+                });
             onProgress?.Invoke(new SearchProgress("search", genIdx, totalGames, totalGames - genStartGames, Math.Max(estGenGames, totalGames - genStartGames), invalidPairs));
+
+            if (surrogateSources.Count != 0)
+                OmegaResearchRun.WriteJson(Path.Combine(workDir, $"cmamae_realized_g{genIdx}.json"), new
+                {
+                    modelFingerprint = inferencer.WeightFingerprint,
+                    generation = genIdx,
+                    screenPairs,
+                    panel = metaPanel.Select(x => x.Candidate.Key).ToArray(),
+                    candidates = allPhase1.Select(candidate => new
+                    {
+                        candidate.Key,
+                        clan = candidate.Deck.LeaderClan,
+                        source = surrogateSources[candidate.Key],
+                        measuredScore = WeightedScoreAgainstPanel(candidate, metaPanel, eq, pairCache)
+                    }).ToArray()
+                });
 
             // Sequential Halving Phase 2: 每组前 50%（至少保留 2~4 套生态位代表）并行补测
             var survivorsByGroup = new Candidate[profiles.Length][];
@@ -735,8 +827,15 @@ internal static class OmegaEcologyLab
                     .ToArray();
             }
             var allPhase2 = survivorsByGroup.SelectMany(x => x).ToArray();
+            int phase2Base = totalGames;
+            int invPhase2 = invalidPairs;
             totalGames += EvaluateCandidatesAgainstPanelParallel(workerPools, encoder, sharedProfiles, inferencer,
-                allPhase2, metaPanel, minPairsPerFoe: phase2Pairs, seedBase: 1400000 + genIdx * 9000, simBudget, maxDecisions, pairCache, ref invalidPairs, cancellation);
+                allPhase2, metaPanel, minPairsPerFoe: phase2Pairs, seedBase: 1400000 + genIdx * 9000, simBudget, maxDecisions, pairCache, ref invalidPairs, cancellation, eq, allocation, evidenceRoot,
+                added =>
+                {
+                    int done2 = phase2Base + added;
+                    onProgress?.Invoke(new SearchProgress("search", genIdx, done2, done2 - genStartGames, Math.Max(estGenGames, done2 - genStartGames), invPhase2));
+                });
 
             for (int gIdx = 0; gIdx < profiles.Length; gIdx++)
             {
@@ -804,8 +903,8 @@ internal static class OmegaEcologyLab
                 genLeaders));
             onProgress?.Invoke(new SearchProgress("search", genIdx, totalGames, genPlayedGames, Math.Max(1, genPlayedGames), invalidPairs));
 
-            if (allowCheckpointResume)
-                SaveMetaCheckpoint(ckptFile, genIdx, totalGames, invalidPairs, elites, pairCache, allObservedDecks, surrogateGenReports, roundSnapshots, masterPool.PoolId, effectiveReportPacks, settings.Seed);
+            SaveMetaCheckpoint(ckptFile, genIdx, totalGames, invalidPairs, elites, pairCache, allObservedDecks,
+                surrogateGenReports, roundSnapshots, masterPool.PoolId, effectiveReportPacks, settings.Seed);
         }
 
         cancellation.ThrowIfCancellationRequested();
@@ -816,11 +915,15 @@ internal static class OmegaEcologyLab
         onProgress?.Invoke(new SearchProgress("final", 0, totalGames, 0, estFinalGames, invalidPairs));
         onLog?.Invoke($"[Stage 6 Final] 执行稳态 {elites.Count}x{elites.Count} 生态矩阵精测、敏感度扫描与冠军单卡消融...");
 
+        int finalMatBaseline = totalGames;
+        var finalPairCache = new ConcurrentDictionary<(string A, string B), List<double>>();
         totalGames += EnsureMatrixEvaluated(workerPools, encoder, sharedProfiles, inferencer, elites,
-            minPairs: finalMatPairs, baseSeed: 2100000, simBudget, maxDecisions, pairCache, ref invalidPairs, cancellation);
+            minPairs: finalMatPairs, baseSeed: 2100000, simBudget, maxDecisions, finalPairCache, ref invalidPairs, cancellation, evidenceRoot,
+            added => onProgress?.Invoke(new SearchProgress("final", 0, finalMatBaseline + added,
+                added, Math.Max(estFinalGames, added), invalidPairs)));
         onProgress?.Invoke(new SearchProgress("final", 0, totalGames, totalGames - finalStartGames, Math.Max(estFinalGames, totalGames - finalStartGames), invalidPairs));
 
-        var finalMatrix = BuildPayoffMatrix(elites, pairCache);
+        var finalMatrix = BuildPayoffMatrix(elites, finalPairCache);
         var eq72 = MetaEcologySolver.Solve(elites, finalMatrix, adaptiveMass: adaptiveMass, perClanFloor: perClanFloor);
         var eq50 = MetaEcologySolver.Solve(elites, finalMatrix, adaptiveMass: 0.50, perClanFloor: 0.50 / Math.Max(1, activeClans.Length));
         var eq90 = MetaEcologySolver.Solve(elites, finalMatrix, adaptiveMass: Math.Max(0.0, 1.0 - 0.01 * activeClans.Length), perClanFloor: 0.01);
@@ -849,29 +952,19 @@ internal static class OmegaEcologyLab
             holdoutResults[el.Id] = bag;
         }
         int holdInv = 0;
-        var hViews = workerPools.Select(p => p.ToCardPoolView()).ToArray();
-        int holdCursor = -1;
-        Parallel.For(0, workerPools.Length, new ParallelOptions { CancellationToken = cancellation }, w =>
-        {
-            var rt = workerPools[w];
-            var vw = hViews[w];
-            int k;
-            while ((k = Interlocked.Increment(ref holdCursor)) < holdoutJobs.Count)
+        OmegaPairEvaluation.Run(workerPools, encoder, sharedProfiles, inferencer,
+            holdoutJobs.Select(j => new OmegaPairJob(j.A, j.B, j.Seed)).ToArray(), simBudget,
+            maxDecisions, new ConcurrentDictionary<(string A, string B), List<double>>(),
+            evidenceRoot, "final-holdout", ref holdInv, cancellation,
+            onBlock: block =>
             {
-                cancellation.ThrowIfCancellationRequested();
-                var j = holdoutJobs[k];
-                var pA = new GumbelSearchPilot(rt, encoder, inferencer, j.A.Deck, simulationBudget: simBudget, enableExactLethalVerifier: simBudget > 0, sharedProfiles: sharedProfiles);
-                var pB = new GumbelSearchPilot(rt, encoder, inferencer, j.B.Deck, simulationBudget: simBudget, enableExactLethalVerifier: simBudget > 0, sharedProfiles: sharedProfiles);
-                var (_, w0) = OmegaTrainingPipeline.PlayAndRecordMatch(rt, vw, null, j.A, j.B, pA, pB, j.Seed, 0, maxDecisions: maxDecisions);
-                var (_, w1) = OmegaTrainingPipeline.PlayAndRecordMatch(rt, vw, null, j.A, j.B, pA, pB, j.Seed, 1, maxDecisions: maxDecisions);
-                if (w0 is not (0 or 1 or -2) || w1 is not (0 or 1 or -2)) { Interlocked.Increment(ref holdInv); continue; }
-                int wins = (w0 == 0 ? 1 : 0) + (w1 == 0 ? 1 : 0);
-                int draws = (w0 == -2 ? 1 : 0) + (w1 == -2 ? 1 : 0);
-                int losses = (w0 == 1 ? 1 : 0) + (w1 == 1 ? 1 : 0);
-                double sc = 0.5 * ((w0 == 0 ? 1.0 : w0 == 1 ? 0.0 : 0.5) + (w1 == 0 ? 1.0 : w1 == 1 ? 0.0 : 0.5));
-                holdoutResults[j.EliteId].Add((sc, wins, draws, losses));
-            }
-        });
+                var job = holdoutJobs[block.Index];
+                int wins = block.Winners.Count(w => w == 0);
+                int draws = block.Winners.Count(w => w == -2);
+                int losses = block.Winners.Count(w => w == 1);
+                double score = (wins + .5 * draws) / 2;
+                holdoutResults[job.EliteId].Add((score, wins, draws, losses));
+            });
         invalidPairs += holdInv;
         totalGames += (holdoutJobs.Count - holdInv) * 2;
         onProgress?.Invoke(new SearchProgress("final", 0, totalGames, totalGames - finalStartGames, Math.Max(estFinalGames, totalGames - finalStartGames), invalidPairs));
@@ -908,7 +1001,7 @@ internal static class OmegaEcologyLab
 
         var ablations = RunChampionCardAblation(workerPools, encoder, sharedProfiles, inferencer, masterPool, masterView,
             championSlot.Candidate, ablationOpponents,
-            ablationPairs, simBudget, maxDecisions, ref totalGames, ref invalidPairs, cancellation);
+            ablationPairs, simBudget, maxDecisions, ref totalGames, ref invalidPairs, cancellation, evidenceRoot);
 
         var sampleReplay = RecordExplainableMatch(masterPool, masterView, encoder, sharedProfiles, inferencer,
             championSlot, runnerUpSlot, seed: 20260888, simBudget: Math.Max(simBudget, 8), maxDecisions: maxDecisions);
@@ -944,12 +1037,8 @@ internal static class OmegaEcologyLab
             weightsHash);
 
         var compatReport = BuildCompatDashboardReport(
-            gameRoot, masterPool, settings, omegaReport, elites, pairCache, holdoutIntervals, isCanonicalSv201);
+            gameRoot, masterPool, settings, omegaReport, elites, finalPairCache, holdoutIntervals, isCanonicalSv201);
 
-        if (allowCheckpointResume && File.Exists(ckptFile))
-        {
-            try { File.Delete(ckptFile); } catch { }
-        }
 
         onLog?.Invoke($"[Stage 6] {settings.ConstructionMethod} 完成，{activeClans.Length} 个职业，{totalGames} 局，无效对子 {invalidPairs}，有限矩阵响应差 {eq72.EpsilonFloorNashConv:E2}，耗时 {omegaReport.ElapsedSeconds:F1}s。");
         return (omegaReport, compatReport, sampleReplay);
@@ -978,7 +1067,7 @@ internal static class OmegaEcologyLab
             e.Index, e.Id, e.Clan, e.NicheName, e.PaceIndex, e.BurstIndex, ToRec(e.Candidate))).ToArray();
 
         var savedPairs = new List<SavedPairRecord>();
-        foreach (var kv in pairCache)
+        foreach (var kv in pairCache.OrderBy(p => p.Key.A, StringComparer.Ordinal).ThenBy(p => p.Key.B, StringComparer.Ordinal))
         {
             if (!allDecks.TryGetValue(kv.Key.A, out var cA) || !allDecks.TryGetValue(kv.Key.B, out var cB)) continue;
             double[] snap;
@@ -988,15 +1077,14 @@ internal static class OmegaEcologyLab
         }
 
         var ckpt = new SavedMetaCheckpoint(completedGen, totalGames, invalidPairs, savedElites, savedPairs.ToArray(), surrogateReports.ToArray(), roundSnapshots?.ToArray(), poolId, enabledPacks, seed);
-        string tmp = ckptFile + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(ckpt, SearchSettings.JsonOptions));
-        File.Move(tmp, ckptFile, overwrite: true);
+        OmegaResearchRun.WriteJson(ckptFile, ckpt);
     }
 
     private static int EnsureMatrixEvaluated(
         CardPoolRuntime[] workerPools, OmegaEncoder encoder, Dictionary<int, CardSemanticProfile> sharedProfiles,
         IOmegaInferencer inferencer, IReadOnlyList<ArchetypeSlot> elites, int minPairs, int baseSeed, int simBudget, int maxDecisions,
-        ConcurrentDictionary<(string A, string B), List<double>> cache, ref int invalidPairs, CancellationToken cancellation)
+        ConcurrentDictionary<(string A, string B), List<double>> cache, ref int invalidPairs, CancellationToken cancellation,
+        string evidenceRoot, Action<int> onGamesAdded = null)
     {
         var jobs = new List<(Candidate A, Candidate B, int Needed, int Seed)>();
         var scheduledPairs = new HashSet<(string A, string B)>();
@@ -1018,58 +1106,34 @@ internal static class OmegaEcologyLab
                               minPairs - have, Seeds.Combine(baseSeed, i * 97 + j)));
             }
         }
-        if (jobs.Count == 0) return 0;
-
-        int addedGames = 0;
-        int invLocal = 0;
-        var views = workerPools.Select(p => p.ToCardPoolView()).ToArray();
-
-        int jobCursor = -1;
-        Parallel.For(0, workerPools.Length, new ParallelOptions { CancellationToken = cancellation }, w =>
+        var pairs = new List<OmegaPairJob>();
+        foreach (var job in jobs)
         {
-            var rt = workerPools[w];
-            var vw = views[w];
-            int k;
-            while ((k = Interlocked.Increment(ref jobCursor)) < jobs.Count)
-            {
-                cancellation.ThrowIfCancellationRequested();
-                var job = jobs[k];
-                var list = cache.GetOrAdd((job.A.Key, job.B.Key), _ => new List<double>());
-                int startIdx;
-                lock (list) startIdx = list.Count;
-
-                for (int p = 0; p < job.Needed; p++)
-                {
-                    int s = Seeds.Combine(job.Seed, startIdx + p);
-                    var a0 = new GumbelSearchPilot(rt, encoder, inferencer, job.A.Deck, simulationBudget: simBudget, enableExactLethalVerifier: simBudget > 0, sharedProfiles: sharedProfiles);
-                    var b0 = new GumbelSearchPilot(rt, encoder, inferencer, job.B.Deck, simulationBudget: simBudget, enableExactLethalVerifier: simBudget > 0, sharedProfiles: sharedProfiles);
-                    var (_, w0) = OmegaTrainingPipeline.PlayAndRecordMatch(rt, vw, null, job.A, job.B, a0, b0, s, 0, maxDecisions: maxDecisions);
-                    var (_, w1) = OmegaTrainingPipeline.PlayAndRecordMatch(rt, vw, null, job.A, job.B, a0, b0, s, 1, maxDecisions: maxDecisions);
-                    Interlocked.Add(ref addedGames, 2);
-                    if (w0 is not (0 or 1 or -2) || w1 is not (0 or 1 or -2))
-                    {
-                        Interlocked.Increment(ref invLocal);
-                        continue;
-                    }
-                    double scoreA = 0.5 * ((w0 == 0 ? 1.0 : w0 == 1 ? 0.0 : 0.5) + (w1 == 0 ? 1.0 : w1 == 1 ? 0.0 : 0.5));
-                    lock (list) list.Add(scoreA);
-                }
-            }
-        });
-
-        invalidPairs += invLocal;
-        return addedGames;
+            var list = cache.GetOrAdd((job.A.Key, job.B.Key), _ => []);
+            int start;
+            lock (list) start = list.Count;
+            for (int p = 0; p < job.Needed; p++)
+                pairs.Add(new(job.A, job.B, Seeds.Combine(job.Seed, start + p)));
+        }
+        return OmegaPairEvaluation.Run(workerPools, encoder, sharedProfiles, inferencer,
+            pairs, simBudget, maxDecisions, cache, evidenceRoot, "matrix-" + baseSeed,
+            ref invalidPairs, cancellation, onGamesAdded);
     }
 
     private static int EvaluateCandidatesAgainstPanelParallel(
         CardPoolRuntime[] workerPools, OmegaEncoder encoder, Dictionary<int, CardSemanticProfile> sharedProfiles,
         IOmegaInferencer inferencer, IReadOnlyList<Candidate> candidates, IReadOnlyList<ArchetypeSlot> panel,
         int minPairsPerFoe, int seedBase, int simBudget, int maxDecisions, ConcurrentDictionary<(string A, string B), List<double>> cache,
-        ref int invalidPairs, CancellationToken cancellation)
+        ref int invalidPairs, CancellationToken cancellation, EcologyEquilibrium equilibrium,
+        OmegaAllocationOptions allocation, string evidenceRoot, Action<int> onGamesAdded = null)
     {
         var jobs = new List<(Candidate A, Candidate B, int Seed)>();
         var scheduledPairs = new HashSet<(string A, string B)>();
         var distinctCands = candidates.GroupBy(c => c.Key).Select(g => g.First()).ToArray();
+        if (allocation.Mode == "adaptive")
+            return EvaluateCandidatesAdaptively(workerPools, encoder, sharedProfiles, inferencer,
+                distinctCands, panel, equilibrium, allocation, minPairsPerFoe, seedBase, simBudget,
+                maxDecisions, cache, ref invalidPairs, cancellation, evidenceRoot, onGamesAdded);
         for (int c = 0; c < distinctCands.Length; c++)
         {
             var cand = distinctCands[c];
@@ -1084,64 +1148,107 @@ internal static class OmegaEcologyLab
                 int have;
                 lock (list) have = list.Count;
                 for (int p = have; p < minPairsPerFoe; p++)
-                    jobs.Add((flip ? foe : cand, flip ? cand : foe, Seeds.Combine(seedBase, c * 311 + f * 53 + p)));
+                    jobs.Add((flip ? foe : cand, flip ? cand : foe,
+                        OmegaAdaptiveAllocation.PairSeed(seedBase, cand.Key, foe.Key, p)));
             }
         }
-        if (jobs.Count == 0) return 0;
+        return OmegaPairEvaluation.Run(workerPools, encoder, sharedProfiles, inferencer,
+            jobs.Select(j => new OmegaPairJob(j.A, j.B, j.Seed)).ToArray(), simBudget, maxDecisions,
+            cache, evidenceRoot, "screen-" + seedBase, ref invalidPairs, cancellation, onGamesAdded);
+    }
 
-        int addedGames = 0, invLocal = 0;
-        var views = workerPools.Select(p => p.ToCardPoolView()).ToArray();
-        int jobCursor = -1;
-        Parallel.For(0, workerPools.Length, new ParallelOptions { CancellationToken = cancellation }, w =>
+    private static int EvaluateCandidatesAdaptively(
+        CardPoolRuntime[] pools, OmegaEncoder encoder, Dictionary<int, CardSemanticProfile> profiles,
+        IOmegaInferencer model, IReadOnlyList<Candidate> candidates, IReadOnlyList<ArchetypeSlot> panel,
+        EcologyEquilibrium equilibrium, OmegaAllocationOptions allocation, int minPairs,
+        int baseSeed, int simulations, int maxDecisions,
+        ConcurrentDictionary<(string A, string B), List<double>> cache, ref int invalidPairs,
+        CancellationToken cancellation, string evidenceRoot, Action<int> onGamesAdded)
+    {
+        var matchups = (from candidate in candidates.Select((deck, index) => (deck, index))
+                        from foe in panel
+                        select (Candidate: candidate.deck, candidate.index, Foe: foe.Candidate,
+                            Weight: equilibrium.ArchetypeShares.GetValueOrDefault(foe.Id, 1d / panel.Count))).ToArray();
+        string Key(Candidate a, Candidate b) => string.CompareOrdinal(a.Key, b.Key) <= 0
+            ? a.Key + "|" + b.Key : b.Key + "|" + a.Key;
+        double[] Scores(Candidate a, Candidate b)
         {
-            var rt = workerPools[w];
-            var vw = views[w];
-            int k;
-            while ((k = Interlocked.Increment(ref jobCursor)) < jobs.Count)
+            bool flip = string.CompareOrdinal(a.Key, b.Key) > 0;
+            var key = flip ? (b.Key, a.Key) : (a.Key, b.Key);
+            if (!cache.TryGetValue(key, out var values)) return [];
+            lock (values) return values.Select(s => flip ? 1 - s : s).Order().ToArray();
+        }
+        OmegaAllocationCell[] Snapshot() => matchups.Select(m => new OmegaAllocationCell(
+            m.index, m.Candidate.Ai.Id, Key(m.Candidate, m.Foe),
+            m.Weight / Math.Max(1e-12, panel.Sum(f => equilibrium.ArchetypeShares.GetValueOrDefault(f.Id, 1d / panel.Count))),
+            Scores(m.Candidate, m.Foe), allocation.Cost(m.Candidate.Deck.LeaderClan, m.Foe.Deck.LeaderClan),
+            m.Candidate.Key == m.Foe.Key ? .5 : null)).ToArray();
+        var initial = Snapshot();
+        int budget = initial.Where(c => c.KnownScore == null).GroupBy(c => c.EvidenceKey)
+            .Sum(g => Math.Max(0, minPairs - g.First().Scores.Count));
+        int used = 0, games = 0, wave = 0;
+        string phaseDirectory = Path.Combine(evidenceRoot, "adaptive-screen-" + baseSeed);
+        Directory.CreateDirectory(phaseDirectory);
+        while (used < budget)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var cells = Snapshot();
+            int count = Math.Min(budget - used, Math.Max(8, pools.Length * 4));
+            int seed = Seeds.Combine(baseSeed, wave);
+            int[] selected = OmegaAdaptiveAllocation.Allocate(cells, count, seed);
+            var plan = new { budget, used, wave, cells, selected };
+            string digest = OmegaEvidence.Fingerprint(plan);
+            string planPath = Path.Combine(phaseDirectory, $"plan-{wave:D6}.json");
+            if (File.Exists(planPath))
             {
-                cancellation.ThrowIfCancellationRequested();
-                var job = jobs[k];
-                var pA = new GumbelSearchPilot(rt, encoder, inferencer, job.A.Deck, simulationBudget: simBudget, enableExactLethalVerifier: simBudget > 0, sharedProfiles: sharedProfiles);
-                var pB = new GumbelSearchPilot(rt, encoder, inferencer, job.B.Deck, simulationBudget: simBudget, enableExactLethalVerifier: simBudget > 0, sharedProfiles: sharedProfiles);
-                var (_, w0) = OmegaTrainingPipeline.PlayAndRecordMatch(rt, vw, null, job.A, job.B, pA, pB, job.Seed, 0, maxDecisions: maxDecisions);
-                var (_, w1) = OmegaTrainingPipeline.PlayAndRecordMatch(rt, vw, null, job.A, job.B, pA, pB, job.Seed, 1, maxDecisions: maxDecisions);
-                Interlocked.Add(ref addedGames, 2);
-                if (w0 is not (0 or 1 or -2) || w1 is not (0 or 1 or -2)) { Interlocked.Increment(ref invLocal); continue; }
-                double sc = 0.5 * ((w0 == 0 ? 1.0 : w0 == 1 ? 0.0 : 0.5) + (w1 == 0 ? 1.0 : w1 == 1 ? 0.0 : 0.5));
-                var list = cache.GetOrAdd((job.A.Key, job.B.Key), _ => new List<double>());
-                lock (list) list.Add(sc);
+                using var previous = JsonDocument.Parse(File.ReadAllText(planPath));
+                if (previous.RootElement.GetProperty("fingerprint").GetString() != digest)
+                    throw new InvalidDataException("Adaptive replay disagrees with its committed wave plan.");
             }
+            else OmegaResearchRun.WriteJson(planPath, new { fingerprint = digest, plan });
+            var pending = new Dictionary<string, int>();
+            var jobs = new List<OmegaPairJob>(count);
+            foreach (int index in selected)
+            {
+                var matchup = matchups[index];
+                var cell = cells[index];
+                int queued = pending.GetValueOrDefault(cell.EvidenceKey);
+                pending[cell.EvidenceKey] = queued + 1;
+                int world = OmegaAdaptiveAllocation.PairSeed(baseSeed, matchup.Candidate.Key,
+                    matchup.Foe.Key, cell.Scores.Count + queued);
+                bool flip = string.CompareOrdinal(matchup.Candidate.Key, matchup.Foe.Key) > 0;
+                jobs.Add(new(flip ? matchup.Foe : matchup.Candidate, flip ? matchup.Candidate : matchup.Foe, world));
+            }
+            int before = games;
+            int invalidBefore = invalidPairs;
+            games += OmegaPairEvaluation.Run(pools, encoder, profiles, model, jobs, simulations, maxDecisions,
+                cache, evidenceRoot, $"adaptive-screen-{baseSeed}-wave-{wave}", ref invalidPairs, cancellation,
+                added => onGamesAdded?.Invoke(before + added));
+            if (invalidPairs != invalidBefore)
+                throw new InvalidDataException("Adaptive wave contains invalid games; paired evidence was retained.");
+            used += jobs.Count;
+            wave++;
+        }
+        OmegaResearchRun.WriteJson(Path.Combine(phaseDirectory, "allocation-summary.json"), new
+        {
+            allocation.Mode, pairBudget = budget, allocatedPairs = used, games, waves = wave,
+            strata = Snapshot().Select(c => new { c.Candidate, c.Group, c.EvidenceKey, samples = c.Scores.Count, c.Weight })
         });
-        invalidPairs += invLocal;
-        return addedGames;
+        return games;
     }
 
     private static List<double> PlayDirectSeries(
         CardPoolRuntime[] workerPools, OmegaEncoder encoder, Dictionary<int, CardSemanticProfile> sharedProfiles,
         IOmegaInferencer inferencer, Candidate a, Candidate b, int pairs, int baseSeed, int simBudget, int maxDecisions,
-        ref int invalidPairs, CancellationToken cancellation)
+        ref int invalidPairs, CancellationToken cancellation, string evidenceRoot)
     {
-        var outArr = new double?[pairs];
-        int inv = 0;
-        var views = workerPools.Select(p => p.ToCardPoolView()).ToArray();
-        Parallel.For(0, Math.Min(pairs, workerPools.Length), new ParallelOptions { CancellationToken = cancellation }, w =>
-        {
-            var rt = workerPools[w];
-            var vw = views[w];
-            for (int i = w; i < pairs; i += workerPools.Length)
-            {
-                cancellation.ThrowIfCancellationRequested();
-                int s = Seeds.Combine(baseSeed, i);
-                var pA = new GumbelSearchPilot(rt, encoder, inferencer, a.Deck, simulationBudget: simBudget, enableExactLethalVerifier: simBudget > 0, sharedProfiles: sharedProfiles);
-                var pB = new GumbelSearchPilot(rt, encoder, inferencer, b.Deck, simulationBudget: simBudget, enableExactLethalVerifier: simBudget > 0, sharedProfiles: sharedProfiles);
-                var (_, w0) = OmegaTrainingPipeline.PlayAndRecordMatch(rt, vw, null, a, b, pA, pB, s, 0, maxDecisions: maxDecisions);
-                var (_, w1) = OmegaTrainingPipeline.PlayAndRecordMatch(rt, vw, null, a, b, pA, pB, s, 1, maxDecisions: maxDecisions);
-                if (w0 is not (0 or 1 or -2) || w1 is not (0 or 1 or -2)) { Interlocked.Increment(ref inv); continue; }
-                outArr[i] = 0.5 * ((w0 == 0 ? 1.0 : w0 == 1 ? 0.0 : 0.5) + (w1 == 0 ? 1.0 : w1 == 1 ? 0.0 : 0.5));
-            }
-        });
-        invalidPairs += inv;
-        return outArr.Where(x => x.HasValue).Select(x => x!.Value).ToList();
+        var results = new double?[pairs];
+        var jobs = Enumerable.Range(0, pairs).Select(i => new OmegaPairJob(a, b, Seeds.Combine(baseSeed, i))).ToArray();
+        var scores = new ConcurrentDictionary<(string A, string B), List<double>>();
+        OmegaPairEvaluation.Run(workerPools, encoder, sharedProfiles, inferencer, jobs, simBudget,
+            maxDecisions, scores, evidenceRoot, "direct-" + baseSeed, ref invalidPairs, cancellation,
+            onBlock: block => results[block.Index] = block.Winners.Average(w => w == 0 ? 1d : w == 1 ? 0d : .5d));
+        return results.Where(x => x.HasValue).Select(x => x.Value).ToList();
     }
 
     private static (double Mean, int Pairs) LookupPairStats(string keyA, string keyB, ConcurrentDictionary<(string A, string B), List<double>> cache)
@@ -1203,13 +1310,13 @@ internal static class OmegaEcologyLab
         AiSettings[] profiles,
         OmegaEncoder encoder,
         CardPoolRuntime pool,
-        Dictionary<int, CardSemanticProfile> sharedProfiles)
+        Dictionary<int, CardSemanticProfile> sharedProfiles, string modelFingerprint, int generation)
     {
         int[][] EncodeDeck(ConstructedDeck d)
-            => d.Cards.Select(x => new[] { encoder.CardIdToIndex[x.cardId], x.count }).ToArray();
+            => d.Cards.OrderBy(x => x.cardId).Select(x => new[] { encoder.CardIdToIndex[x.cardId], x.count }).ToArray();
 
         var records = new List<object>();
-        foreach (var kv in cache)
+        foreach (var kv in cache.OrderBy(p => p.Key.A, StringComparer.Ordinal).ThenBy(p => p.Key.B, StringComparer.Ordinal))
         {
             List<double> snap;
             lock (kv.Value) snap = kv.Value.ToList();
@@ -1268,7 +1375,7 @@ internal static class OmegaEcologyLab
             };
         }).ToArray();
 
-        File.WriteAllText(reqPath, JsonSerializer.Serialize(new { matchupRecords = records, metaElites, clanConfigs }, SearchSettings.JsonOptions));
+        File.WriteAllText(reqPath, JsonSerializer.Serialize(new { matchupRecords = records, metaElites, clanConfigs, modelFingerprint, generation }, SearchSettings.JsonOptions));
     }
 
     private static int[] ApportionMetaPairQuotas(
@@ -1295,7 +1402,7 @@ internal static class OmegaEcologyLab
         CardPoolRuntime[] workerPools, OmegaEncoder encoder, Dictionary<int, CardSemanticProfile> sharedProfiles,
         IOmegaInferencer inferencer, CardPoolRuntime pool, CardPool view,
         Candidate champion, (Candidate Cand, double Weight)[] topFoes, int pairsPerFoe, int simBudget, int maxDecisions,
-        ref int totalGames, ref int invalidPairs, CancellationToken cancellation)
+        ref int totalGames, ref int invalidPairs, CancellationToken cancellation, string evidenceRoot)
     {
         if (topFoes.Length == 0) return Array.Empty<CardAblationEntry>();
         int ablateSeed = 4400000;
@@ -1303,7 +1410,7 @@ internal static class OmegaEcologyLab
         var foeWeights = topFoes.Select(f => Math.Max(1e-4, f.Weight)).ToArray();
         for (int f = 0; f < topFoes.Length; f++)
         {
-            var s = PlayDirectSeries(workerPools, encoder, sharedProfiles, inferencer, champion, topFoes[f].Cand, pairsPerFoe, ablateSeed + f * 97, simBudget, maxDecisions, ref invalidPairs, cancellation);
+            var s = PlayDirectSeries(workerPools, encoder, sharedProfiles, inferencer, champion, topFoes[f].Cand, pairsPerFoe, ablateSeed + f * 97, simBudget, maxDecisions, ref invalidPairs, cancellation, evidenceRoot);
             totalGames += s.Count * 2;
             if (s.Count > 0)
             {
@@ -1377,12 +1484,12 @@ internal static class OmegaEcologyLab
             };
             var modProf = DeckRuleResolver.ResolveAndValidate(modDeck, view);
             if (!modProf.IsValid) continue;
-            var modCand = new Candidate(champion.Ai, modDeck, modProf, "ablate-" + cid);
+            var modCand = new Candidate(champion.Ai, modDeck, modProf, OmegaEvidence.DeckKey(modDeck));
 
             double repWTotal = 0, repWeightedSum = 0;
             for (int f = 0; f < topFoes.Length; f++)
             {
-                var s = PlayDirectSeries(workerPools, encoder, sharedProfiles, inferencer, modCand, topFoes[f].Cand, pairsPerFoe, ablateSeed + f * 97, simBudget, maxDecisions, ref invalidPairs, cancellation);
+                var s = PlayDirectSeries(workerPools, encoder, sharedProfiles, inferencer, modCand, topFoes[f].Cand, pairsPerFoe, ablateSeed + f * 97, simBudget, maxDecisions, ref invalidPairs, cancellation, evidenceRoot);
                 totalGames += s.Count * 2;
                 if (s.Count > 0)
                 {
@@ -1462,7 +1569,7 @@ internal static class OmegaEcologyLab
                 Snap(prompt.PlayerId, choiceTurn, "Choice", evalOwnerOverride: turnOwner);
                 continue;
             }
-            var acts = Arena.SmartLegalActions(runner);
+            var acts = Arena.SmartLegalActions(runner, capForFixedPolicy: false);
             if (acts.Count == 0) break;
             int p = runner.ActivePlayer;
             int turnBefore = state.PlayerTurnNumber(p);

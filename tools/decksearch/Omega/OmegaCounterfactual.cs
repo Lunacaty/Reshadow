@@ -11,35 +11,35 @@ internal static class OmegaCounterfactual
         int games, int baseSeed, string path, HashSet<int> maskedCards)
     {
         var views = pools.Select(p => p.ToCardPoolView()).ToArray();
-        var episodes = new (int Seed, List<TrajectoryStepRecord> Rows)[games];
+        var shards = OmegaTrainingPipeline.CaptureShards(path, encoder, decks, "public-transition", games, baseSeed, maskedCards);
+        int recorded = 0;
         Parallel.For(0, pools.Length, w =>
         {
             for (int i = w; i < games; i += pools.Length)
             {
                 int seed = Seeds.Combine(baseSeed, i);
+                int restored = shards.Restore(i, seed);
+                if (restored > 0) { System.Threading.Interlocked.Add(ref recorded, restored); continue; }
                 var ours = decks[i % decks.Count];
                 var foe = decks[(i + 1 + i / decks.Count) % decks.Count];
                 var rows = new List<TrajectoryStepRecord>();
                 int decisions = 0;
                 var (_, winner) = OmegaTrainingPipeline.PlayAndRecordMatch(pools[w], views[w], encoder, ours, foe,
                     new LegacyPilotAdapter(new Pilot(ours.Ai, 77)), new LegacyPilotAdapter(new Pilot(foe.Ai, 77)),
-                    seed, i & 1, maskedZeroShotCardIds: maskedCards,
+                    seed, i & 1, externalSink: rows, maskedZeroShotCardIds: maskedCards,
                     onDecision: (runner, actions, owner, tracker) =>
                     {
                         if (rows.Count >= 32 || actions.Count < 2 || ++decisions % 3 != 0) return;
                         var obs = encoder.EncodeMainPhase(runner, actions, owner, tracker, maskedCards);
                         rows.AddRange(Explore(runner, actions, obs, owner, Seeds.Combine(seed, decisions), encoder.NumCards));
                     });
-                if (winner is 0 or 1 or -2) episodes[i] = (seed, rows);
+                if (winner is 0 or 1 or -2 && rows.Count > 0 && shards.Commit(i, seed, rows, -2))
+                    System.Threading.Interlocked.Add(ref recorded, rows.Count);
             }
         });
-        using var writer = new BinaryWriter(File.Create(path));
-        foreach (var (seed, rows) in episodes)
-            if (rows is { Count: > 0 })
-                TrajectorySerializer.AppendMatchSteps(writer, rows, -2, encoder.NumCards, episodeId: seed);
-        int count = episodes.Sum(e => e.Rows?.Count ?? 0);
-        if (count == 0) throw new InvalidOperationException("No paired public transitions were generated.");
-        return count;
+        if (recorded == 0) throw new InvalidOperationException("No paired public transitions were generated.");
+        shards.Assemble(games, baseSeed);
+        return recorded;
     }
 
     private static TrajectoryStepRecord[] Explore(MatchRunner source, IReadOnlyList<PlayerAction> actions,
@@ -55,7 +55,7 @@ internal static class OmegaCounterfactual
             var clone = source.State.CloneDeterminized(viewer, seed, Array.Empty<(CardDef, double)>());
             var runner = MatchRunner.AttachPlaying(clone, source);
             var key = ActionKey.From(actions[index]);
-            var action = Arena.SmartLegalActions(runner).FirstOrDefault(x => ActionKey.From(x) == key);
+            var action = Arena.SmartLegalActions(runner, capForFixedPolicy: false).FirstOrDefault(x => ActionKey.From(x) == key);
             if (action == null || !runner.Execute(action) || runner.IsWaitingForInput || runner.Vm.Status == VmStatus.Faulted)
                 return [];
             var after = PublicState(clone, viewer);

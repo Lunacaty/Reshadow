@@ -922,7 +922,7 @@ public static class AstCanonicalPrinter
                 var remW = ExtractInlineTargetModifiers(f.Where, true, out var nKind, out _);
                 string kindTag = nKind.HasValue ? "<" + nKind.Value + ">" : "";
                 string tail = (remW != null && remW is not ConstBoolExpr) ? " where " + PrintB(remW) : "";
-                return verb + " " + PrintN(sp.Count) + kindTag + offer + toZone + ownerSuffix + slotSuffix + tail;
+                return verb + " " + PrintN(sp.Count) + kindTag + offer + toZone + ownerSuffix + tail + slotSuffix;
             }
 
             return verb + " " + PrintN(sp.Count) + " from "
@@ -962,6 +962,9 @@ public static class AstCanonicalPrinter
         if (ctr.Op == CounterOp.SpendNecromancy) return "spend_necromancy " + PrintN(ctr.Delta);
         if (ctr.Op == CounterOp.SpendPlayPoints) return "pay_pp " + PrintN(ctr.Delta);
         if (ctr.Op == CounterOp.SpendEvolutionPoints) return "pay_ep " + PrintN(ctr.Delta);
+        // 土之秘术是「消耗蓄积」，Delta 记的是消耗量（正数）。不单独成词就会落进下面的
+        // "counter earth_sigil by N"，把消耗印成 +N，再解析回来直接变成加蓄积。
+        if (ctr.Op == CounterOp.SpendEarthRite) return "spend_earth_sigil " + PrintN(ctr.Delta);
         string name = ctr.Counter.Name ?? "";
         string opWord = ctr.Op switch
         {
@@ -1008,7 +1011,7 @@ public static class AstCanonicalPrinter
                     case "max_pp": return "gain_max_pp " + mag;
                     case "ep": return "recover_ep " + mag;
                     case "sep": return "recover_sep " + mag;
-                    case "earth_sigil": return "gain_earth_sigil " + mag;
+                    case "earth_sigil": return neg ? "spend_earth_sigil " + mag : "gain_earth_sigil " + mag;
                     // 必须区分正负：早先这里无条件输出 gain_clues，
                     // 于是「消耗 1 个线索」(Delta=-1) 被打印成 gain_clues 1，
                     // 卡面显示反了，而且再解析回去就真的变成加 1。

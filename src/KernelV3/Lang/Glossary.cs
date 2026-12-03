@@ -97,21 +97,18 @@ public sealed class Glossary
         }
     }
 
+    /// <summary>
+    /// 术语表位置唯一：&lt;内容根&gt;/assets/kernel/glossary.json。
+    /// 不做任何向上级目录搜索。
+    /// </summary>
     private static string Resolve(string startDir = null)
     {
-        var dir = startDir ?? AppContext.BaseDirectory;
-        for (int i = 0; i < 12 && !string.IsNullOrEmpty(dir); i++)
+        try
         {
-            foreach (var rel in new[] { Path.Combine("assets", "kernel", "glossary.json"),
-                                        Path.Combine("game", "assets", "kernel", "glossary.json") })
-            {
-                var p = Path.Combine(dir, rel);
-                if (File.Exists(p)) return p;
-            }
-            var parent = Path.GetDirectoryName(dir);
-            if (parent == dir) break;
-            dir = parent;
+            var root = ShadowverseFan.Ui.ContentPaths.Root;
+            var p = Path.Combine(root, "assets", "kernel", "glossary.json");
+            return File.Exists(p) ? p : null;
         }
-        return null;
+        catch { return null; }
     }
 }

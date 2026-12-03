@@ -11,6 +11,70 @@ internal static class Program
             if (args.Length > 0 && args[0] == "--web") return Dashboard.Start(args[1..]);
             if (args is ["--omega-contract-test"])
                 return Omega.OmegaContractChecks.Run();
+            if (args is ["--omega-verify-replay", var actionReplay])
+                return Omega.OmegaReplayTrace.Run(actionReplay);
+            if (args is ["--omega-challenge-study", var challengeCfg])
+            {
+                string root = Stage1SelfTest.FindGameRoot();
+                var pool = Omega.OmegaTrainingPipeline.CreateStandardSubsetSettings(root).LoadPool(root);
+                return Omega.OmegaChallengeStudy.RunFromConfigFile(pool, challengeCfg);
+            }
+            if (args is ["--omega-route-study", var routeCfg])
+            {
+                string root = Stage1SelfTest.FindGameRoot();
+                var pool = Omega.OmegaTrainingPipeline.CreateStandardSubsetSettings(root).LoadPool(root);
+                return Omega.OmegaRouteAnalysis.RunFromRequestFile(pool, routeCfg);
+            }
+            if (args.Length >= 8 && args[0] == "--omega-collect-gumbel")
+            {
+                string root = Stage1SelfTest.FindGameRoot();
+                int workers = args.Length >= 9 ? int.Parse(args[8]) : 16;
+                string ancCkpt = args.Length >= 10 && args[9] != "none" ? args[9] : null;
+                string ancRnet = args.Length >= 11 && args[10] != "none" ? args[10] : null;
+                return Omega.OmegaTrainingPipeline.CollectGumbelDistillStandalone(
+                    root, args[1], args[2], args[3], args[4], args[5], int.Parse(args[6]), int.Parse(args[7]), workers, ancCkpt, ancRnet);
+            }
+            if (args.Length >= 5 && args[0] == "--omega-collect-onpolicy")
+            {
+                string root = Stage1SelfTest.FindGameRoot();
+                var pool = Omega.OmegaTrainingPipeline.CreateStandardSubsetSettings(root).LoadPool(root);
+                float temp = args.Length >= 6 ? float.Parse(args[5], System.Globalization.CultureInfo.InvariantCulture) : 1.0f;
+                int sims = args.Length >= 7 ? int.Parse(args[6]) : 0;
+                int workers = args.Length >= 8 ? int.Parse(args[7]) : 0;
+                string oppRnet = args.Length >= 9 ? args[8] : null;
+                float closeFrac = args.Length >= 10 ? float.Parse(args[9], System.Globalization.CultureInfo.InvariantCulture) : 0.35f;
+                string rostersPath = args.Length >= 11 ? args[10] : null;
+                return Omega.OnPolicyTrajectorySerializer.CollectRealSelfPlay(
+                    pool, args[1], args[2], int.Parse(args[3]), int.Parse(args[4]), temp, sims, workers, oppRnet, closeFrac, rostersPath);
+            }
+            if (args.Length >= 3 && args[0] == "--omega-loss-diagnosis")
+            {
+                string root = Stage1SelfTest.FindGameRoot();
+                var pool = Omega.OmegaTrainingPipeline.CreateStandardSubsetSettings(root).LoadPool(root);
+                int games = args.Length >= 4 ? int.Parse(args[3]) : 24;
+                int seed = args.Length >= 5 ? int.Parse(args[4]) : 20261203;
+                int sims = args.Length >= 6 ? int.Parse(args[5]) : 8;
+                return Omega.OmegaLossDiagnosis.Run(pool, args[1], args[2], games, seed, sims);
+            }
+            if (args is ["--omega-matrix-work", var matrixWeights, var matrixOutput, var matrixGames, var matrixWorkers, var matrixSeed])
+                return Omega.OmegaMatrixWork.Run(matrixWeights, matrixOutput, int.Parse(matrixGames), int.Parse(matrixWorkers), int.Parse(matrixSeed));
+            if (args is ["--omega-collect-selfplay", var sourceRun, var currentModel, var anchorModel,
+                var workOutput, var workGames, var firstEpisode, var workWorkers, var workSeed])
+                return Omega.OmegaSelfPlayWork.Run(sourceRun, currentModel, anchorModel, workOutput,
+                    int.Parse(workGames), int.Parse(firstEpisode), int.Parse(workWorkers), int.Parse(workSeed));
+            if (args is ["--omega-resource-study", var resourceWorlds, var resourceWorkers, var resourceSeed])
+                return Omega.OmegaResourceStudy.Run(int.Parse(resourceWorlds), int.Parse(resourceWorkers), int.Parse(resourceSeed));
+            if (args is ["--omega-collect-drills", var drillCount, var drillWorkers])
+                return Omega.OmegaTrainingPipeline.CollectDrillFixture(int.Parse(drillCount), int.Parse(drillWorkers));
+            if (args is ["--omega-prepare-study", var studyDirectory, var studyBlocks, var studyWorkers, var studySeed])
+                return Omega.OmegaStudyPlan.Prepare(studyDirectory, int.Parse(studyBlocks), int.Parse(studyWorkers), int.Parse(studySeed));
+            if (args is ["--omega-allocation-study", var allocationWeights, var allocationPairs, var allocationWorkers, var allocationSeed])
+                return Omega.OmegaAllocationStudy.Run(allocationWeights, int.Parse(allocationPairs), int.Parse(allocationWorkers), int.Parse(allocationSeed));
+            if (args is ["--omega-audit-report", var auditReport])
+                return Omega.OmegaEvaluationProtocol.AuditReport(auditReport);
+            if (args is ["--omega-collect-replay", var replayGames, var replayWorkers, var replaySeed])
+                return Omega.OmegaTrainingPipeline.CollectReplayFixture(
+                    int.Parse(replayGames), int.Parse(replayWorkers), int.Parse(replaySeed));
             if (args is ["--omega-promote", var candidateManifest, var evaluationReport])
                 return Omega.OmegaModelRegistry.Promote(candidateManifest, evaluationReport);
             if (args.Length is >= 1 and <= 7 && args[0] == "--omega-baseline")
@@ -33,28 +97,40 @@ internal static class Program
                 TacticalBenchmarkSuite.RunAndRequireAll(verbose: true);
                 return 0;
             }
-            if (args is ["--puzzle-omega"])
+            if (args.Length >= 1 && args[0] == "--puzzle-omega")
             {
                 string gameRoot = Stage1SelfTest.FindGameRoot();
                 var pool = Omega.OmegaTrainingPipeline.CreateStandardSubsetSettings(gameRoot).LoadPool(gameRoot);
                 var enc = new Omega.OmegaEncoder(pool);
-                // 走统一入口而不是直接 new NativeSimdInferencer(旧路径)：
-                // 该入口会先校验 RNET 魔数/维度契约/卡序，必要时从 .pt 重新导出适配权重。
-                // 直接读旧 .rnet 会在格式升级后抛异常，或在维度变更时静默读错权重。
-                var (checkpoint, weightsPath) = Omega.OmegaModelRegistry.Resolve(gameRoot);
                 string workDir = Path.Combine(gameRoot, ".omega-work");
                 Directory.CreateDirectory(workDir);
                 string astBank = Path.Combine(workDir, "sv2_01_ast_bank.json");
                 enc.SaveAstBankJson(astBank);
-                using var inf = Omega.ManagedCudaInferencer.CreateBestAvailable(
-                    Directory.GetParent(gameRoot)!.FullName, astBank,
-                    checkpoint, weightsPath,
-                    enc.NumCards, preferCuda: true, encoder: enc);
-                var res = TacticalBenchmarkSuite.EvaluateAll(pool,
-                    (rt, d) => new Omega.GumbelSearchPilot(rt, enc, inf, d, simulationBudget: 16, enableExactLethalVerifier: true),
-                    verbose: true);
-                Console.WriteLine($"[Omega Puzzle Result] {res.Count(x => x.Passed)}/{res.Count}");
-                return res.All(x => x.Passed) ? 0 : 1;
+                Omega.IOmegaInferencer inf;
+                if (args.Length >= 2 && File.Exists(args[1]))
+                {
+                    inf = new Omega.NativeSimdInferencer(args[1]);
+                }
+                else
+                {
+                    var (checkpoint, weightsPath) = Omega.OmegaModelRegistry.Resolve(gameRoot);
+                    inf = Omega.ManagedCudaInferencer.CreateBestAvailable(
+                        Directory.GetParent(gameRoot)!.FullName, astBank,
+                        checkpoint, weightsPath,
+                        enc.NumCards, preferCuda: true, encoder: enc);
+                }
+                using (inf)
+                {
+                    var res = TacticalBenchmarkSuite.EvaluateAll(pool,
+                        (rt, d) => new Omega.GumbelSearchPilot(rt, enc, inf, d, simulationBudget: 16, enableExactLethalVerifier: true),
+                        verbose: true);
+                    Console.WriteLine($"[Omega Puzzle Result] {res.Count(x => x.Passed)}/{res.Count}");
+                    var review = TacticalBenchmarkSuite.Review(res, Omega.OmegaResearchRun.HashFile(astBank));
+                    Omega.OmegaResearchRun.WriteJson(Path.Combine(workDir, "tactical-review.json"), review);
+                    var gate = Omega.OmegaEvaluationProtocol.TacticsGate(review);
+                    Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(gate, SearchSettings.JsonOptions));
+                    return gate.Passed ? 0 : 1;
+                }
             }
             if (args.Length == 2 && args[0] == "--rnet-load-probe") return RnetLoadProbe.Run(args[1]);
             if (args is ["--stage3-test"])
@@ -173,7 +249,7 @@ internal static class Program
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine(ex.Message);
+            Console.Error.WriteLine(Environment.GetEnvironmentVariable("OMEGA_DEBUG_STACKS") == "1" ? ex.ToString() : ex.Message);
             return 2;
         }
     }

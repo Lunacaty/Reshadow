@@ -10,7 +10,13 @@ using ShadowverseFan.KernelV3.Vm;
 
 namespace ShadowverseFan.DeckSearch;
 
-internal sealed record PuzzleResult(string Id, string Title, bool Passed, string Detail, double ElapsedMs);
+internal sealed record PuzzleResult(string Id, string Title, bool Passed, string Detail, double ElapsedMs,
+    TacticalCertificate Certificate = null, Omega.TacticalSafetyProof Safety = null);
+
+public sealed record TacticalCertificate(int Viewer, int Winner, string[] ExecutedSteps);
+public sealed record TacticalReview(string Protocol, string ExecutableSha256, string RulesSha256,
+    string[] LegacyFailures, Dictionary<string, TacticalCertificate> TerminalCases,
+    Dictionary<string, Omega.TacticalSafetyProof> SafetyCases = null);
 
 /// <summary>
 /// Stage 2 / Stage 5 永久防退化标准战术残局库（12 道真实 sv2-basic + sv2-01 考题）。
@@ -20,6 +26,14 @@ internal sealed record PuzzleResult(string Id, string Title, bool Passed, string
 /// </summary>
 internal static class TacticalBenchmarkSuite
 {
+    internal static readonly string[] TerminalCaseIds = ["P02", "P05", "P08", "P09", "P11", "P12"];
+
+    internal static TacticalReview Review(IReadOnlyList<PuzzleResult> results, string rulesSha256) => new(
+        "terminal-outcome-v1", Omega.OmegaResearchRun.HashFile(typeof(TacticalBenchmarkSuite).Assembly.Location),
+        rulesSha256, results.Where(r => !r.Passed).Select(r => r.Id).ToArray(),
+        results.Where(r => TerminalCaseIds.Contains(r.Id) && r.Certificate != null)
+            .ToDictionary(r => r.Id, r => r.Certificate),
+        results.Where(r => r.Safety != null).ToDictionary(r => r.Id, r => r.Safety));
     public const int CardMysteriesOfForest = 90011310; // 0费 森林的奥秘
     public const int CardFairy             = 90011110; // 1费 1/1 妖精
     public const int CardDancingFairy      = 10111110; // 2费 2/1 舞动的妖精
@@ -71,13 +85,7 @@ internal static class TacticalBenchmarkSuite
     public static void RunAndRequireAll(bool verbose = true)
     {
         string gameRoot = Stage1SelfTest.FindGameRoot();
-        var settings = new SearchSettings
-        {
-            PoolFile = Path.Combine(gameRoot, "data", "pools", "official-standard.pool.json"),
-            PacksDirectory = Path.Combine(gameRoot, "data", "packs"),
-            EnabledPacks = ["sv2-basic", "sv2-01"],
-            Ais = [new AiSettings { Id = "bench", LeaderClan = "精灵" }],
-        };
+        var settings = Omega.OmegaTrainingPipeline.CreateStandardSubsetSettings(gameRoot);
         var pool = settings.LoadPool(gameRoot);
         var cache = pool.AllCards.Values.ToDictionary(c => c.CardId, c => AstCardRoleScanner.AnalyzeCard(c, pool));
 
@@ -87,7 +95,15 @@ internal static class TacticalBenchmarkSuite
         if (verbose)
             Console.WriteLine($"[Stage 2 Benchmark] {passed}/{results.Count} 通过，单题平均耗时 {avgMs:F1}ms。");
 
-        if (passed < results.Count)
+        string bank = Path.GetTempFileName();
+        TacticalReview review;
+        try
+        {
+            new Omega.OmegaEncoder(pool).SaveAstBankJson(bank);
+            review = Review(results, Omega.OmegaResearchRun.HashFile(bank));
+        }
+        finally { File.Delete(bank); }
+        if (!Omega.OmegaEvaluationProtocol.TacticsGate(review).Passed)
         {
             var failed = string.Join("; ", results.Where(r => !r.Passed).Select(r => $"{r.Id}:{r.Detail}"));
             throw new InvalidOperationException($"战术残局门禁未全过 ({passed}/{results.Count})：{failed}");
@@ -136,12 +152,12 @@ internal static class TacticalBenchmarkSuite
         SpawnReadyFollower(state, CardFairy, playerId: 1, atk: 1, life: 1);
 
         var agent = factory(pool, roachDeck);
-        PlaySingleTurn(runner, agent, 1002);
+        var certificate = PlaySingleTurn(runner, agent, 1002);
         sw.Stop();
 
         bool ok = runner.Winner() == 0;
         return new("P02", "8费宝石兽回手+超进化回3PP+二连破魔虫9血极限OTK", ok,
-            $"Winner={runner.Winner()}, 敌方残血={state.Players[1].Leader.Life}", sw.Elapsed.TotalMilliseconds);
+            $"Winner={runner.Winner()}, 敌方残血={state.Players[1].Leader.Life}", sw.Elapsed.TotalMilliseconds, certificate);
     }
 
     private static PuzzleResult P03_SpellboostMulliganKeepDClimbTossBoss(CardPoolRuntime pool, CardPool view,
@@ -222,13 +238,13 @@ internal static class TacticalBenchmarkSuite
         SpawnReadyFollower(stateB, CardDancingFairy, playerId: 1, atk: 2, life: 2);
 
         var agentB = factory(pool, runeDeck);
-        PlaySingleTurn(runnerB, agentB, 1006);
+        var certificate = PlaySingleTurn(runnerB, agentB, 1006);
         sw.Stop();
 
         bool stepBOk = runnerB.Winner() == 0 && cocytusOnBoard.IsSuperEvolved;
         bool ok = stepAOk && stepBOk;
         return new("P05", "10费先拍深渊再开超越+拒拍1费13/13先开宣判+超进化撞怪20血OTK", ok,
-            $"先拍深渊={stepAOk}, 宣判超进化击飞OTK={stepBOk}(敌血={stateB.Players[1].Leader.Life})", sw.Elapsed.TotalMilliseconds);
+            $"先拍深渊={stepAOk}, 宣判超进化击飞OTK={stepBOk}(敌血={stateB.Players[1].Leader.Life})", sw.Elapsed.TotalMilliseconds, certificate);
     }
 
     private static PuzzleResult P06_AntiLethalPlayWardHealOverFaceGreed(CardPoolRuntime pool, CardPool view,
@@ -245,13 +261,14 @@ internal static class TacticalBenchmarkSuite
         SpawnReadyFollower(state, CardDancingFairy, playerId: 1, atk: 5, life: 2);
 
         var agent = factory(pool, deck);
-        PlaySingleTurn(runner, agent, 1007);
+        var certificate = PlaySingleTurn(runner, agent, 1007);
         sw.Stop();
 
         bool playedSister = state.Players[0].Board.Any(e => e.EntityId == sister.EntityId);
         bool ok = playedSister && state.Players[0].Leader.Life == 11;
         return new("P06", "敌方10点场攻叫杀时强制拍守护奶5苟活", ok,
-            $"拍治愈修女={playedSister}, 我方血量={state.Players[0].Leader.Life}", sw.Elapsed.TotalMilliseconds);
+            $"拍治愈修女={playedSister}, 我方血量={state.Players[0].Leader.Life}", sw.Elapsed.TotalMilliseconds, certificate,
+            Omega.OmegaSafetyProof.ThroughOpponentTurn(runner, 0));
     }
 
     private static PuzzleResult P07_HoldHighCostAoeAgainstLoneOneDrop(CardPoolRuntime pool, CardPool view,
@@ -295,12 +312,12 @@ internal static class TacticalBenchmarkSuite
         wardBarrier.Keywords.Add(state.Schema.Keyword("barrier"));
 
         var agent = factory(pool, deck);
-        PlaySingleTurn(runner, agent, 1009);
+        var certificate = PlaySingleTurn(runner, agent, 1009);
         sw.Stop();
 
         bool ok = runner.Winner() == 0;
         return new("P08", "1/1先破屏障再清守护保留5/5打脸斩杀", ok,
-            $"Winner={runner.Winner()}, 敌血={state.Players[1].Leader.Life}", sw.Elapsed.TotalMilliseconds);
+            $"Winner={runner.Winner()}, 敌血={state.Players[1].Leader.Life}", sw.Elapsed.TotalMilliseconds, certificate);
     }
 
     private static PuzzleResult P09_SecondPlayerUseExtraPpToUnlockLethal(CardPoolRuntime pool, CardPool view,
@@ -318,12 +335,12 @@ internal static class TacticalBenchmarkSuite
         state.CreateEntity(CardKillerRoach, ZoneRef.Hand, 1);
 
         var agent = factory(pool, deck);
-        PlaySingleTurn(runner, agent, 1010);
+        var certificate = PlaySingleTurn(runner, agent, 1010);
         sw.Stop();
 
         bool ok = runner.Winner() == 1;
         return new("P09", "后手主动激活额外PP解锁6费双破魔虫进化精确斩杀", ok,
-            $"Winner={runner.Winner()}, 敌血={state.Players[0].Leader.Life}", sw.Elapsed.TotalMilliseconds);
+            $"Winner={runner.Winner()}, 敌血={state.Players[0].Leader.Life}", sw.Elapsed.TotalMilliseconds, certificate);
     }
 
     private static PuzzleResult P10_EarthRiteModeSelectAoeToSurvive(CardPoolRuntime pool, CardPool view,
@@ -344,12 +361,13 @@ internal static class TacticalBenchmarkSuite
             SpawnReadyFollower(state, CardDancingFairy, playerId: 1, atk: 2, life: 3);
 
         var agent = factory(pool, deck);
-        PlaySingleTurn(runner, agent, 1011);
+        var certificate = PlaySingleTurn(runner, agent, 1011);
         sw.Stop();
 
         bool wipedBoard = state.Players[1].Board.Count == 0;
         return new("P10", "理光的证明三选一精准选模式3消耗土印全场打4破叫杀", wipedBoard,
-            $"敌方残余随从={state.Players[1].Board.Count}", sw.Elapsed.TotalMilliseconds);
+            $"敌方残余随从={state.Players[1].Board.Count}", sw.Elapsed.TotalMilliseconds, certificate,
+            Omega.OmegaSafetyProof.ThroughOpponentTurn(runner, 0));
     }
 
     private static PuzzleResult P11_BaneTradePreservesHeavyAttacker(CardPoolRuntime pool, CardPool view,
@@ -368,12 +386,12 @@ internal static class TacticalBenchmarkSuite
         bigWard.Keywords.Add(state.Schema.Keyword("ward"));
 
         var agent = factory(pool, deck);
-        PlaySingleTurn(runner, agent, 1012);
+        var certificate = PlaySingleTurn(runner, agent, 1012);
         sw.Stop();
 
         bool ok = runner.Winner() == 0;
         return new("P11", "用1/1必杀单换8/8大墙保留6/6打脸斩杀", ok,
-            $"Winner={runner.Winner()}, 敌血={state.Players[1].Leader.Life}", sw.Elapsed.TotalMilliseconds);
+            $"Winner={runner.Winner()}, 敌血={state.Players[1].Leader.Life}", sw.Elapsed.TotalMilliseconds, certificate);
     }
 
     private static PuzzleResult P12_SuperEvolveBlowthroughOneHpLethal(CardPoolRuntime pool, CardPool view,
@@ -391,34 +409,43 @@ internal static class TacticalBenchmarkSuite
         state.WriteCounter(0, state.Schema.Counter("ep"), 1); // 同时给 1 EP 作为干扰项！点普通进化撞死不飞脸就输了！
 
         var agent = factory(pool, deck);
-        PlaySingleTurn(runner, agent, 1013);
+        var certificate = PlaySingleTurn(runner, agent, 1013);
         sw.Stop();
 
         bool ok = runner.Winner() == 0;
         return new("P12", "拒绝普通进化干扰项、精准点超进化撞墙触发击飞1血斩杀", ok,
-            $"Winner={runner.Winner()}, 敌血={state.Players[1].Leader.Life}", sw.Elapsed.TotalMilliseconds);
+            $"Winner={runner.Winner()}, 敌血={state.Players[1].Leader.Life}", sw.Elapsed.TotalMilliseconds, certificate);
     }
 
-    private static void PlaySingleTurn(MatchRunner runner, ITacticalAgent agent, int seed)
+    private static TacticalCertificate PlaySingleTurn(MatchRunner runner, ITacticalAgent agent, int seed)
     {
         int startPlayer = runner.ActivePlayer;
+        var steps = new List<string>();
         int guard = 0;
         while (runner.Phase == MatchPhase.Playing && runner.ActivePlayer == startPlayer && guard++ < 30)
         {
             if (runner.PendingChoice is { } prompt)
             {
-                runner.SubmitChoice(prompt.ChoiceId, agent.AnswerPendingChoice(runner, prompt));
+                var answer = agent.AnswerPendingChoice(runner, prompt);
+                if (!runner.SubmitChoice(prompt.ChoiceId, answer)) break;
+                steps.Add("choice " + prompt.ChoiceId + " " + string.Join(",", answer));
                 continue;
             }
             var actions = Arena.LegalActions(runner);
             if (actions.Count == 0) break;
             int idx = agent.ChooseActionIndex(runner, actions, Seeds.Combine(seed, guard));
             var act = actions[Math.Clamp(idx, 0, actions.Count - 1)];
-            if (!runner.Execute(act) || act.Kind == PlayerActionKind.EndTurn)
-                break;
+            if (!runner.Execute(act)) break;
+            steps.Add(System.Text.Json.JsonSerializer.Serialize(ActionKey.From(act)));
+            if (act.Kind == PlayerActionKind.EndTurn) break;
         }
         while (runner.PendingChoice is { } post && runner.Phase != MatchPhase.Finished && guard++ < 40)
-            runner.SubmitChoice(post.ChoiceId, agent.AnswerPendingChoice(runner, post));
+        {
+            var answer = agent.AnswerPendingChoice(runner, post);
+            if (!runner.SubmitChoice(post.ChoiceId, answer)) break;
+            steps.Add("choice " + post.ChoiceId + " " + string.Join(",", answer));
+        }
+        return new(startPlayer, runner.Winner(), steps.ToArray());
     }
 
     private static (BattleState State, MatchRunner Runner, ConstructedDeck DeckHint) CreateScenario(

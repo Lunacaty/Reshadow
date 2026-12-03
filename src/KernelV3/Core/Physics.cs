@@ -180,6 +180,10 @@ public enum CoreEvent
     OnAfterAttack,
     /// <summary>卡牌因【瞬念召唤】（Invoke）从牌库进入战场时触发。</summary>
     OnInvoke,
+    /// <summary>公开的整副牌库替换；CounterName 是规则内的具名牌库，Amount 是张数。</summary>
+    OnDeckReplaced,
+    /// <summary>公开洗牌事件，仅携带所属玩家与区域，不携带牌序。</summary>
+    OnDeckShuffled,
 }
 
 /// <summary>触发者在哪个区域监听。</summary>

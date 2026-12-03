@@ -165,7 +165,7 @@ public static class CardPackLoader
             Name = Str(root, "name"),
             Author = Str(root, "author"),
             Version = Str(root, "version") is { Length: > 0 } v ? v : "1.0.0",
-            NativePoolId = Str(root, "native_pool_id") is { Length: > 0 } np ? np : "standard",
+            NativePoolId = Str(root, "native_pool_id") is { Length: > 0 } np ? np : "二代",
             Dependencies = ParseStringList(root, "dependencies"),
             Traits = traits,
             Clans = clans,
@@ -177,33 +177,58 @@ public static class CardPackLoader
         };
     }
 
-    /// <summary>扫描 packs 根目录，加载全部卡包（按目录名排序保证可复现）。</summary>
-    public static List<CardPackDef> LoadAll(string packsRoot)
+    /// <summary>
+    /// 扫描数据根，加载全部卡包（按目录名排序保证可复现）。
+    ///
+    /// 唯一支持的布局：data/&lt;卡池&gt;/&lt;卡包&gt;/pack.json
+    /// 卡图在同级 cards/ 目录下。不扫描 data 根下的散包，也不向上搜索。
+    /// </summary>
+    public static List<CardPackDef> LoadAll(string dataRoot)
     {
         var result = new List<CardPackDef>();
-        if (!Directory.Exists(packsRoot)) return result;
-        foreach (var dir in Directory.GetDirectories(packsRoot).OrderBy(x => x, StringComparer.Ordinal))
+        if (!Directory.Exists(dataRoot)) return result;
+        foreach (var poolDir in Directory.GetDirectories(dataRoot).OrderBy(x => x, StringComparer.Ordinal))
         {
-            var file = Path.Combine(dir, "pack.json");
-            if (File.Exists(file)) result.Add(LoadFromFile(file));
+            foreach (var packDir in Directory.GetDirectories(poolDir).OrderBy(x => x, StringComparer.Ordinal))
+            {
+                var file = Path.Combine(packDir, "pack.json");
+                if (File.Exists(file)) result.Add(LoadFromFile(file));
+            }
         }
         return result;
     }
 
-    /// <summary>找 packs 根目录（从起始目录向上找）。</summary>
-    public static string ResolvePacksRoot(string startDir = null)
+    /// <summary>
+    /// 找数据根（data/，其下每个子目录是一个卡池）。
+    ///
+    /// 发布包（exe 旁有 .packaged 标记）只认自己的 data/，**绝不向上搜索**。
+    /// 开发期同样只认 exe/程序集所在目录的 data/ —— 没有任何逐级上溯的兜底，
+    /// 所以「删掉 data 之后仍然有卡包」这种情况不可能再发生。
+    /// </summary>
+    public static string ResolveDataRoot(string startDir = null)
     {
-        var dir = startDir ?? AppContext.BaseDirectory;
-        for (int i = 0; i < 10 && !string.IsNullOrEmpty(dir); i++)
+        if (!string.IsNullOrEmpty(startDir))
         {
-            var p = Path.Combine(dir, "data", "packs");
-            if (Directory.Exists(p)) return p;
-            var parent = Path.GetDirectoryName(dir);
-            if (parent == dir) break;
-            dir = parent;
+            var own0 = Path.Combine(startDir, "data");
+            return Directory.Exists(own0) ? own0 : null;
         }
-        return null;
+
+        // 与 Ui.ContentPaths 共用同一套「内容根」判定（进程目录 → 程序集目录 → CWD），
+        // 三者皆是明确位置，不含逐级上溯。门禁工程从 bin/ 启动时靠 CWD 命中仓库根。
+        var root = ShadowverseFan.Ui.ContentPaths.Root;
+        if (!string.IsNullOrEmpty(root))
+        {
+            var own = Path.Combine(root, "data");
+            if (Directory.Exists(own)) return own;
+        }
+
+        var baseDir = AppContext.BaseDirectory;
+        var own2 = Path.Combine(baseDir ?? "", "data");
+        return Directory.Exists(own2) ? own2 : null;
     }
+
+    /// <summary>旧名保留：语义已改为返回 data 根。</summary>
+    public static string ResolvePacksRoot(string startDir = null) => ResolveDataRoot(startDir);
 
     // ---- 小工具 ----
 

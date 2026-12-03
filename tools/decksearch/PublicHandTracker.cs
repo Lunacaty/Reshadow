@@ -5,6 +5,7 @@ using ShadowverseFan.KernelV3.Ast;
 using ShadowverseFan.KernelV3.Battle;
 using ShadowverseFan.KernelV3.Core;
 using ShadowverseFan.KernelV3.Vm;
+using ShadowverseFan.DeckSearch.Omega;
 
 namespace ShadowverseFan.DeckSearch;
 
@@ -28,7 +29,8 @@ internal sealed record PublicSlotView(
     HandSlotOrigin Origin,
     int SpellboostCountReceived,
     int FuseCountOnSlot,
-    int? KnownCardId);
+    int? KnownCardId,
+    bool IsCurrentlyRevealed = false);
 
 /// <summary>
 /// 严格遵守战争迷雾的对手公开手牌槽位与历史追踪器。
@@ -54,6 +56,7 @@ internal sealed class PublicHandTracker(int viewerPlayerId)
     private readonly Dictionary<(int EntityId, int EntrySerial), SlotRecord> _slots = new();
     private readonly Dictionary<int, int> _observedFoeCardCounts = new();
     private readonly HashSet<int> _observedFoeEntityIds = new();
+    private readonly Dictionary<int, int> _publicEntityCards = [];
     private readonly List<int> _unspentPpHistory = new();
     private readonly Queue<int> _pendingPublicHandSpawns = new();
     private readonly HashSet<(int EntityId, int EntrySerial)> _deckDrawnKeys = new();
@@ -62,6 +65,75 @@ internal sealed class PublicHandTracker(int viewerPlayerId)
     private int _processedEventIdx;
     private int _recordedFoeTurns;
     private bool _mulliganRecorded;
+    private bool _rosterHistorySupported = true;
+    private readonly Dictionary<int, int> _originalReveals = new();
+    private readonly HashSet<int> _revealedOriginalEntities = new();
+    private readonly Dictionary<string, double> _rosterLogLikelihoods = new(StringComparer.Ordinal);
+    private int _lastRosterActionTurn = -1;
+    internal OmegaPublicHistory BeliefHistory { get; private set; } = new();
+    private readonly HashSet<string> _beliefHandKeys = new(StringComparer.Ordinal);
+    private sealed record ParticleActionEvidence(Dictionary<string, double> Mass,
+        Func<OmegaRosterWorld, double> EvaluateAdditional,
+        Func<IReadOnlyList<OmegaRosterWorld>, IReadOnlyList<double>> EvaluateAdditionalBatch)
+    {
+        internal Dictionary<string, double> BatchMass { get; } = new(StringComparer.Ordinal);
+    }
+    private readonly Dictionary<long, ParticleActionEvidence> _particleActionMass = [];
+    internal double ParticleActionLikelihood(OmegaRosterWorld world, OmegaPublicObservation observation)
+    {
+        if (!_particleActionMass.TryGetValue(observation.Sequence, out var evidence)) return 0;
+        if (evidence.Mass.TryGetValue(world.Key, out double known)) return known;
+        if (evidence.BatchMass.TryGetValue(world.Key, out known)) return known;
+        double result = evidence.EvaluateAdditional?.Invoke(world) ?? 0;
+        if (!double.IsFinite(result) || result < 0 || result > 1 + 1e-7)
+            throw new InvalidDataException("Frozen opponent policy returned an invalid observation likelihood.");
+        if (evidence.Mass.Count < 512) evidence.Mass.TryAdd(world.Key, Math.Min(1, result));
+        return Math.Min(1, result);
+    }
+
+    internal void PrimeParticleActionLikelihood(IReadOnlyList<OmegaRosterWorld> worlds, OmegaPublicObservation observation)
+    {
+        if (!_particleActionMass.TryGetValue(observation.Sequence, out var evidence) || evidence.EvaluateAdditionalBatch == null) return;
+        var needed = worlds.Select(world => world.Key).ToHashSet(StringComparer.Ordinal);
+        foreach (string key in evidence.BatchMass.Keys.Where(key => !needed.Contains(key)).ToArray()) evidence.BatchMass.Remove(key);
+        var missing = worlds.DistinctBy(world => world.Key).Where(world => !evidence.Mass.ContainsKey(world.Key) &&
+            !evidence.BatchMass.ContainsKey(world.Key)).ToArray();
+        if (missing.Length == 0) return;
+        var values = evidence.EvaluateAdditionalBatch(missing);
+        if (values == null || values.Count != missing.Length || values.Any(value => !double.IsFinite(value) || value < 0 || value > 1 + 1e-7))
+            throw new InvalidDataException("Invalid frozen opponent likelihood batch.");
+        for (int index = 0; index < missing.Length; index++)
+        {
+            double value = Math.Min(1, values[index]);
+            evidence.BatchMass.Add(missing[index].Key, value);
+            if (evidence.Mass.Count < 512) evidence.Mass.TryAdd(missing[index].Key, value);
+        }
+    }
+
+    internal void RecordParticleAction(int turn, IReadOnlyDictionary<string, double> mass, string action,
+        Func<OmegaRosterWorld, double> evaluateAdditional = null,
+        Func<IReadOnlyList<OmegaRosterWorld>, IReadOnlyList<double>> evaluateAdditionalBatch = null)
+    {
+        var copy = mass.ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal);
+        if (copy.Values.Any(x => !double.IsFinite(x) || x < 0 || x > 1))
+            throw new InvalidDataException("Invalid frozen opponent action likelihood.");
+        long sequence = BeliefHistory.LastSequence + 1;
+        _particleActionMass.Add(sequence, new(copy, evaluateAdditional, evaluateAdditionalBatch));
+        BeliefHistory.Add(_foe, turn, OmegaObservationKind.Action, detail: action);
+    }
+    public IReadOnlyDictionary<int, int> OriginalReveals => _originalReveals;
+    public bool RosterHistorySupported => _mulliganRecorded && _rosterHistorySupported;
+    public IReadOnlyDictionary<string, double> RosterLogLikelihoods => _rosterLogLikelihoods;
+
+    internal void RecordRosterAction(int turn, IReadOnlyDictionary<string, double> evidence)
+    {
+        if (turn <= _lastRosterActionTurn) throw new InvalidOperationException("Opponent turn evidence was already applied.");
+        _lastRosterActionTurn = turn;
+        foreach (var (key, value) in evidence)
+            _rosterLogLikelihoods[key] = _rosterLogLikelihoods.GetValueOrDefault(key) + value;
+    }
+
+    internal bool HasRosterAction(int turn) => turn <= _lastRosterActionTurn;
 
     public IReadOnlyDictionary<int, int> ObservedOpponentCards => _observedFoeCardCounts;
     public IReadOnlyList<int> OpponentUnspentPpHistory => _unspentPpHistory;
@@ -79,6 +151,8 @@ internal sealed class PublicHandTracker(int viewerPlayerId)
             _processedEventIdx = 0,
             _recordedFoeTurns = _recordedFoeTurns,
             _mulliganRecorded = _mulliganRecorded,
+            _rosterHistorySupported = _rosterHistorySupported,
+            _lastRosterActionTurn = _lastRosterActionTurn,
         };
         foreach (var kv in _slots)
         {
@@ -97,9 +171,21 @@ internal sealed class PublicHandTracker(int viewerPlayerId)
         }
         foreach (var kv in _observedFoeCardCounts) copy._observedFoeCardCounts[kv.Key] = kv.Value;
         foreach (int id in _observedFoeEntityIds) copy._observedFoeEntityIds.Add(id);
+        foreach (var (id, card) in _publicEntityCards) copy._publicEntityCards.Add(id, card);
         foreach (int sp in _pendingPublicHandSpawns) copy._pendingPublicHandSpawns.Enqueue(sp);
         foreach (var dk in _deckDrawnKeys) copy._deckDrawnKeys.Add(dk);
         copy._unspentPpHistory.AddRange(_unspentPpHistory);
+        foreach (var (id, count) in _originalReveals) copy._originalReveals.Add(id, count);
+        copy._revealedOriginalEntities.UnionWith(_revealedOriginalEntities);
+        foreach (var (key, value) in _rosterLogLikelihoods) copy._rosterLogLikelihoods.Add(key, value);
+        copy.BeliefHistory = BeliefHistory.Clone();
+        copy._beliefHandKeys.UnionWith(_beliefHandKeys);
+        foreach (var (sequence, evidence) in _particleActionMass)
+        {
+            var cloned = new ParticleActionEvidence(new(evidence.Mass, StringComparer.Ordinal), evidence.EvaluateAdditional, evidence.EvaluateAdditionalBatch);
+            foreach (var pair in evidence.BatchMass) cloned.BatchMass.Add(pair.Key, pair.Value);
+            copy._particleActionMass.Add(sequence, cloned);
+        }
         return copy;
     }
 
@@ -186,6 +272,11 @@ internal sealed class PublicHandTracker(int viewerPlayerId)
         foreach (var stale in _slots.Keys.Where(k => !currentKeys.Contains(k)).ToArray())
             _slots.Remove(stale);
         _processedEventIdx = firstTurnStartIdx >= 0 ? firstTurnStartIdx : state.EventLog.Count;
+        foreach (var key in _slots.Keys.OrderBy(k => k.EntityId).ThenBy(k => k.EntrySerial))
+        {
+            string slot = OpponentRosterBelief.SlotKey(key.EntityId, key.EntrySerial);
+            if (_beliefHandKeys.Add(slot)) BeliefHistory.Add(_foe, 0, OmegaObservationKind.Draw, slot);
+        }
     }
 
     /// <summary>每次主阶段观测前同步公开增量事件与手牌槽位。</summary>
@@ -251,6 +342,7 @@ internal sealed class PublicHandTracker(int viewerPlayerId)
         {
             var ev = state.EventLog[_processedEventIdx];
             if (ev == null) continue;
+            ProjectBeliefEvent(state, ev, foeTurn);
 
             if (ev.Kind is CoreEvent.TurnStart or CoreEvent.TurnEnd)
             {
@@ -264,6 +356,7 @@ internal sealed class PublicHandTracker(int viewerPlayerId)
             }
             else if (ev.Kind == CoreEvent.OnAddToDeck && ev.PlayerId == _foe && ev.Subject is { } toDeckRef)
             {
+                _rosterHistorySupported = false;
                 foreach (var retDeckKey in _slots.Keys.Where(k => k.EntityId == toDeckRef.EntityId).ToArray())
                     _slots.Remove(retDeckKey);
             }
@@ -291,6 +384,7 @@ internal sealed class PublicHandTracker(int viewerPlayerId)
                 {
                     bool isDeckDraw = _deckDrawnKeys.Contains(aKey);
                     bool isBounce = !isDeckDraw && IsFollowedByReturnToHand(state.EventLog, _processedEventIdx, aKey);
+                    if (!isDeckDraw && !isBounce) _rosterHistorySupported = false;
                     int? publicSpawnId = (!isDeckDraw && !isBounce && _pendingPublicHandSpawns.Count > 0)
                         ? _pendingPublicHandSpawns.Dequeue()
                         : null;
@@ -341,6 +435,12 @@ internal sealed class PublicHandTracker(int viewerPlayerId)
                 _pendingPublicHandSpawns.Clear();
                 if (ev.Kind == CoreEvent.OnPlay)
                 {
+                    var source = _slots.Values.FirstOrDefault(r => r.EntityId == pubSnap.EntityId);
+                    int cardId = pubSnap.BaseCardId > 0 ? pubSnap.BaseCardId : pubSnap.CardId;
+                    if (cardId > 0 &&
+                        source?.Origin is (HandSlotOrigin.OpeningKept or HandSlotOrigin.MulliganDrawn or HandSlotOrigin.NaturalDraw) &&
+                        _revealedOriginalEntities.Add(pubSnap.EntityId))
+                        _originalReveals[cardId] = _originalReveals.GetValueOrDefault(cardId) + 1;
                     foreach (var playedSlot in _slots.Keys.Where(k => k.EntityId == pubSnap.EntityId).ToArray())
                         _slots.Remove(playedSlot);
                 }
@@ -423,6 +523,81 @@ internal sealed class PublicHandTracker(int viewerPlayerId)
             _slots.Remove(dead);
     }
 
+    private void ProjectBeliefEvent(BattleState state, VmEvent ev, int turn)
+    {
+        if (!_mulliganRecorded || ev.PlayerId != _foe && ev.Subject?.Snapshot?.PlayerId != _foe) return;
+        var subject = ev.Subject;
+        string slot = subject is { } s ? OpponentRosterBelief.SlotKey(s.EntityId, s.EntrySerial) : null;
+        var kind = ev.Kind;
+        if (subject?.Snapshot is { } publicFace && kind is (CoreEvent.OnPlay or CoreEvent.OnEnterField or CoreEvent.OnSummon
+            or CoreEvent.OnDestroy or CoreEvent.OnBanish or CoreEvent.OnInvoke or CoreEvent.OnCardRevealed or CoreEvent.OnReturnToHand))
+        {
+            int card = publicFace.BaseCardId > 0 ? publicFace.BaseCardId : publicFace.CardId;
+            if (card > 0) _publicEntityCards[publicFace.EntityId] = card;
+        }
+        if (subject is { } source && kind is (CoreEvent.OnPlay or CoreEvent.OnDiscard or CoreEvent.OnFusedMaterial or CoreEvent.OnCardRevealed))
+            slot = _beliefHandKeys.FirstOrDefault(k => k.StartsWith(source.EntityId + ":", StringComparison.Ordinal)) ?? slot;
+        void Add(OmegaObservationKind observed, int? card = null, IEnumerable<int> cards = null, string detail = null)
+            => BeliefHistory.Add(_foe, turn, observed, slot, card, cards, detail: detail);
+        if (kind == CoreEvent.OnDeckToHand && slot != null && _beliefHandKeys.Add(slot))
+            Add(OmegaObservationKind.Draw);
+        else if (kind == CoreEvent.OnAddToHand && slot != null && _beliefHandKeys.Add(slot))
+        {
+            bool bounced = IsFollowedByReturnToHand(state.EventLog, _processedEventIdx,
+                (subject.Value.EntityId, subject.Value.EntrySerial));
+            int? card = null;
+            if (!bounced && _publicEntityCards.TryGetValue(subject.Value.EntityId, out int remembered))
+            {
+                bounced = true;
+                card = remembered;
+            }
+            if (bounced)
+            {
+                var returned = state.EventLog.Skip(_processedEventIdx + 1).FirstOrDefault(e =>
+                    e.Kind == CoreEvent.OnReturnToHand && e.Subject?.EntityId == subject.Value.EntityId)?.Subject?.Snapshot;
+                card = returned?.BaseCardId > 0 ? returned.BaseCardId : returned?.CardId ?? card;
+            }
+            else if (_pendingPublicHandSpawns.Count > 0) card = _pendingPublicHandSpawns.Peek();
+            Add(bounced ? OmegaObservationKind.Return : OmegaObservationKind.Generated, card);
+        }
+        else if (kind is CoreEvent.OnPlay or CoreEvent.OnDiscard or CoreEvent.OnFusedMaterial && slot != null)
+        {
+            // Fused materials can remain private. Their faces never enter this DTO.
+            int? card = kind == CoreEvent.OnFusedMaterial ? null :
+                subject?.Snapshot is { BaseCardId: > 0 } b ? b.BaseCardId : subject?.Snapshot?.CardId;
+            if (_beliefHandKeys.Remove(slot)) Add(OmegaObservationKind.LeaveHand, card);
+        }
+        else if (kind == CoreEvent.OnCardRevealed && slot != null && _beliefHandKeys.Contains(slot))
+            Add(OmegaObservationKind.Reveal, subject?.Snapshot?.CardId);
+        else if (kind == CoreEvent.OnCardBurned && slot != null)
+        {
+            Add(OmegaObservationKind.Draw);
+            Add(OmegaObservationKind.LeaveHand, subject?.Snapshot?.CardId);
+        }
+        else if (kind == CoreEvent.OnAddToDeck && slot != null)
+        {
+            var previous = _slots.Values.FirstOrDefault(s => s.EntityId == subject.Value.EntityId);
+            string previousKey = _beliefHandKeys.FirstOrDefault(k => k.StartsWith(subject.Value.EntityId + ":", StringComparison.Ordinal));
+            if (previousKey != null) _beliefHandKeys.Remove(previousKey);
+            // The engine resets EntrySerial when changing zones. Refer to the public source slot.
+            if (previousKey != null)
+                BeliefHistory.Add(_foe, turn, OmegaObservationKind.InsertDeck, previousKey, previous?.KnownCardId);
+            else if (_publicEntityCards.TryGetValue(subject.Value.EntityId, out int remembered))
+                Add(OmegaObservationKind.InsertDeck, remembered);
+            else
+                Add(OmegaObservationKind.Unsupported, detail: "deck-insertion-with-unknown-public-source");
+        }
+        else if (kind == CoreEvent.OnDeckReplaced)
+        {
+            var cards = state.DeckDefs.Expand(ev.CounterName);
+            if (cards == null || cards.Count != ev.Amount)
+                Add(OmegaObservationKind.Unsupported, detail: "unresolved-public-replacement-deck");
+            else Add(OmegaObservationKind.ReplaceDeck, cards: cards);
+        }
+        else if (kind == CoreEvent.OnDeckShuffled)
+            Add(OmegaObservationKind.ShuffleDeck);
+    }
+
     public PublicSlotView[] SnapshotHandViews(BattleState state, bool midAbilityPending = false)
     {
         Sync(state, midAbilityPending);
@@ -445,7 +620,8 @@ internal sealed class PublicHandTracker(int viewerPlayerId)
                 Origin: rec?.Origin ?? HandSlotOrigin.Unknown,
                 SpellboostCountReceived: rec?.Spellboosts ?? 0,
                 FuseCountOnSlot: rec?.FuseCount ?? 0,
-                KnownCardId: e.IsRevealed ? e.Def?.CardId : rec?.KnownCardId);
+                KnownCardId: e.IsRevealed ? e.Def?.CardId : rec?.KnownCardId,
+                IsCurrentlyRevealed: e.IsRevealed);
         }
         return views;
     }

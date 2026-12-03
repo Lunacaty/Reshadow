@@ -1297,7 +1297,7 @@ public sealed partial class BattleState : IVmWorld
         // 只进 EventLog 给前端消费，绝不转发给 TriggerSink ——
         // 否则「每当一个能力发动时」这类监听会被自己的记录行为再触发一次，
         // 形成无限递归。
-        if (ev.Kind == CoreEvent.OnAbilityActivated || ev.Kind == CoreEvent.OnCardBurned)
+        if (ev.Kind is CoreEvent.OnAbilityActivated or CoreEvent.OnCardBurned or CoreEvent.OnDeckReplaced or CoreEvent.OnDeckShuffled)
             return;
 
         TriggerSink?.Invoke(ev);
@@ -1805,6 +1805,8 @@ public sealed partial class BattleState : IVmWorld
             int j = Rng.Next(i + 1);
             (list[i], list[j]) = (list[j], list[i]);
         }
+        if (TurnNumber > 0 && zone == ZoneRef.Deck)
+            EmitEvent(new VmEvent { Kind = CoreEvent.OnDeckShuffled, PlayerId = playerId, Amount = list.Count });
     }
 
     /// <summary>
@@ -1952,17 +1954,20 @@ public sealed partial class BattleState : IVmWorld
             {
                 if (src?.Def?.Abilities == null || src.IsSilenced) continue;
 
-                var scope = new Vm.VmScope
-                {
-                    Owner = ZoneScope.Self,
-                    Controller = src.PlayerId,
-                    Source = Vm.EntityRef.From(src),
-                };
+                Vm.VmScope scope = null;
 
                 foreach (var ab in src.Def.Abilities)
                 {
                     if (ab?.Trigger == null || ab.Trigger.Event != CoreEvent.PassiveAura) continue;
                     if (ab.Body == null) continue;
+                    // EntityRef.From takes a full snapshot. Ordinary cards have no
+                    // passive aura, so do not materialize one before finding an aura.
+                    scope ??= new Vm.VmScope
+                    {
+                        Owner = ZoneScope.Self,
+                        Controller = src.PlayerId,
+                        Source = Vm.EntityRef.From(src),
+                    };
                     scope.SourceAbility = ab;
 
                     bool condOk;
@@ -2093,18 +2098,21 @@ public sealed partial class BattleState : IVmWorld
             foreach (var src in sources)
             {
                 if (src?.Def?.Abilities == null || src.IsSilenced) continue;
-                var scope = new Vm.VmScope
-                {
-                    Owner = ZoneScope.Self,
-                    Controller = src.PlayerId,
-                    Source = Vm.EntityRef.From(src),
-                };
+                Vm.VmScope scope = null;
 
                 foreach (var ab in src.Def.Abilities)
                 {
                     if (ab?.Trigger == null || ab.Trigger.Event != CoreEvent.PassiveAura) continue;
                     if (ab.Body == null) continue;
                     // 带上来源能力：左上角点开这条光环时要能高亮对应的那句话。
+                    // EntityRef.From takes a full snapshot. Ordinary cards have no
+                    // passive aura, so do not materialize one before finding an aura.
+                    scope ??= new Vm.VmScope
+                    {
+                        Owner = ZoneScope.Self,
+                        Controller = src.PlayerId,
+                        Source = Vm.EntityRef.From(src),
+                    };
                     scope.SourceAbility = ab;
 
                     if (ab.Trigger.DuringTurn == TurnOwnerScope.Self && src.PlayerId != ActivePlayer) continue;
@@ -2183,18 +2191,21 @@ public sealed partial class BattleState : IVmWorld
             {
                 if (src?.Def?.Abilities == null || src.IsSilenced) continue;
 
-                var scope = new Vm.VmScope
-                {
-                    Owner = ZoneScope.Self,
-                    Controller = src.PlayerId,
-                    Source = Vm.EntityRef.From(src),
-                };
+                Vm.VmScope scope = null;
 
                 foreach (var ab in src.Def.Abilities)
                 {
                     if (ab?.Trigger == null || ab.Trigger.Event != CoreEvent.PassiveAura) continue;
                     if (ab.Body == null) continue;
                     // 带上来源能力：左上角点开这条光环时要能高亮对应的那句话。
+                    // EntityRef.From takes a full snapshot. Ordinary cards have no
+                    // passive aura, so do not materialize one before finding an aura.
+                    scope ??= new Vm.VmScope
+                    {
+                        Owner = ZoneScope.Self,
+                        Controller = src.PlayerId,
+                        Source = Vm.EntityRef.From(src),
+                    };
                     scope.SourceAbility = ab;
 
                     bool condOk;
@@ -3204,6 +3215,8 @@ public sealed partial class BattleState : IVmWorld
             p.ReplacedDeckName = string.IsNullOrWhiteSpace(deckName) ? "replaced" : deckName;
             p.ReplacedDeckMinEntityId = _nextEntityId;
             p.ReplacedDeckEpoch++;
+            EmitEvent(new VmEvent { Kind = CoreEvent.OnDeckReplaced, PlayerId = playerId,
+                CounterName = p.ReplacedDeckName, Amount = cardIds?.Count ?? 0 });
             p.ReplacedDeckBaseCardIds.Clear();
             if (cardIds != null)
                 p.ReplacedDeckBaseCardIds.AddRange(cardIds.OrderBy(x => x));
@@ -3512,7 +3525,7 @@ public sealed partial class BattleState : IVmWorld
     }
 
     public IReadOnlyList<(RuntimeEntity e, AbilityDef ab)> GrantedAbilities
-        => ActiveGrants().Select(x => (x.e, x.ab)).ToList();
+        => _granted.Count == 0 ? Array.Empty<(RuntimeEntity, AbilityDef)>() : ActiveGrants().Select(x => (x.e, x.ab)).ToList();
 
     internal bool HasGrantKey(RuntimeEntity entity, string key)
         => _granted.Any(g => g.e == entity && string.Equals(g.ab?.GrantKey, key, StringComparison.OrdinalIgnoreCase)

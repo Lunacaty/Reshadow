@@ -27,7 +27,7 @@ public sealed class ConstructedDeck
     public string Name { get; init; } = "新建牌组";
 
     /// <summary>该构筑绑定的卡池 ID。</summary>
-    public string PoolId { get; init; } = "standard";
+    public string PoolId { get; init; } = "二代";
 
     /// <summary>主战者职业（如 "皇家护卫"、"精灵"、"中立"）。</summary>
     public string LeaderClan { get; init; } = "中立";

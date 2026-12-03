@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Collections.Concurrent;
 using ShadowverseFan.KernelV3.Packs;
 
 namespace ShadowverseFan.DeckSearch.Omega;
@@ -23,8 +24,8 @@ internal static class OmegaPopulationStudy
         var generators = settings.Ais.Select(ai => new DeckFactory(pools[0], views[0], ai)).ToArray();
         if (generators.Length != 7) throw new InvalidDataException("72/28 requires seven clan pools.");
         string modelPath = Path.Combine(run, "frozen.rnet");
-        File.Copy(weights, modelPath);
-        using var net = new NativeSimdInferencer(modelPath);
+        using var frozen = new OmegaFrozenModel(root, run, "frozen", weights, encoder);
+        var net = frozen.Model;
         if (net.NumCards != encoder.NumCards) throw new InvalidDataException("Model and card pool differ.");
 
         var rng = new Random(seed);
@@ -36,20 +37,26 @@ internal static class OmegaPopulationStudy
                      select (I: i, J: j)).ToArray();
         var samples = new double?[cells.Length][];
         var timer = Stopwatch.StartNew();
-        Parallel.For(0, workers, w =>
+        string previous = Environment.GetEnvironmentVariable("OMEGA_POPULATION_RESUME_FROM");
+        string evidenceRoot = previous ?? run;
+        string identityPath = Path.Combine(evidenceRoot, "run-inputs");
+        if (previous != null && !File.Exists(Path.Combine(identityPath, "identity.json")))
+            throw new InvalidDataException("Population resume is missing its frozen input identity.");
+        var inputs = new { seed, rounds, repeats, pairsPerCell, populationSize, adaptive, loyalPerClan,
+            artifacts = frozen.Artifacts.Select(OmegaResearchRun.HashFile).ToArray(),
+            rosters = entries.Select(OmegaEvidence.DescribeDeck).ToArray(), runtime = OmegaEvidence.RuntimeIdentity() };
+        using var lease = new OmegaDuelJournal(identityPath, OmegaEvidence.Fingerprint(inputs));
+        OmegaResearchRun.WriteJson(Path.Combine(identityPath, "inputs.json"), inputs);
+        var initialJobs = cells.SelectMany((cell, index) => Enumerable.Range(0, pairsPerCell).Select(pair =>
+            new OmegaPairJob(entries[cell.I], entries[cell.J], Seeds.Combine(seed, index * pairsPerCell + pair)))).ToArray();
+        for (int cell = 0; cell < cells.Length; cell++) samples[cell] = new double?[pairsPerCell];
+        int invalidMatrix = 0;
+        var initialCache = new ConcurrentDictionary<(string A, string B), List<double>>();
+        OmegaPairEvaluation.Run(pools, encoder, profiles, net, initialJobs, 0, 900, initialCache,
+            evidenceRoot, "initial-matrix", ref invalidMatrix, default, onBlock: block =>
         {
-            for (int cell = w; cell < cells.Length; cell += workers)
-            {
-                var (i, j) = cells[cell];
-                samples[cell] = new double?[pairsPerCell];
-                for (int p = 0; p < pairsPerCell; p++)
-                {
-                    int matchSeed = Seeds.Combine(seed, cell * pairsPerCell + p);
-                    int a = Play(w, entries[i], entries[j], matchSeed, 0);
-                    int b = Play(w, entries[i], entries[j], matchSeed, 1);
-                    samples[cell][p] = Valid(a) && Valid(b) ? (Score(a) + Score(b)) / 2 : null;
-                }
-            }
+            samples[block.Index / pairsPerCell][block.Index % pairsPerCell] = block.Winners.All(Valid)
+                ? block.Winners.Average(Score) : null;
         });
         var matrix = Matrix(null);
         var equilibrium = matrix == null ? null : MetaEcologySolver.Solve(slots, matrix);
@@ -84,15 +91,34 @@ internal static class OmegaPopulationStudy
                 var order = players.Where(p => p.Id != bye).OrderBy(_ => draw.Next()).ToArray();
                 var games = new (int P0, int P1, int Winner, int Seed, int First)[order.Length / 2];
                 int[] seeds = games.Select(_ => draw.Next()).ToArray();
-                Parallel.For(0, workers, w =>
+                var schedule = games.Select((_, g) =>
+                {
+                    int p0 = order[2 * g].Id, p1 = order[2 * g + 1].Id;
+                    return new OmegaScheduleBlock(g, seeds[g], selected[p0].Key, selected[p1].Key,
+                        selected[p0].Deck.LeaderClan, selected[p1].Deck.LeaderClan);
+                }).ToArray();
+                var roundInputs = new { repeat, round, schedule, rosters = selected.Select(OmegaEvidence.DescribeDeck).ToArray() };
+                string roundDirectory = Path.Combine(evidenceRoot, "rounds", $"{repeat:D4}-{round:D6}", OmegaEvidence.Fingerprint(roundInputs));
+                using var journal = new OmegaDuelJournal(roundDirectory, OmegaEvidence.Fingerprint(roundInputs), gamesPerBlock: 1);
+                OmegaResearchRun.WriteJson(Path.Combine(roundDirectory, "inputs.json"), roundInputs);
+                Parallel.ForEachAsync(Enumerable.Range(0, workers), new ParallelOptions { MaxDegreeOfParallelism = workers }, async (w, token) =>
                 {
                     for (int g = w; g < games.Length; g += workers)
                     {
                         int p0 = order[2 * g].Id, p1 = order[2 * g + 1].Id;
                         int first = (g + round) & 1;
-                        games[g] = (p0, p1, Play(w, selected[p0], selected[p1], seeds[g], first), seeds[g], first);
+                        var block = journal.Restore(schedule[g]);
+                        if (block == null)
+                        {
+                            var watch = Stopwatch.StartNew();
+                            int winner = await Play(w, selected[p0], selected[p1], seeds[g], first).ConfigureAwait(false);
+                            block = new(g, seeds[g], selected[p0].Key, selected[p1].Key,
+                                schedule[g].ClanA, schedule[g].ClanB, [winner], watch.Elapsed.TotalSeconds);
+                            journal.Commit(block);
+                        }
+                        games[g] = (p0, p1, block.Winners[0], seeds[g], first);
                     }
-                });
+                }).GetAwaiter().GetResult();
                 foreach (var g in games)
                 {
                     if (!Valid(g.Winner)) { invalid++; continue; }
@@ -115,10 +141,13 @@ internal static class OmegaPopulationStudy
         {
             protocol = "omega-population-v1", seed, rounds, repeats, workers, pairsPerCell, populationSize, adaptive, loyalPerClan,
             weightsSha256 = OmegaResearchRun.HashFile(modelPath), elapsedSeconds = timer.Elapsed.TotalSeconds,
+            actualBackend = net.BackendName, inferenceCounters = (net as ManagedCudaInferencer)?.Counters,
+            invalidMatrixPairs = invalidMatrix, evidenceRoot,
             entries = entries.Select(d => new { d.Key, d.Deck }),
             cells = cells.Select((c, i) => new { c.I, c.J, pairedScores = samples[i] }),
             equilibrium, bootstrappedClanShares = shares, invalidPopulationGames = invalid, repetitions
         });
+        frozen.RequireHealthy();
         ProgressDocLogger.Log("", $"Population study {run}");
         return invalid == 0 && equilibrium != null ? 0 : 1;
 
@@ -139,11 +168,12 @@ internal static class OmegaPopulationStudy
             return data;
         }
 
-        int Play(int w, Candidate a, Candidate b, int matchSeed, int first)
+        async Task<int> Play(int w, Candidate a, Candidate b, int matchSeed, int first)
         {
             var p0 = new GumbelSearchPilot(pools[w], encoder, net, a.Deck, simulationBudget: 0, enableExactLethalVerifier: false);
             var p1 = new GumbelSearchPilot(pools[w], encoder, net, b.Deck, simulationBudget: 0, enableExactLethalVerifier: false);
-            return OmegaTrainingPipeline.PlayAndRecordMatch(pools[w], views[w], null, a, b, p0, p1, matchSeed, first).Winner;
+            var result = await OmegaTrainingPipeline.PlayAndRecordMatchAsync(pools[w], views[w], null, a, b, p0, p1, matchSeed, first).ConfigureAwait(false);
+            return result.Winner;
         }
     }
 

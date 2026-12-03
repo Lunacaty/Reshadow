@@ -23,9 +23,10 @@ public static partial class Regress
     private static void NecromancyPoolTotal(Action<string, bool, string> check)
     {
         const int invocation = 991901, spender = 991902, filler = 991903;
-        var root = Directory.GetParent(CardPackLoader.ResolvePacksRoot()).FullName;
-        var config = PoolConfigLoader.LoadPool(Path.Combine(root, "pools", "official-sv1.pool.json"));
-        var built = CardPoolBuilder.Build(config, new Dictionary<string, CardPackDef>());
+        var root = CardPackLoader.ResolveDataRoot();
+        var config = PoolConfigLoader.LoadPool(Path.Combine(root, "一代", "一代.pool.json"));
+        var catalog = ShadowverseFan.KernelV3.Packs.GlobalCatalog.LoadAll(CardPackLoader.ResolveDataRoot());
+        var built = CardPoolBuilder.Build(config, catalog.Packs);
         if (!built.Ok)
         {
             check("DOC 卡池死灵术累加", false, string.Join(" | ", built.Errors));

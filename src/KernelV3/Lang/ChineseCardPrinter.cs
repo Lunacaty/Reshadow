@@ -2081,7 +2081,8 @@ public sealed class ChineseCardPrinter
             // 计数器当数值用时不能带「点」这类量词：「造成连击点伤害」读不通。
             case NumOp.Counter:
                 // 双主语条件里对手的计数器带敌方前缀，与 TermOfCompare 同口径。
-                return (e.Of?.Owner == ZoneScope.Opponent ? "敌方" : "") + CounterZh(e.Counter.Name) + "值";
+                string ctrZh = CounterZh(e.Counter.Name);
+                return (e.Of?.Owner == ZoneScope.Opponent ? "敌方" : "") + ctrZh + CounterUnit(ctrZh);
             case NumOp.Property:
             {
                 if (e.Stat == StatKey.BoardSpace && e.Of?.Zone == ZoneRef.Leader)
@@ -2174,7 +2175,7 @@ public sealed class ChineseCardPrinter
             && e.Args[0].Op == NumOp.Const && e.Args[0].Value == 0)
             return "-" + PrintNum(e.Args[1]);
         // 计数器自带单位（信仰、连击…），再加括号就成了「+（信仰值）」。
-        if (e.Op == NumOp.Counter) return "+" + CounterZh(e.Counter.Name) + "值";
+        if (e.Op == NumOp.Counter) { string sz = CounterZh(e.Counter.Name); return "+" + sz + CounterUnit(sz); }
         if (e.Op == NumOp.Const) return "+" + e.Value;
         return "+（" + PrintNum(e) + "）";
     }
@@ -2356,6 +2357,22 @@ public sealed class ChineseCardPrinter
     // 中文只是给玩家看的显示名。
     // ------------------------------------------------------------------
 
+    /// <summary>
+    /// 计数器显示名后面还该不该补一个「值」。
+    ///
+    /// 老写法一律补，于是「连击值」「信仰值」读得通，而卡池自定义的
+    /// 「本回合打出次数」「奥义值」就变成「次数值」「奥义值值」。
+    /// 判断依据是显示名本身是否已经带量词：以「数」结尾（次数 / 张数 / 随从数）
+    /// 或以「值」结尾（奥义值）就不再补。
+    /// </summary>
+    private static string CounterUnit(string zh)
+    {
+        if (string.IsNullOrEmpty(zh)) return "值";
+        if (zh.EndsWith("值", StringComparison.Ordinal)) return "";
+        if (zh.EndsWith("数", StringComparison.Ordinal)) return "";
+        return "值";
+    }
+
     public string CounterZh(string name) => (name ?? "").Trim() switch
     {
         "pp" => "能量点",
@@ -2394,6 +2411,7 @@ public sealed class ChineseCardPrinter
         "last_moved_count" => "本次能力移动的卡牌数",
         "match_play" => "本局打出次数",
         "turn_play" => "本回合打出次数",
+        "turns_played_4_cards" => "本局打出4张以上卡牌的回合数",
         "skybound_gauge" => "奥义值",
         "followers_locked" => "随从出牌限制",
         "union_burst_gauge" => "连结爆发提前回合数",

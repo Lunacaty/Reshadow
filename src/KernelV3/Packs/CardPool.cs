@@ -69,7 +69,7 @@ public sealed class PoolCounterDef
 
 public sealed class CardPoolConfig
 {
-    public string PoolId { get; init; } = "standard";
+    public string PoolId { get; init; } = "二代";
     public string Name { get; init; } = "标准卡池";
     public MatchRules Rules { get; init; } = MatchRules.CreateStandard();
     public List<string> EnabledPackIds { get; init; } = new();

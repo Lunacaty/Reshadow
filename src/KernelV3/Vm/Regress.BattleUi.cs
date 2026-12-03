@@ -91,7 +91,7 @@ public static class RegressBattleUi
     private static ConstructedDeck SampleDeck(GameSessionStore store, out string err)
     {
         err = "";
-        var pool = store.GetPoolView("all-clans");
+        var pool = store.GetPoolView("二代");
         var cards = pool.EnumerateCollectibleCards().ToList();
         if (cards.Count == 0) { err = "卡池为空"; return null; }
 
@@ -112,7 +112,7 @@ public static class RegressBattleUi
         return new ConstructedDeck
         {
             DeckId = "battle-test", Name = "门禁牌组",
-            PoolId = "all-clans", LeaderClan = leader, Cards = list,
+            PoolId = "二代", LeaderClan = leader, Cards = list,
         };
     }
 
@@ -455,7 +455,7 @@ public static class RegressBattleUi
         if (modeCard == null)
         {
             // 手牌里没有就找一个带 BranchModeNode 的定义并塞进手牌
-            var pool = store.GetPoolView("all-clans");
+            var pool = store.GetPoolView("二代");
             var def = pool.EnumerateCollectibleCards().FirstOrDefault(c => c.CardId == 81000033);
             if (def == null) return (false, "找不到测试卡 81000033");
             modeCard = ctrl.State.SpawnCard(81000033, ZoneRef.Hand, 0);
@@ -1214,8 +1214,8 @@ public static class RegressBattleUi
                 if (!store.PoolConfigs.ContainsKey(d.PoolId)) mismatch++;
         }
 
-        bool hasOfficial = store.PoolConfigs.ContainsKey("official");
-        int offCount = store.SavedDecks.Count(d => d.PoolId == "official");
+        bool hasOfficial = store.PoolConfigs.ContainsKey("二代");
+        int offCount = store.SavedDecks.Count(d => d.PoolId == "二代");
 
         bool ok = mismatch == 0 && hasOfficial && offCount >= 2;
         return (ok, "池-牌组失配=" + mismatch + " 官方池存在=" + hasOfficial
@@ -1242,8 +1242,8 @@ public static class RegressBattleUi
 
         // 2) 卡池选项与卡包联动
         var allPacks = CardGalleryQuery.GetPackOptions(store, null);
-        var officialPacks = CardGalleryQuery.GetPackOptions(store, "official");
-        var sv1Packs = CardGalleryQuery.GetPackOptions(store, "sv1");
+        var officialPacks = CardGalleryQuery.GetPackOptions(store, "二代");
+        var sv1Packs = CardGalleryQuery.GetPackOptions(store, "一代");
         bool cascadeOk = allPacks.Count > officialPacks.Count
             && officialPacks.Count > 0
             && sv1Packs.Count > 0
@@ -1253,29 +1253,29 @@ public static class RegressBattleUi
             return (false, $"卡包联动异常：all={allPacks.Count} official={officialPacks.Count} sv1={sv1Packs.Count}");
 
         // 3) 按卡池筛选：结果必须全部属于该卡池启用的卡包，且非空
-        var officialCards = CardGalleryQuery.Filter(store, new CardGalleryFilterCriteria { PoolId = "official" });
-        var officialPackSet = new HashSet<string>(store.PoolConfigs["official"].EnabledPackIds, StringComparer.OrdinalIgnoreCase);
+        var officialCards = CardGalleryQuery.Filter(store, new CardGalleryFilterCriteria { PoolId = "二代" });
+        var officialPackSet = new HashSet<string>(store.PoolConfigs["二代"].EnabledPackIds, StringComparer.OrdinalIgnoreCase);
         bool officialFilterOk = officialCards.Count > 0 && officialCards.All(c => officialPackSet.Contains(c.PackId));
 
-        var sv1Cards = CardGalleryQuery.Filter(store, new CardGalleryFilterCriteria { PoolId = "sv1" });
-        var sv1PackSet = new HashSet<string>(store.PoolConfigs["sv1"].EnabledPackIds, StringComparer.OrdinalIgnoreCase);
+        var sv1Cards = CardGalleryQuery.Filter(store, new CardGalleryFilterCriteria { PoolId = "一代" });
+        var sv1PackSet = new HashSet<string>(store.PoolConfigs["一代"].EnabledPackIds, StringComparer.OrdinalIgnoreCase);
         bool sv1FilterOk = sv1Cards.Count > 0 && sv1Cards.All(c => sv1PackSet.Contains(c.PackId));
 
         // 4) 卡池 + 卡包组合筛选（命中 + 跨池互斥双测）
-        var sv2Pack01 = CardGalleryQuery.Filter(store, new CardGalleryFilterCriteria { PoolId = "official", PackId = "sv2-01" });
+        var sv2Pack01 = CardGalleryQuery.Filter(store, new CardGalleryFilterCriteria { PoolId = "二代", PackId = "传说揭幕" });
         bool packMatchOk = sv2Pack01.Count > 0
-            && sv2Pack01.All(c => string.Equals(c.PackId, "sv2-01", StringComparison.OrdinalIgnoreCase));
-        var crossMismatch = CardGalleryQuery.Filter(store, new CardGalleryFilterCriteria { PoolId = "sv1", PackId = "sv2-01" });
+            && sv2Pack01.All(c => string.Equals(c.PackId, "传说揭幕", StringComparison.OrdinalIgnoreCase));
+        var crossMismatch = CardGalleryQuery.Filter(store, new CardGalleryFilterCriteria { PoolId = "一代", PackId = "传说揭幕" });
         bool crossEmptyOk = crossMismatch.Count == 0;
 
         // 5) 一代卡池职业统一（无「皇室护卫」「龙」等重复译名）且联动只展示一代职业
-        var sv1Clans = CardGalleryQuery.GetClanOptions(store, "sv1");
+        var sv1Clans = CardGalleryQuery.GetClanOptions(store, "一代");
         bool sv1ClansOk = sv1Clans.Count == 9
             && !sv1Clans.Contains("皇室护卫")
             && !sv1Clans.Contains("龙")
             && !sv1Clans.Contains("梦魇")
             && !sv1Clans.Contains("复仇者");
-        var sv1AllWithTokens = CardGalleryQuery.Filter(store, new CardGalleryFilterCriteria { PoolId = "sv1", IncludeTokens = true });
+        var sv1AllWithTokens = CardGalleryQuery.Filter(store, new CardGalleryFilterCriteria { PoolId = "一代", IncludeTokens = true });
         bool sv1CardsClanClean = sv1AllWithTokens.All(c =>
             c.Clan.Name != "皇室护卫" && c.Clan.Name != "龙");
 
@@ -1305,7 +1305,7 @@ public static class RegressBattleUi
     {
         var store = NewStore();
         var deck = store.SavedDecks.FirstOrDefault()
-                   ?? store.CreateDeck("all-clans", "精灵", "清空测试");
+                   ?? store.CreateDeck("二代", "精灵", "清空测试");
         var vm = new DeckEditorViewModel(store, deck);
 
         // 先塞满

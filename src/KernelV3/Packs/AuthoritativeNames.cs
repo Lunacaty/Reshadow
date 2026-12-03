@@ -108,20 +108,14 @@ public static class AuthoritativeNames
     public static string EnglishOf(int cardId)
         => En.TryGetValue(cardId, out var v) ? v : null;
 
+    /// <summary>卡名表位置唯一：&lt;内容根&gt;/assets/cards.json。不做向上级目录搜索。</summary>
     private static string Resolve(string startDir = null)
     {
-        var dir = startDir ?? AppContext.BaseDirectory;
-        for (int i = 0; i < 12 && !string.IsNullOrEmpty(dir); i++)
+        try
         {
-            foreach (var rel in new[] { Path.Combine("assets", "cards.json"), Path.Combine("game", "assets", "cards.json") })
-            {
-                var p = Path.Combine(dir, rel);
-                if (File.Exists(p)) return p;
-            }
-            var parent = Path.GetDirectoryName(dir);
-            if (parent == dir) break;
-            dir = parent;
+            var p = Path.Combine(ShadowverseFan.Ui.ContentPaths.Root, "assets", "cards.json");
+            return File.Exists(p) ? p : null;
         }
-        return null;
+        catch { return null; }
     }
 }

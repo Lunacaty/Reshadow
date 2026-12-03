@@ -915,7 +915,7 @@ public sealed partial class CardVm
                     if (lastWordsRemoved && ab?.Trigger != null
                         && ab.Trigger.Event == CoreEvent.OnDestroy) continue;
                     if (_world is Battle.BattleState && Battle.BattleState.IsLegacyBanishOnLeave(ab)) continue;
-                    AddCandidate(byEntity, e, ab);
+                    AddRelevantCandidate(e, ab);
                 }
             }
 
@@ -923,7 +923,7 @@ public sealed partial class CardVm
             foreach (var (ge, gab) in _world.GrantedAbilities)
             {
                 if (ge == null || ge.EntityId != e.EntityId) continue;
-                AddCandidate(byEntity, ge, gab, granted: true);
+                AddRelevantCandidate(ge, gab, granted: true);
             }
             AddAuraCandidates(e);
 
@@ -951,7 +951,7 @@ public sealed partial class CardVm
                     bool holds = e.IsFaith ? ctr.Name == "faith"
                                              : e.Counters.ContainsKey(ctr);
                     if (!holds) continue;
-                    AddCandidate(byEntity, e, cab);
+                    AddRelevantCandidate(e, cab);
                 }
             }
         }
@@ -969,7 +969,7 @@ public sealed partial class CardVm
             var leader = _world.EnumerateZone(ZoneRef.Leader, pidL).FirstOrDefault();
             if (leader == null) continue;
             foreach (var (holder, ability) in _world.GrantedAbilities)
-                if (holder == leader) AddCandidate(byEntity, leader, ability, granted: true);
+                if (holder == leader) AddRelevantCandidate(leader, ability, granted: true);
             AddAuraCandidates(leader);
             foreach (var (gPid, ctr, cab) in _world.GrantedCounterAbilities)
             {
@@ -981,17 +981,27 @@ public sealed partial class CardVm
                 // 该计数器若已由场上的实体承载（线索护符 / 土之印），同样跳过
                 if (_world.EnumerateZone(ZoneRef.Board, pidL).Any(x => x != null && x.Counters.ContainsKey(ctr)))
                     continue;
-                AddCandidate(byEntity, leader, cab);
+                AddRelevantCandidate(leader, cab);
             }
         }
 
         return byEntity;
 
+        void AddRelevantCandidate(RuntimeEntity owner, AbilityDef ability,
+            bool granted = false, AuraGrantSource? auraSource = null)
+        {
+            var trigger = ability?.Trigger;
+            if (trigger == null || (trigger.Event != ev.Kind && trigger.SecondaryEvent != ev.Kind)) return;
+            // Filter the immutable event descriptor before allocating entity buckets.
+            // Conditions, listener zones, costs, and limits remain evaluated at their original times.
+            AddCandidate(byEntity, owner, ability, granted, auraSource);
+        }
+
         void AddAuraCandidates(RuntimeEntity target)
         {
             if (_world is not Battle.BattleState battle) return;
             foreach (var (source, ability) in battle.AuraGrantedAbilities(target, ev.Kind))
-                AddCandidate(byEntity, target, ability, auraSource: source);
+                AddRelevantCandidate(target, ability, auraSource: source);
         }
     }
 

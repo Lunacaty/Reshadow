@@ -35,6 +35,15 @@ internal interface ITacticalAgent
     int[] AnswerPendingChoice(MatchRunner runner, PendingChoice prompt, PublicHandTracker handTracker = null);
 }
 
+internal interface IAsyncTacticalAgent : ITacticalAgent
+{
+    Task<int[]> MulliganAsync(BattleState state, int player) => Task.FromResult(Mulligan(state, player));
+    Task<int> ChooseActionIndexAsync(MatchRunner runner, IReadOnlyList<PlayerAction> legalActions,
+        int stepSeed, PublicHandTracker handTracker = null);
+    Task<int[]> AnswerPendingChoiceAsync(MatchRunner runner, PendingChoice prompt, PublicHandTracker handTracker = null)
+        => Task.FromResult(AnswerPendingChoice(runner, prompt, handTracker));
+}
+
 internal sealed class BootstrapBeamTeacher : ITacticalAgent
 {
     private readonly CardPoolRuntime _pool;
@@ -605,7 +614,7 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
         var results = new List<BranchedStep>(12);
         if (!IsRunnerIdle(runner)) return results;
 
-        var actions = Arena.SmartLegalActions(runner);
+        var actions = Arena.SmartLegalActions(runner, capForFixedPolicy: false);
         // 同名同费手牌并不等价：sv2-01 的《威廉》《暴风破》《符文剑操控师》《做作业啦！》等在魔力增幅后
         // 费用不变但每张实体的 ctr:X / ctr:spellboost / 攻防 / 进化态截然不同。只按 (CardId, Cost) 去重
         // 会把更优的那张同名手牌静默剪掉，导致教师与精确斩杀验证器都看不到正确分支。
@@ -629,7 +638,7 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
             var rootKey = ActionKey.From(act);
             var st1 = state.CloneFastExact(Seeds.Combine(seed, aIdx * 17 + 3));
             var rn1 = MatchRunner.AttachPlaying(st1, runner);
-            var clonedAct = ResolveAction(Arena.SmartLegalActions(rn1), rootKey);
+            var clonedAct = ResolveAction(Arena.SmartLegalActions(rn1, capForFixedPolicy: false), rootKey);
             if (clonedAct == null || !rn1.Execute(clonedAct)) continue;
 
             if (rn1.PendingChoice is not { } firstPrompt || rn1.Phase == MatchPhase.Finished)
@@ -662,7 +671,7 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
                 {
                     stBranch = state.CloneFastExact(Seeds.Combine(seed, aIdx * 97 + o + 50));
                     rnBranch = MatchRunner.AttachPlaying(stBranch, runner);
-                    var reAct = ResolveAction(Arena.SmartLegalActions(rnBranch), rootKey);
+                    var reAct = ResolveAction(Arena.SmartLegalActions(rnBranch, capForFixedPolicy: false), rootKey);
                     if (reAct == null || !rnBranch.Execute(reAct) || rnBranch.PendingChoice == null) continue;
                     if (!rnBranch.SubmitChoice(rnBranch.PendingChoice.ChoiceId, options[o]) && rnBranch.Phase != MatchPhase.Finished)
                         continue;
@@ -705,7 +714,7 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
     private bool ExecuteMacroPlan(MatchRunner simRunner, MacroMovePlan plan, DeckSemanticSummary summary)
     {
         if (!IsRunnerIdle(simRunner)) return false;
-        var act = ResolveAction(Arena.SmartLegalActions(simRunner), plan.RootKey);
+        var act = ResolveAction(Arena.SmartLegalActions(simRunner, capForFixedPolicy: false), plan.RootKey);
         if (act == null || !simRunner.Execute(act)) return false;
 
         int choiceIdx = 0, safety = 0;
@@ -744,7 +753,7 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
 
         if (rn.Phase == MatchPhase.Playing && rn.ActivePlayer == me && IsRunnerIdle(rn))
         {
-            var endAct = Arena.SmartLegalActions(rn).FirstOrDefault(a => a.Kind == PlayerActionKind.EndTurn);
+            var endAct = Arena.SmartLegalActions(rn, capForFixedPolicy: false).FirstOrDefault(a => a.Kind == PlayerActionKind.EndTurn);
             if (endAct != null) rn.Execute(endAct);
         }
 
@@ -761,7 +770,7 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
                 rn.SubmitChoice(pChoice.ChoiceId, RankChoiceOptions(rn, pChoice, foeSummary).First());
                 continue;
             }
-            var acts = Arena.SmartLegalActions(rn);
+            var acts = Arena.SmartLegalActions(rn, capForFixedPolicy: false);
             if (acts.Count == 0) break;
             var picked = PickFastOpponentAction(rn, acts, foe);
             if (!rn.Execute(picked) || picked.Kind == PlayerActionKind.EndTurn) break;

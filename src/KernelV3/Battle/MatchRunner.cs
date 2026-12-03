@@ -330,7 +330,10 @@ public sealed partial class MatchRunner
     {
         if (cardIds == null) return;
         foreach (var id in cardIds)
-            _state.SpawnCard(id, ZoneRef.Deck, playerId);
+        {
+            var e = _state.SpawnCard(id, ZoneRef.Deck, playerId);
+            if (e != null) e.IsOriginFromDeck = true;
+        }
     }
 
     /// <summary>Fisher-Yates：用世界随机源，联机时由服务端播种保证可复现。</summary>

@@ -61,10 +61,14 @@ public static partial class Regress
                 bm == null ? "no BranchModeNode" : $"kind={bm.Kind} opts={bm.Options.Count} err={r.Errors.Count}");
         }
 
-        // ── S2 Sequence 运行时：不挂起，1→2→3 全部按序执行 ──
+        // ── S2 Sequence 运行时：不挂起，按 1→2→3 正序执行「以下 N 个」中的前 N 个 ──
+        //
+        // 卡面措辞决定 N：官方真卡写的是「按顺序发动以下1个能力」（Sequence(pick=1)），
+        // 只发动第 1 项；写「以下3个能力」时 pick=3，三项按序全跑。
+        // 两种都要钉住，否则 pick 被压成常数也没人发现。
         {
             var r = comp.Compile(
-                "At the end of your turn, activate an ability in sequence from the following. " +
+                "At the end of your turn, activate 3 abilities in sequence from the following. " +
                 "1. Gain 1 alpha. 2. Gain 1 beta. 3. Gain 1 gamma.");
             var ctrs = OptionCounters(r);
             var w = NewSeqWorld(seed: 700);
@@ -78,9 +82,31 @@ public static partial class Regress
             bool notBlocked = vm.Pending == null && vm.Status != VmStatus.WaitingForInput;
             int fired = SumCounters(w, ctrs);
             string seq = string.Join(",", order);
-            Chk("seq-2 Sequence 运行时不弹选择、按 1→2→3 全部执行",
+            Chk("seq-2 Sequence 运行时不弹选择、按 1→2→3 正序执行",
                 r.Ok && notBlocked && fired == 3 && seq == "alpha,beta,gamma",
                 $"blocked={!notBlocked} 计数={fired}/3 order=[{seq}]");
+        }
+
+        // ── S2b "以下1个能力" 只发动第 1 项（pick 必须真的被读，不是常数 3）──
+        {
+            var r = comp.Compile(
+                "At the end of your turn, activate an ability in sequence from the following. " +
+                "1. Gain 1 alpha. 2. Gain 1 beta. 3. Gain 1 gamma.");
+            var ctrs = OptionCounters(r);
+            var w = NewSeqWorld(seed: 710);
+            var vm = new CardVm(w);
+            var src = SpawnModeCard(w, 511, r.Abilities);
+            var order = new List<string>();
+            w.OnCounterWrite = (name, val) => order.Add(name);
+
+            Fire(w, vm, src, CoreEvent.TurnEnd);
+
+            bool notBlocked = vm.Pending == null && vm.Status != VmStatus.WaitingForInput;
+            int fired = SumCounters(w, ctrs);
+            string seq = string.Join(",", order);
+            Chk("seq-2b \"以下1个能力\" 只发动第 1 项",
+                r.Ok && notBlocked && fired == 1 && seq == "alpha",
+                $"blocked={!notBlocked} 计数={fired}/1 order=[{seq}]");
         }
 
         // ── S3 Choose 不退化：仍然挂起等玩家，选中的那项才执行 ──

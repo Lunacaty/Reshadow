@@ -23,9 +23,10 @@ public static partial class Regress
     private static void EvolutionPointPayments(Action<string, bool, string> check)
     {
         const int watching = 993201, unit = 993202, payer = 993203;
-        string data = Directory.GetParent(CardPackLoader.ResolvePacksRoot()).FullName;
-        var config = PoolConfigLoader.LoadPool(Path.Combine(data, "pools", "official-sv1.pool.json"));
-        var built = CardPoolBuilder.Build(config, new Dictionary<string, CardPackDef>());
+        string data = CardPackLoader.ResolveDataRoot();
+        var config = PoolConfigLoader.LoadPool(Path.Combine(data, "一代", "一代.pool.json"));
+        var catalog = ShadowverseFan.KernelV3.Packs.GlobalCatalog.LoadAll(CardPackLoader.ResolveDataRoot());
+        var built = CardPoolBuilder.Build(config, catalog.Packs);
         if (!built.Ok)
         {
             check("HOS 进化点实际支付", false, string.Join(" | ", built.Errors));

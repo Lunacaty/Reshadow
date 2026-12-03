@@ -68,10 +68,9 @@ public static class RegressPacks
 
     private static (bool ok, string detail) GateSeatRules()
     {
-        string packsRoot = CardPackLoader.ResolvePacksRoot();
-        if (packsRoot == null) return (false, "缺少卡包目录");
-        var dataRoot = System.IO.Directory.GetParent(packsRoot).FullName;
-        var config = PoolConfigLoader.LoadPool(System.IO.Path.Combine(dataRoot, "pools", "sv1.pool.json"));
+        var dataRoot = CardPackLoader.ResolveDataRoot();
+        if (dataRoot == null) return (false, "缺少 data 目录");
+        var config = PoolConfigLoader.LoadPool(System.IO.Path.Combine(dataRoot, "一代", "一代.pool.json"));
         config.EnabledPackIds.Clear();
         config.NamedDecks.Clear();
         var built = CardPoolBuilder.Build(config, new Dictionary<string, CardPackDef>());
@@ -276,14 +275,14 @@ public static class RegressPacks
     {
         var packs = new Dictionary<string, CardPackDef>(StringComparer.OrdinalIgnoreCase)
         {
-            ["core"] = Pack("core", "standard", new[] { Card(720001, "Core Card") }),
+            ["core"] = Pack("core", "二代", new[] { Card(720001, "Core Card") }),
             ["extra"] = Pack("extra", "custom", new[] { Card(720002, "Extra Card") }),
         };
 
         // 反向：把原生包从它的原生卡池里踢掉 → 必须报错
         var kicked = CardPoolBuilder.Build(new CardPoolConfig
         {
-            PoolId = "standard",
+            PoolId = "二代",
             EnabledPackIds = new List<string> { "extra" },
         }, packs);
         bool blocked = !kicked.Ok && kicked.Errors.Any(e => e.Contains("不能脱离原生卡池"));
@@ -291,7 +290,7 @@ public static class RegressPacks
         // 正向：把原生包留着 → 通过
         var kept = CardPoolBuilder.Build(new CardPoolConfig
         {
-            PoolId = "standard",
+            PoolId = "二代",
             EnabledPackIds = new List<string> { "core" },
         }, packs);
         bool ok2 = kept.Ok;
@@ -565,22 +564,22 @@ public static class RegressPacks
     private static (bool, string) GateDiscover()
     {
         // 用真实卡包：official-sv + testset-v2
-        var root = CardPackLoader.ResolvePacksRoot();
-        if (root == null) return (false, "找不到 data/packs");
+        var root = CardPackLoader.ResolveDataRoot();
+        if (root == null) return (false, "找不到 data");
         var cat = GlobalCatalog.LoadAll(root);
         if (cat.AllCards.Count == 0) return (false, "总表为空");
 
         // 只启用 testset-v2：标准发现不该挑到 official-sv 的 Token
         var narrow = new CardPool
         {
-            PoolId = "standard",
+            PoolId = "二代",
             Catalog = cat,
             EnabledPackIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "testset-v2" },
         };
         // 全启用：混沌发现可以跨到 official-sv
         var wide = new CardPool
         {
-            PoolId = "standard",
+            PoolId = "二代",
             Catalog = cat,
             EnabledPackIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "official-sv", "testset-v2" },
         };
@@ -930,8 +929,8 @@ public static class RegressPacks
     /// </summary>
     private static (bool, string) GatePackKeywords()
     {
-        var root = CardPackLoader.ResolvePacksRoot();
-        if (root == null) return (false, "找不到 data/packs");
+        var root = CardPackLoader.ResolveDataRoot();
+        if (root == null) return (false, "找不到 data");
 
         var cat = GlobalCatalog.LoadAll(root);
         var golem = cat.TryGetCard(90031120);
@@ -1109,8 +1108,8 @@ public static class RegressPacks
     private static (bool, string) GateBuilderKeywordsAndRules()
     {
         // ---- ① Builder 关键词 ----
-        var root = CardPackLoader.ResolvePacksRoot();
-        if (root == null) return (false, "找不到 data/packs");
+        var root = CardPackLoader.ResolveDataRoot();
+        if (root == null) return (false, "找不到 data");
         var packs = CardPackLoader.LoadAll(root).ToDictionary(
             p => p.PackId, StringComparer.OrdinalIgnoreCase);
 
@@ -1119,7 +1118,7 @@ public static class RegressPacks
         // 本门禁验的是「完整对局能否跑完」，不该被构筑规则卡住。
         var built = CardPoolBuilder.Build(new CardPoolConfig
         {
-            PoolId = "all-clans",
+            PoolId = "二代",
             EnabledPackIds = new List<string> { "official-sv", "testset-v2" },
             Rules = new MatchRules { MinDeckSize = 30, MaxDeckSize = 30, AllowCrossCraft = true },
         }, packs);
@@ -1472,8 +1471,8 @@ public static class RegressPacks
     /// </summary>
     private static (bool, string) GateHeadlessFullMatch()
     {
-        var root = CardPackLoader.ResolvePacksRoot();
-        if (root == null) return (false, "找不到 data/packs");
+        var root = CardPackLoader.ResolveDataRoot();
+        if (root == null) return (false, "找不到 data");
         var packs = CardPackLoader.LoadAll(root).ToDictionary(
             p => p.PackId, StringComparer.OrdinalIgnoreCase);
 
@@ -1482,7 +1481,7 @@ public static class RegressPacks
         // 本门禁验的是「完整对局能否跑完」，不该被构筑规则卡住。
         var built = CardPoolBuilder.Build(new CardPoolConfig
         {
-            PoolId = "all-clans",
+            PoolId = "二代",
             EnabledPackIds = new List<string> { "official-sv", "testset-v2" },
             Rules = new MatchRules { MinDeckSize = 30, MaxDeckSize = 30, AllowCrossCraft = true },
         }, packs);
@@ -1532,7 +1531,7 @@ public static class RegressPacks
                     if (total >= 30) break;
                 }
             }
-            return new ConstructedDeck { PoolId = "all-clans", LeaderClan = leader, Cards = list };
+            return new ConstructedDeck { PoolId = "二代", LeaderClan = leader, Cards = list };
         }
 
         var deck0 = BuildDeck();

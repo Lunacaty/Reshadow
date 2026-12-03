@@ -38,8 +38,8 @@ public static partial class Regress
 
         var schema = GameSchema.CreateDefault();
         var lex = new Lexicon(schema);
-        var root = CardPackLoader.ResolvePacksRoot();
-        if (root == null) return "[FAIL] pyast：找不到 data/packs\n";
+        var root = CardPackLoader.ResolveDataRoot();
+        if (root == null) return "[FAIL] pyast：找不到 data\n";
         var catalog = GlobalCatalog.LoadAll(root);
         if (catalog.AllCards.Count == 0) return "[FAIL] pyast：卡包总表为空\n";
         foreach (var c in catalog.AllCards.Values)
@@ -373,7 +373,10 @@ public static partial class Regress
         // 门禁不红，只有人眼逐张看才能发现。这里把它变成机器可查的断言。
         // ================================================================
         {
-            var zhPrinter = new ChineseCardPrinter();
+            // 必须带 catalog 的词表：卡池自定义计数器（earth_rite / amulet_cnt …）
+            // 的中文名只存在于 pack.json 的 counters[].name_chs，
+            // 用无参构造就退化成把英文内码原样印到卡面上。
+            var zhPrinter = new ChineseCardPrinter(catalog.Glossary);
             var faceBad = new List<string>();
             foreach (var card in catalog.AllCards.Values.OrderBy(x => x.CardId))
             {

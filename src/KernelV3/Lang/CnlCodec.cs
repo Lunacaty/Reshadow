@@ -163,6 +163,7 @@ public static class CnlCodec
         ("pool_spawn ", "Pool spawn "),
         ("gain_shadows ", "Gain shadows "),
         ("gain_earth_sigil ", "Gain Earth Sigil "),
+        ("spend_earth_sigil ", "Spend Earth Sigil "),
         ("add_to_hand ", "Add to hand "),
         ("recover_sep ", "Recover SEP "),
         ("recover_pp ", "Recover PP "),

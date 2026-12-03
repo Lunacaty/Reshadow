@@ -16,6 +16,8 @@ internal sealed class DashboardRuns : IDisposable
     private CancellationTokenSource _cancellation;
     private Task _task;
     private Guid? _active;
+    /// <summary>每个 run.json 的 (mtime, length)，用于增量重扫。</summary>
+    private readonly Dictionary<string, (DateTime Mtime, long Length)> _stamps = new(StringComparer.OrdinalIgnoreCase);
 
     internal DashboardRuns(string folder)
     {
@@ -27,7 +29,14 @@ internal sealed class DashboardRuns : IDisposable
             {
                 var run = JsonSerializer.Deserialize<DashboardRun>(File.ReadAllText(file), SearchSettings.JsonOptions);
                 if (run == null || file != PathFor(run.Id, "run")) continue;
-                _history[run.Id] = run.Status is "running" or "cancelling"
+                // "running" 有两种来源：
+                //   ① 本服务自己启动的任务 —— 进程重启后它必然已中断；
+                //   ② 外部 CLI（--run-sv2-01-meta 等）实时写入的任务 —— 它不受本服务生命周期约束。
+                // 对 ② 若一律改判 interrupted，网页就会把正在跑的演化显示成「已中断」。
+                // 用文件新鲜度区分：近 10 分钟仍有写入的 running 记录视为存活。
+                bool freshlyWritten = run.Status is "running"
+                    && (DateTimeOffset.UtcNow - File.GetLastWriteTimeUtc(file)).TotalMinutes < 10;
+                _history[run.Id] = run.Status is "running" or "cancelling" && !freshlyWritten
                     ? run with { Status = "interrupted", Error = "服务在实验完成前退出。", Ended = File.GetLastWriteTimeUtc(file) }
                     : run;
             }
@@ -45,11 +54,56 @@ internal sealed class DashboardRuns : IDisposable
 
     internal object History()
     {
+        // 外部 CLI（--run-sv2-01-meta 等）会把进度实时写进磁盘，本服务不参与它的生命周期。
+        // 若只返回构造时加载的 _history，那些新记录永远看不到，页面会一直停在旧实验上。
+        // 因此每次查询前先做一次轻量重扫：按 mtime+长度判断哪些文件变过，只重读这些。
+        RefreshFromDisk();
         lock (_gate) return _history.Values.OrderByDescending(r => r.Started).Select(r => new
         {
             r.Id, r.Preset, r.Status, r.Started, r.Ended, r.Progress, r.HasReport, r.HasSample,
             Groups = r.Settings.Ais.Select(x => x.Id).ToArray(), r.Settings.Seed,
         }).ToArray();
+    }
+
+    /// <summary>把磁盘上新增或改动过的 .run.json 重新读入内存（增量，不整目录反序列化）。</summary>
+    private void RefreshFromDisk()
+    {
+        Dictionary<string, (DateTime Mtime, long Length)> seen;
+        try
+        {
+            seen = new DirectoryInfo(_folder).EnumerateFiles("*.run.json")
+                .ToDictionary(f => f.FullName, f => (f.LastWriteTimeUtc, f.Length), StringComparer.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return;
+        }
+
+        foreach (var (path, stamp) in seen)
+        {
+            bool unchanged;
+            lock (_gate) unchanged = _stamps.TryGetValue(path, out var prev) && prev == stamp;
+            if (unchanged) continue;
+            try
+            {
+                var run = JsonSerializer.Deserialize<DashboardRun>(File.ReadAllText(path), SearchSettings.JsonOptions);
+                if (run == null || path != PathFor(run.Id, "run")) continue;
+                bool freshlyWritten = run.Status is "running"
+                    && (DateTimeOffset.UtcNow - File.GetLastWriteTimeUtc(path)).TotalMinutes < 10;
+                var normalized = run.Status is "running" or "cancelling" && !freshlyWritten
+                    ? run with { Status = "interrupted", Error = "服务在实验完成前退出。", Ended = File.GetLastWriteTimeUtc(path) }
+                    : run;
+                lock (_gate)
+                {
+                    _history[run.Id] = normalized;
+                    _stamps[path] = stamp;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or JsonException)
+            {
+                Console.Error.WriteLine($"无法读取本地实验记录 {Path.GetFileName(path)}。{ex.Message}");
+            }
+        }
     }
 
     internal string DataFile(Guid id, string kind)

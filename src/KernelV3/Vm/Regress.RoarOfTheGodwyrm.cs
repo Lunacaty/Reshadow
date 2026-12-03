@@ -23,9 +23,10 @@ public static partial class Regress
 
     private static void PlayPointPaymentsAndDeckBanish(Action<string, bool, string> check)
     {
-        string data = Directory.GetParent(CardPackLoader.ResolvePacksRoot()).FullName;
-        var config = PoolConfigLoader.LoadPool(Path.Combine(data, "pools", "official-sv1.pool.json"));
-        var built = CardPoolBuilder.Build(config, new Dictionary<string, CardPackDef>());
+        string data = CardPackLoader.ResolveDataRoot();
+        var config = PoolConfigLoader.LoadPool(Path.Combine(data, "一代", "一代.pool.json"));
+        var catalog = ShadowverseFan.KernelV3.Packs.GlobalCatalog.LoadAll(CardPackLoader.ResolveDataRoot());
+        var built = CardPoolBuilder.Build(config, catalog.Packs);
         if (!built.Ok)
         {
             check("RGW 实付能量点与牌库放逐", false, string.Join(" | ", built.Errors));

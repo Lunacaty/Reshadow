@@ -109,9 +109,16 @@ internal sealed class Arena(CardPoolRuntime runtime, int maxDecisions)
     /// <summary>
     /// 受控合法动作枚举：对融合（FuseCards）避免 2^8=256 种材料子集的指数级爆炸，每个融合主体仅保留单材料与最多 2 种双/全材料代表组合。
     /// </summary>
-    internal static List<PlayerAction> SmartLegalActions(MatchRunner runner)
+    internal static List<PlayerAction> SmartLegalActions(MatchRunner runner, bool capForFixedPolicy = true)
     {
         using var timing = Omega.OmegaTiming.Begin("legal-actions");
+        if (!capForFixedPolicy)
+        {
+            var full = LegalActions(runner);
+            Omega.OmegaTiming.Count("legal-candidates-before-cap", full.Count);
+            Omega.OmegaTiming.Count("legal-candidates-after-cap", full.Count);
+            return full;
+        }
         var actions = runner.GetLegalActions();
         var fuseGroups = actions.Where(x => x.Kind == PlayerActionKind.FuseCards).GroupBy(x => x.Subject).ToArray();
         foreach (var group in fuseGroups)
@@ -131,11 +138,12 @@ internal sealed class Arena(CardPoolRuntime runtime, int maxDecisions)
                     actions.Add(new PlayerAction { Kind = PlayerActionKind.FuseCards, Subject = group.Key, Materials = all });
             }
         }
+        Omega.OmegaTiming.Count("legal-candidates-before-cap", actions.Count);
         if (actions.Count > Omega.OmegaEncoder.MaxActions)
         {
             int maxAct = Omega.OmegaEncoder.MaxActions;
             Omega.OmegaTiming.Count("pruned-legal-actions", actions.Count - maxAct);
-            actions = actions
+            var ranked = actions
                 .OrderBy(a => a.Kind switch
                 {
                     PlayerActionKind.EndTurn => 0,
@@ -148,9 +156,12 @@ internal sealed class Arena(CardPoolRuntime runtime, int maxDecisions)
                     PlayerActionKind.EngageAmulet => 7,
                     _ => 8,
                 })
-                .Take(maxAct)
-                .ToList();
+                .ToArray();
+            foreach (var group in ranked.Skip(maxAct).GroupBy(a => a.Kind))
+                Omega.OmegaTiming.Count($"pruned-legal-{group.Key}", group.Count());
+            actions = ranked.Take(maxAct).ToList();
         }
+        Omega.OmegaTiming.Count("legal-candidates-after-cap", actions.Count);
         return actions;
     }
 

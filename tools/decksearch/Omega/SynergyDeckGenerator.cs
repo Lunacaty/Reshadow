@@ -4,6 +4,8 @@ using System.Linq;
 using ShadowverseFan.DeckSearch.Omega;
 using ShadowverseFan.KernelV3.Ast;
 using ShadowverseFan.KernelV3.Packs;
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 
 namespace ShadowverseFan.DeckSearch;
 
@@ -15,6 +17,12 @@ namespace ShadowverseFan.DeckSearch;
 /// </summary>
 internal sealed class SynergyDeckGenerator
 {
+    private sealed class SynergyMatrices
+    {
+        internal readonly ConditionalWeakTable<IReadOnlyDictionary<int, CardSemanticProfile>,
+            ConcurrentDictionary<string, double[,]>> ByProfiles = new();
+    }
+    private static readonly ConditionalWeakTable<CardPoolRuntime, SynergyMatrices> Matrices = new();
     private readonly CardPoolRuntime _runtime;
     private readonly CardPool _view;
     private readonly AiSettings _ai;
@@ -88,10 +96,18 @@ internal sealed class SynergyDeckGenerator
 
         _profiles = _eligible.Select(c => sharedProfiles[c.CardId]).ToArray();
         int n = _eligible.Length;
-        _synergy = new double[n, n];
-        for (int i = 0; i < n; i++)
-            for (int j = 0; j < n; j++)
-                _synergy[i, j] = AstCardRoleScanner.ComputePairSynergy(_profiles[i], _eligible[i], _profiles[j], _eligible[j]);
+        // Rule pools and their semantic profiles are frozen for the lifetime of a run.
+        // Required-copy constraints change the projection, while this pair matrix stays identical.
+        var matrices = Matrices.GetValue(runtime, _ => new()).ByProfiles.GetValue(sharedProfiles, _ => new());
+        string matrixKey = string.Join(",", _eligible.Select(c => c.CardId));
+        _synergy = matrices.GetOrAdd(matrixKey, _ =>
+        {
+            var matrix = new double[n, n];
+            for (int i = 0; i < n; i++)
+                for (int j = 0; j < n; j++)
+                    matrix[i, j] = AstCardRoleScanner.ComputePairSynergy(_profiles[i], _eligible[i], _profiles[j], _eligible[j]);
+            return matrix;
+        });
     }
 
     public bool SatisfiesConstraints(ConstructedDeck deck)
@@ -260,7 +276,7 @@ internal sealed class SynergyDeckGenerator
         };
         var prof = DeckRuleResolver.ResolveAndValidate(deck, _view);
         if (!prof.IsValid || !SatisfiesConstraints(deck)) return null;
-        string key = string.Join(",", deck.Cards.Select(c => $"{c.cardId}x{c.count}"));
+        string key = OmegaEvidence.DeckKey(deck);
         return new Candidate(_ai, deck, prof, key);
     }
 }

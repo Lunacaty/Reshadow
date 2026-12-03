@@ -12,17 +12,26 @@ namespace ShadowverseFan.DeckSearch;
 
 internal static class Dashboard
 {
-    private sealed record Preset(string Id, string Name, string PoolFile, string[] Clans);
+    private sealed record Preset(string Id, string Name, string PoolId, string[] Clans);
     private sealed record StartRequest(string Preset, SearchSettings Settings);
     private sealed record CatalogCard(int Id, string Name, string Pack, string Clan, string Kind, int Cost);
     private sealed record Catalog(string[] Packs, IReadOnlyList<CatalogCard> Cards);
 
     private static readonly Preset[] Presets =
     [
-        new("legends-rise", "二代第一弹 · 传说揭幕 (Omega)", "official-standard.pool.json", ["精灵", "皇家护卫", "巫师", "龙族", "梦魇", "主教", "超越者"]),
-        new("standard", "二代官方全卡池", "official-standard.pool.json", ["精灵", "皇家护卫", "巫师", "龙族", "梦魇", "主教", "超越者"]),
-        new("sv1", "一代卡池", "sv1.pool.json", ["精灵", "皇家护卫", "巫师", "龙族", "死灵术士", "吸血鬼", "主教", "复仇者"]),
+        // 卡池现在落在 data/<卡池>/<卡池>.pool.json 的两层结构里，
+        // 旧的 data/pools/*.pool.json 已不存在（数据目录重构遗留）。
+        new("legends-rise", "二代第一弹 · 传说揭幕 (Omega)", "二代", ["精灵", "皇家护卫", "巫师", "龙族", "梦魇", "主教", "超越者"]),
+        new("standard", "二代全卡池", "二代", ["精灵", "皇家护卫", "巫师", "龙族", "梦魇", "主教", "超越者"]),
+        new("sv1", "一代卡池", "一代", ["精灵", "皇家护卫", "巫师", "龙族", "死灵术士", "吸血鬼", "主教", "复仇者"]),
     ];
+
+    /// <summary>卡池文件在新结构里的位置：data/&lt;卡池&gt;/&lt;卡池&gt;.pool.json。</summary>
+    private static string PoolPath(string root, Preset p)
+        => Path.Combine(root, "data", p.PoolId, p.PoolId + ".pool.json");
+
+    /// <summary>CardPackLoader.LoadAll 的扫描根是 data（data/&lt;卡池&gt;/&lt;卡包&gt;/pack.json）。</summary>
+    private static string PacksRoot(string root) => Path.Combine(root, "data");
 
     internal static int Start(string[] args)
     {
@@ -36,9 +45,14 @@ internal static class Dashboard
             Args = [], ContentRootPath = AppContext.BaseDirectory,
         });
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
+        // 默认只绑 loopback：实验台是本机开发工具，不该无意中暴露到局域网。
+        // 部署到云端并需要用隧道（cloudflared 等）访问时，显式设
+        // DECKSEARCH_WEB_ALLOW_HOST=<隧道域名> 即可同时放开监听与 Host 校验。
+        string allowHost = Environment.GetEnvironmentVariable("DECKSEARCH_WEB_ALLOW_HOST")?.Trim() ?? "";
+        bool tunnelMode = allowHost.Length > 0;
         builder.WebHost.ConfigureKestrel(o =>
         {
-            o.Listen(IPAddress.Loopback, port);
+            o.Listen(tunnelMode ? IPAddress.Any : IPAddress.Loopback, port);
             o.Limits.MaxRequestBodySize = 1024 * 1024;
         });
         var app = builder.Build();
@@ -47,7 +61,11 @@ internal static class Dashboard
 
         app.Use(async (context, next) =>
         {
-            if (context.Request.Host.Port != port || context.Request.Host.Host is not ("127.0.0.1" or "localhost"))
+            bool hostOk = context.Request.Host.Host is "127.0.0.1" or "localhost"
+                || (tunnelMode && string.Equals(context.Request.Host.Host, allowHost, StringComparison.OrdinalIgnoreCase));
+            // 隧道场景下外部端口由隧道决定，不再等于本地端口。
+            bool portOk = tunnelMode || context.Request.Host.Port == port;
+            if (!hostOk || !portOk)
             {
                 context.Response.StatusCode = StatusCodes.Status400BadRequest;
                 return;
@@ -77,8 +95,8 @@ internal static class Dashboard
                 // 目录接口始终加载底层赛制全量可用卡包（如 sv2-basic ~ sv2-10），供实验台界面自由勾选子集卡包！
                 var pool = (new SearchSettings
                 {
-                    PoolFile = Path.Combine(root, "data", "pools", preset.PoolFile),
-                    PacksDirectory = Path.Combine(root, "data", "packs"),
+                    PoolFile = PoolPath(root, preset),
+                    PacksDirectory = PacksRoot(root),
                     EnabledPacks = null,
                 }).LoadPool(root);
                 var view = pool.ToCardPoolView();
@@ -183,7 +201,7 @@ internal static class Dashboard
 
     private static SearchSettings NormalizeWebSettings(string root, Preset preset, SearchSettings options)
     {
-        string poolPath = Path.Combine(root, "data", "pools", preset.PoolFile);
+        string poolPath = PoolPath(root, preset);
         var sourcePool = PoolConfigLoader.LoadPool(poolPath);
         var validPackSet = sourcePool.EnabledPackIds
             .Where(p => !p.StartsWith("testset", StringComparison.OrdinalIgnoreCase))
@@ -197,14 +215,18 @@ internal static class Dashboard
         if (effectivePacks is { Length: 0 })
             effectivePacks = null;
         if (preset.Id == "legends-rise" && effectivePacks == null)
-            effectivePacks = ["sv2-basic", "sv2-01"];
+        {
+            // 「二代第一弹」= 传说揭幕 + 基本卡；旧的 sv2-basic / sv2-01 是已废弃的包名。
+            var firstSet = validPackSet.Where(p => p is "传说揭幕" or "基本卡").ToArray();
+            effectivePacks = firstSet.Length > 0 ? firstSet : null;
+        }
         else if (preset.Id == "standard" && effectivePacks == null)
             effectivePacks = validPackSet.Order(StringComparer.OrdinalIgnoreCase).ToArray();
 
         return options with
         {
             PoolFile = poolPath,
-            PacksDirectory = Path.Combine(root, "data", "packs"),
+            PacksDirectory = PacksRoot(root),
             EnabledPacks = effectivePacks,
         };
     }
@@ -218,8 +240,8 @@ internal static class Dashboard
         int groups = settings.Ais.Length;
         var resolved = settings with
         {
-            PoolFile = Path.Combine(root, "data", "pools", preset.PoolFile),
-            PacksDirectory = Path.Combine(root, "data", "packs"),
+            PoolFile = PoolPath(root, preset),
+            PacksDirectory = PacksRoot(root),
         };
         bool isOmegaPreset = preset.Id is "legends-rise" or "standard" && resolved.ShouldUseOmega(root);
         if (groups > 16 || settings.Workers > 32 || settings.Generations > (isOmegaPreset ? 24 : 250)
@@ -269,8 +291,12 @@ internal static class Dashboard
     {
         foreach (string path in new[] { Directory.GetCurrentDirectory(), AppContext.BaseDirectory })
             for (var dir = new DirectoryInfo(path); dir != null; dir = dir.Parent)
+                // 数据目录已改为 data/<卡池>/<卡包>/pack.json 两层结构，
+                // 旧守卫仍硬性要求 data/packs 存在，导致新布局下永远定位不到 game 根、
+                // 实验台一启动就抛「请从 Reshadow 的 game 目录启动」。
+                // project.godot 已足以区分 game 根与仓库根，data 只做存在性确认。
                 if (File.Exists(Path.Combine(dir.FullName, "project.godot"))
-                    && Directory.Exists(Path.Combine(dir.FullName, "data", "packs"))) return dir.FullName;
+                    && Directory.Exists(Path.Combine(dir.FullName, "data"))) return dir.FullName;
         throw new DirectoryNotFoundException("请从 Reshadow 的 game 目录启动实验台。");
     }
 }

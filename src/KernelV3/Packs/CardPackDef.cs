@@ -115,7 +115,7 @@ public sealed class CardPackDef
     /// 原生卡池 ID：本卡包在它的原生卡池里处于锁定（不可踢出）状态。
     /// 这是「卡包不能脱离原生卡池」那条铁律的落点。
     /// </summary>
-    public string NativePoolId { get; init; } = "standard";
+    public string NativePoolId { get; init; } = "二代";
 
     public List<string> Dependencies { get; init; } = new();
 

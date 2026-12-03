@@ -100,9 +100,15 @@ public static partial class Regress
                 "If both players have 10 max play points, add a Sweetness of Voracity to your hand.";
             var r = comp.Compile(card);
             bool compiled = r.Ok;
-            var condAbility = r.Abilities.FirstOrDefault(a => a.Trigger?.Event == CoreEvent.OnPlay
-                                                              && a.Condition is not ConstBoolExpr cb0);
-            string cond = condAbility != null ? AstCanonicalPrinter.PrintBoolExpr(condAbility.Condition) : "<none>";
+            // 这张卡的 "If ..." 只修饰最后一句，不是整条 Fanfare 的前置条件，
+            // 所以编译器把它落成 body 里的 ConditionalNode（fanfare 无条件入口）。
+            // 断言只关心「条件表达式本身是两侧合取」，两处都要找。
+            var condExpr = r.Abilities
+                .Where(a => a.Condition is not ConstBoolExpr)
+                .Select(a => a.Condition)
+                .Concat(r.Abilities.SelectMany(a => InnerConditions(a.Body)))
+                .FirstOrDefault();
+            string cond = condExpr != null ? AstCanonicalPrinter.PrintBoolExpr(condExpr) : "<none>";
             bool twoSides = cond.Contains("@self") && cond.Contains("@opp");
             Chk("both-6 真实卡 10304120 的条件是两侧合取",
                 compiled && twoSides, "ok=" + compiled + " cond=" + cond);
@@ -229,6 +235,21 @@ public static partial class Regress
         st.TurnNumber = 5;
         vm.CurrentTurnOwner = 0;
         return st;
+    }
+
+    /// <summary>递归收集 body 里所有 ConditionalNode 的条件表达式。</summary>
+    private static IEnumerable<BoolExpr> InnerConditions(IReadOnlyList<EffectNode> body)
+    {
+        if (body == null) yield break;
+        foreach (var node in body)
+        {
+            if (node is ConditionalNode c)
+            {
+                yield return c.Condition;
+                foreach (var inner in InnerConditions(c.Then)) yield return inner;
+                foreach (var inner in InnerConditions(c.Else)) yield return inner;
+            }
+        }
     }
 
     private static Lexicon BothLexicon()

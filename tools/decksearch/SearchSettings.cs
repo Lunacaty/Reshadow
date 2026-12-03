@@ -65,10 +65,53 @@ internal sealed record SearchSettings
             && Omega.OmegaEncoder.CanonicalClans.Contains(a.LeaderClan, StringComparer.OrdinalIgnoreCase));
     }
 
+    /// <summary>
+    /// 在 data/&lt;池名&gt;/&lt;池名&gt;.pool.json 里按文件名主干查找卡池。
+    /// 新结构把池文件放进与池同名的目录，旧配置里的 data/pools/xxx.pool.json 已不存在。
+    /// </summary>
+    private static string FindPoolFileByStem(string configDirectory, string stem)
+    {
+        try
+        {
+            string dataRoot = Path.GetFullPath(Path.Combine(configDirectory, "data"), configDirectory);
+            if (!Directory.Exists(dataRoot)) return null;
+            foreach (string dir in Directory.GetDirectories(dataRoot))
+            {
+                string sameName = Path.Combine(dir, stem + ".pool.json");
+                if (File.Exists(sameName)) return sameName;
+            }
+            foreach (string file in Directory.GetFiles(dataRoot, "*.pool.json", SearchOption.AllDirectories))
+            {
+                if (string.Equals(Path.GetFileNameWithoutExtension(file), stem, StringComparison.OrdinalIgnoreCase))
+                    return file;
+            }
+        }
+        catch { }
+        return null;
+    }
+
     internal CardPoolRuntime LoadPool(string configDirectory)
     {
         string packs = Path.GetFullPath(PacksDirectory, configDirectory);
         string pool = Path.GetFullPath(PoolFile, configDirectory);
+
+        // 数据目录现在是 data/<卡池>/<卡包>/pack.json 的两层结构，
+        // 而历史配置里 PacksDirectory 写的是旧的 data/packs。
+        // 旧目录不存在时回退到 data 根，否则 --run-sv2-01-meta 这类
+        // 内置默认路径会直接报「卡池引用了不存在的卡包」。
+        if (!Directory.Exists(packs))
+        {
+            string dataRoot = Path.GetFullPath(Path.Combine(configDirectory, "data"), configDirectory);
+            if (Directory.Exists(dataRoot)) packs = dataRoot;
+        }
+
+        // 卡池文件同理：新结构在 data/<池名>/<池名>.pool.json。
+        if (!File.Exists(pool))
+        {
+            string byName = FindPoolFileByStem(configDirectory, Path.GetFileNameWithoutExtension(PoolFile));
+            if (byName != null) pool = byName;
+        }
+
         if (!Directory.Exists(packs)) throw new DirectoryNotFoundException(packs);
         if (!File.Exists(pool)) throw new FileNotFoundException("找不到卡池配置。", pool);
         var source = PoolConfigLoader.LoadPool(pool);
