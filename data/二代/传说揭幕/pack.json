@@ -1568,7 +1568,7 @@
       "attack": 1,
       "life": 4,
       "source_format": "py_ast",
-      "text": "card 10153110 \"蓝蔷薇千金·赛蕾丝\" (Follower, clan=梦魇, cost=4, atk=2, life=5, rarity=4):\n    keywords: [ward, drain]\n    turn_end turn=Self:\n        grant_keyword barrier to $self\n        if is SuperEvolved:\n            buff self:board<Follower> other All +0/+2",
+      "text": "card 10153110 \"蓝蔷薇千金·赛蕾丝\" (Follower, clan=梦魇, cost=4, atk=1, life=4, rarity=3):\n    keywords: [bane]\n    turn_end turn=Self:\n        if is SuperEvolved:\n            restore 4 life to self:leader\n        else:\n            restore 2 life to self:leader\n        grant_keyword barrier to $self",
       "keywords": [
         "Bane"
       ],
