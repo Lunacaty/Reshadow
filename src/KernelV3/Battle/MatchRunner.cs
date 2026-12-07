@@ -67,6 +67,11 @@ public sealed partial class MatchRunner
             runner._vm.CurrentTurnOwner = clonedState.ActivePlayer;
         return runner;
     }
+
+    /// <summary>Attach to a cloned opening after BattleStart choices have resolved.</summary>
+    internal static MatchRunner AttachMulligan(BattleState clonedState)
+        => new(clonedState) { Phase = MatchPhase.Mulligan };
+
     public int ActivePlayer => _state.ActivePlayer;
     public int TurnNumber => _state.PlayerTurnNumber(_state.ActivePlayer);
 

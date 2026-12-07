@@ -155,6 +155,7 @@ public static class CardPackLoader
                     DeckModifiers = ParseDeckMods(c),
                     AltModes = alt,
                     Rarity = Int(c, "rarity", 0),
+                    History = ParseHistory(c),
                 });
             }
         }
@@ -311,6 +312,45 @@ public static class CardPackLoader
                 TargetClan = Str(x, "clan"),
                 StackPerCopy = Bool(x, "stack_per_copy", false),
                 ExclusiveGroup = Str(x, "exclusive_group"),
+            });
+        }
+        return list;
+    }
+
+    private static List<CardHistoryEntry> ParseHistory(JsonElement e)
+    {
+        var list = new List<CardHistoryEntry>();
+        if (!e.TryGetProperty("history", out var arr) || arr.ValueKind != JsonValueKind.Array) return list;
+        foreach (var h in arr.EnumerateArray())
+        {
+            if (h.ValueKind != JsonValueKind.Object) continue;
+            var kind = Int(h, "kind", 1) switch
+            {
+                2 => CardKind.Amulet,
+                3 => CardKind.Spell,
+                4 => CardKind.Crest,
+                5 => CardKind.Faith,
+                _ => CardKind.Follower,
+            };
+            list.Add(new CardHistoryEntry
+            {
+                Label = Str(h, "label"),
+                SavedAt = Str(h, "saved_at"),
+                NameEng = PickName(h),
+                NameChs = Str(h, "name_chs"),
+                Kind = kind,
+                IsToken = Bool(h, "is_token", false),
+                Clan = Str(h, "clan") is { Length: > 0 } cl ? cl : "中立",
+                Traits = ParseStringList(h, "traits"),
+                Keywords = ParseStringList(h, "keywords"),
+                Cost = Int(h, "cost", 0),
+                Attack = Int(h, "attack", 0),
+                Life = Int(h, "life", 0),
+                EvolvedStats = ReadEvolutionStats(h, "evolved"),
+                SuperEvolvedStats = ReadEvolutionStats(h, "super_evolved"),
+                Rarity = Int(h, "rarity", 0),
+                SourceFormat = Str(h, "source_format") is { Length: > 0 } sf ? sf : "py_ast",
+                Text = Str(h, "text"),
             });
         }
         return list;

@@ -214,6 +214,20 @@ public partial class BoardUnitWidget : Control
 
     private bool _hideEvolveVisual;
 
+    /// <summary>未播屏障赋予动画前暂隐屏障外框。</summary>
+    public bool HideBarrierVisual
+    {
+        get => _hideBarrierVisual;
+        set
+        {
+            if (_hideBarrierVisual == value) return;
+            _hideBarrierVisual = value;
+            QueueRedraw();
+        }
+    }
+
+    private bool _hideBarrierVisual;
+
     /// <summary>
     /// 接收动画状态。
     ///
@@ -597,7 +611,7 @@ public partial class BoardUnitWidget : Control
         }
 
         if (Has("ward")) Frame("frame_ward");
-        if (Has("barrier")) Frame("frame_barrier");
+        if (!HideBarrierVisual && Has("barrier")) Frame("frame_barrier");
         if (Has("ambush")) Frame("frame_ambush");
         if (Has("intimidate")) Frame("frame_intimidate");
         if (Has("aura")) Frame("frame_aura");
@@ -1232,6 +1246,23 @@ public partial class BoardUnitWidget : Control
     private void DrawAbilityBadge(Vector2 c, Font font)
     {
         var badges = CollectBottomCenterBadges();
+        float glow = _motion.TriggerGlow;
+
+        // 监听效果发动时：底部绿色小旗子向外发一圈翠绿光环并高亮旗面
+        if (glow > 0.01f)
+        {
+            float progress = 1f - glow;
+            float ringR = 10f + progress * 24f;
+            DrawCircle(c, 13f + progress * 4f, new Color(0.13f, 0.90f, 0.45f, 0.32f * glow));
+            DrawArc(c, ringR, 0f, Mathf.Tau, 32, new Color(0.30f, 1.0f, 0.60f, 0.92f * glow), 2.6f);
+            DrawArc(c, ringR * 0.72f, 0f, Mathf.Tau, 24, new Color(0.85f, 1.0f, 0.90f, 0.65f * glow), 1.4f);
+            if (badges.Any(b => b.Kind == "triggered") || badges.Count == 0)
+            {
+                DrawGreenFlagIcon(c, 1f);
+                return;
+            }
+        }
+
         if (badges.Count == 0) return;
 
         const float Period = 2.0f;

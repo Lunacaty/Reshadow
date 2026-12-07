@@ -79,6 +79,31 @@ public sealed class CardRawEntry
 
     /// <summary>稀有度：1=青铜 2=白银 3=黄金 4=虹彩 0=未标注（只影响卡框配色）。</summary>
     public int Rarity { get; init; }
+
+    /// <summary>卡牌历史版本列表（最新在前），供 DIY 修改留档与快速版本切换。</summary>
+    public List<CardHistoryEntry> History { get; init; } = new();
+}
+
+/// <summary>单张卡牌的历史版本快照。</summary>
+public sealed class CardHistoryEntry
+{
+    public string Label { get; init; } = "";
+    public string SavedAt { get; init; } = "";
+    public string NameEng { get; init; } = "";
+    public string NameChs { get; init; } = "";
+    public CardKind Kind { get; init; } = CardKind.Follower;
+    public bool IsToken { get; init; }
+    public string Clan { get; init; } = "中立";
+    public List<string> Traits { get; init; } = new();
+    public List<string> Keywords { get; init; } = new();
+    public int Cost { get; init; }
+    public int Attack { get; init; }
+    public int Life { get; init; }
+    public EvolutionStats? EvolvedStats { get; init; }
+    public EvolutionStats? SuperEvolvedStats { get; init; }
+    public int Rarity { get; init; }
+    public string SourceFormat { get; init; } = "py_ast";
+    public string Text { get; init; } = "";
 }
 
 public sealed class AltModeRawEntry

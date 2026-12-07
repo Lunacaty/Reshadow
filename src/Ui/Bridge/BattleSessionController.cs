@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using ShadowverseFan.DeckSearch;
 using ShadowverseFan.KernelV3.Ast;
 using ShadowverseFan.KernelV3.Battle;
 using ShadowverseFan.KernelV3.Core;
@@ -29,9 +30,20 @@ public sealed class BattleSessionController
     /// <summary>我方玩家 id（本地视角）。</summary>
     public int MyPlayerId { get; }
 
+    /// <summary>请求的 AI 模式与当前实际生效的 AI 标签（供 UI 展示）。</summary>
+    public OpponentAiMode RequestedAiMode { get; }
+    public string ActiveAiLabel { get; }
+    public bool IsUsingOmegaAi => _omegaAgent != null;
+
+    private readonly ITacticalAgent _omegaAgent;
+    private readonly PublicHandTracker _aiHandTracker;
+    private int _aiStepCounter;
+    private readonly int _matchSeed;
+
     public BattleSessionController(GameSessionStore store, ConstructedDeck myDeck,
                                    ConstructedDeck foeDeck, int seed = 0,
-                                   bool startInMulligan = false, int firstPlayer = 0)
+                                   bool startInMulligan = false, int firstPlayer = 0,
+                                   OpponentAiMode aiMode = OpponentAiMode.OmegaFast)
     {
         Store = store ?? throw new ArgumentNullException(nameof(store));
         Store.Initialize();
@@ -40,6 +52,8 @@ public sealed class BattleSessionController
                    ?? throw new InvalidOperationException("找不到卡池：" + myDeck.PoolId);
 
         MyPlayerId = 0;
+        _matchSeed = seed;
+        RequestedAiMode = aiMode;
 
         State = pool.CreateBattleState(seed);
         Runner = new MatchRunner(State, State.Schema);
@@ -54,7 +68,16 @@ public sealed class BattleSessionController
 
         // firstPlayer 由开局界面传入：0 = 我方先手，1 = 我方后手（AI 先手）。
         // 内核按 State.FirstPlayer 决定后手补偿，不再写死玩家 0 先手。
-        Runner.StartWithConstructedDecks(pool, firstPlayer, myDeck, foeDeck ?? myDeck);
+        var effectiveFoeDeck = foeDeck ?? myDeck;
+        Runner.StartWithConstructedDecks(pool, firstPlayer, myDeck, effectiveFoeDeck);
+
+        _omegaAgent = OmegaBattleAiProvider.TryCreateAgent(pool, effectiveFoeDeck, aiMode, out string label);
+        ActiveAiLabel = label;
+        if (_omegaAgent != null)
+        {
+            _aiHandTracker = new PublicHandTracker(1 - MyPlayerId);
+            _aiHandTracker.RecordPreMulliganHand(State);
+        }
 
         if (startInMulligan)
             ResolveAiPendingIfAny();
@@ -630,12 +653,40 @@ public sealed class BattleSessionController
         if (!IsPvpMatch && !IsRemote)
         {
             int foeId = 1 - MyPlayerId;
-            var foeReturn = Hand(foeId).Where(c => c.Cost >= 5).ToList();
+            List<RuntimeEntity> foeReturn = null;
+            if (_omegaAgent != null)
+            {
+                try
+                {
+                    var hand = Hand(foeId);
+                    var idxs = _omegaAgent.Mulligan(State, foeId);
+                    if (idxs != null && idxs.Length > 0)
+                    {
+                        foeReturn = idxs
+                            .Where(i => i >= 0 && i < hand.Count)
+                            .Distinct()
+                            .Select(i => hand[i])
+                            .ToList();
+                    }
+                    else
+                    {
+                        foeReturn = new List<RuntimeEntity>();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("[OmegaAI] Mulligan 推理异常，回退默认换牌：" + ex.Message);
+                    foeReturn = null;
+                }
+            }
+
+            foeReturn ??= Hand(foeId).Where(c => c.Cost >= 5).ToList();
             if (foeReturn.Count > 0)
                 Runner.Mulligan(foeId, foeReturn);
         }
 
         Runner.ConfirmMulligan();
+        _aiHandTracker?.RecordPostMulliganHand(State);
         ResolveAiPendingIfAny();
     }
 
@@ -652,7 +703,25 @@ public sealed class BattleSessionController
             if (Runner.PendingChoice.PlayerId == MyPlayerId) return;
             if (++guard > 200) break;
 
-            var chosen = FirstLegalChoicePolicy.Instance.Select(State, Runner.PendingChoice);
+            int[] chosen = null;
+            if (_omegaAgent != null)
+            {
+                try
+                {
+                    _aiHandTracker?.Sync(State, midAbilityPending: true);
+                    chosen = _omegaAgent.AnswerPendingChoice(Runner, Runner.PendingChoice, _aiHandTracker);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("[OmegaAI] PendingChoice 推理异常，回退默认选择：" + ex.Message);
+                    chosen = null;
+                }
+            }
+            if (chosen == null || chosen.Length == 0)
+            {
+                var fallback = FirstLegalChoicePolicy.Instance.Select(State, Runner.PendingChoice);
+                chosen = fallback is int[] arr ? arr : fallback.ToArray();
+            }
             Runner.SubmitChoice(Runner.PendingChoice.ChoiceId, chosen);
         }
     }
@@ -790,8 +859,32 @@ public sealed class BattleSessionController
             return false;
         }
 
-        // 优先级：额外PP → 出牌 → 进化 → 启动护符 → 攻击 → 结束回合
+        if (_omegaAgent != null)
+        {
+            try
+            {
+                _aiHandTracker?.Sync(State);
+                var smart = Arena.SmartLegalActions(Runner, capForFixedPolicy: false);
+                var poolActions = smart.Count > 0 ? smart : actions;
+                int stepSeed = Seeds.Combine(_matchSeed == 0 ? 20260418 : _matchSeed, ++_aiStepCounter);
+                int idx = _omegaAgent.ChooseActionIndex(Runner, poolActions, stepSeed, _aiHandTracker);
+                if (idx >= 0 && idx < poolActions.Count)
+                {
+                    Runner.Execute(poolActions[idx]);
+                    InvalidateLegalActions();
+                    ResolveAiPendingIfAny();
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("[OmegaAI] 主阶段推理异常，回退内置 AI：" + ex.Message);
+            }
+        }
+
+        // 优先级：额外PP → 融合 → 出牌 → 进化 → 启动护符 → 攻击 → 结束回合
         var pick = actions.FirstOrDefault(a => a.Kind == PlayerActionKind.UseExtraPp)
+                ?? actions.FirstOrDefault(a => a.Kind == PlayerActionKind.FuseCards)
                 ?? actions.FirstOrDefault(a => a.Kind == PlayerActionKind.PlayCard)
                 ?? actions.FirstOrDefault(a => a.Kind is PlayerActionKind.Evolve or PlayerActionKind.SuperEvolve)
                 ?? actions.FirstOrDefault(a => a.Kind == PlayerActionKind.EngageAmulet)
@@ -800,6 +893,7 @@ public sealed class BattleSessionController
 
         if (pick == null) return false;
         Runner.Execute(pick);
+        InvalidateLegalActions();
         ResolveAiPendingIfAny();
         return true;
     }

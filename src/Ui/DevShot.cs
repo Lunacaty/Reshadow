@@ -133,8 +133,7 @@ public partial class DevShot : Node
     {
         var root = FindRoot();
         GD.Print("[art] root=" + ShadowverseFan.Ui.ContentPaths.Root);
-        GD.Print("[art] path(10001110)=" + ShadowverseFan.Ui.ContentPaths.CardArtPath(10001110)
-                 + " exists=" + System.IO.File.Exists(ShadowverseFan.Ui.ContentPaths.CardArtPath(10001110)));
+        GD.Print("[art] 立绘按卡包存放：data/<卡池>/<卡包>/cards/<卡号>.png");
         root?.OpenBattleForShot(_battleExpanded, _battleBadges, _battleMulligan, _battleBoard);
         if (_demoDamage) root?.PlayDamageDemoForShot();
     }

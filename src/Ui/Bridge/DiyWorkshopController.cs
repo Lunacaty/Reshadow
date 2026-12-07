@@ -62,7 +62,7 @@ public sealed class DiyWorkshopController
     /// 卡池里定义的自定义职业、主战者计数器、卡名对照，
     /// 造卡时必须拿得到，否则造出来的卡在自己的卡池里编译不过。
     /// </summary>
-    public string ActivePoolId { get; private set; } = "standard";
+    public string ActivePoolId { get; private set; } = "二代";
 
     public DiyWorkshopController(GameSessionStore store)
     {
@@ -80,7 +80,7 @@ public sealed class DiyWorkshopController
     /// </summary>
     public void BindPool(string poolId, bool loadSample = false)
     {
-        ActivePoolId = string.IsNullOrWhiteSpace(poolId) ? "standard" : poolId;
+        ActivePoolId = string.IsNullOrWhiteSpace(poolId) ? "二代" : poolId;
 
         CompileContext ctx = null;
         Glossary glossary = Store.Catalog.Glossary;
@@ -805,7 +805,7 @@ public sealed class DiyWorkshopController
     {
         try
         {
-            // 找当前卡池；ActivePoolId 可能是个还没落盘的默认值（"standard"），
+            // 找当前卡池；ActivePoolId 可能是个还没落盘的默认值（"二代"），
             // 那就退到第一个真实存在的卡池，总比静默丢弃强。
             if (!Store.PoolConfigs.TryGetValue(ActivePoolId ?? "", out var cfg))
             {

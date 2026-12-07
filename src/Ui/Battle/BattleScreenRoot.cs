@@ -75,6 +75,8 @@ public partial class BattleScreenRoot : Control
     /// 暂时隐藏金框与进化身材加成。
     /// </summary>
     private readonly HashSet<long> _pendingEvolveVisual = new();
+    private readonly HashSet<long> _pendingEnterIds = new();
+    private readonly HashSet<long> _pendingBarrierVisual = new();
 
     private bool _handExpanded;
     private bool _externalAttackDrag;
@@ -126,13 +128,15 @@ public partial class BattleScreenRoot : Control
         || _ctrl?.IsWaitingForInput == true
         || _ctrl?.IsFinished == true;
 
-    public void Boot(GameSessionStore store, ConstructedDeck mine, ConstructedDeck foe, int firstPlayer = 0)
+    public void Boot(GameSessionStore store, ConstructedDeck mine, ConstructedDeck foe,
+                     int firstPlayer = 0, OpponentAiMode aiMode = OpponentAiMode.OmegaFast)
     {
         _store = store;
         _myDeck = mine;
         _foeDeck = foe;
         _ctrl = new BattleSessionController(store, mine, foe, seed: 0,
-                                            startInMulligan: true, firstPlayer: firstPlayer);
+                                            startInMulligan: true, firstPlayer: firstPlayer,
+                                            aiMode: aiMode);
         BoardUnitWidget.CurrentController = _ctrl;
 
         _lastEventIdx = _ctrl.State.EventLog.Count;
@@ -836,7 +840,8 @@ public partial class BattleScreenRoot : Control
                 bool hasDyingOnThisSide = _dyingProxies.Values.Any(
                     p => p != null && IsInstanceValid(p)
                          && p.Entity != null && p.Entity.PlayerId == playerId);
-                if (!hasDyingOnThisSide)
+                bool hasPendingEnterOnThisSide = boardList.Any(u => _pendingEnterIds.Contains(u.EntityId));
+                if (!hasDyingOnThisSide && !hasPendingEnterOnThisSide)
                     _anims.PlayLayoutReflow(new[] { (long)e.EntityId }, 0.20f);
             }
             w.ApplyMotion(_anims.MotionOf(e.EntityId));
@@ -1048,11 +1053,60 @@ public partial class BattleScreenRoot : Control
                 continue;
             }
 
+            // 合并同一波次连续的群体伤害（如毁灭创造物γ扫场），同波次同时命中，不同能力之间严格轮流播放
+            if (ev.Kind == CoreEvent.OnDamaged)
+            {
+                int j = i + 1;
+                while (j < batch.Count && batch[j].Kind == CoreEvent.OnDamaged) j++;
+                if (j - i > 1)
+                {
+                    EnqueueDamageWave(batch.GetRange(i, j - i));
+                    i = j - 1;
+                    continue;
+                }
+            }
+
             EnqueueEvent(ev);
         }
 
         _lastEventIdx = log.Count;
         _lastHitBySuperEvolved = false;
+    }
+
+    private void EnqueueDamageWave(List<VmEvent> wave)
+    {
+        foreach (var ev in wave)
+        {
+            long sid = ev.Subject?.EntityId ?? -1;
+            int dmg = ev.Amount;
+            if (sid >= 0 && dmg > 0)
+                _pendingLifeDelta[sid] = _pendingLifeDelta.GetValueOrDefault(sid) + dmg;
+        }
+
+        _seq.Enqueue(new Seq()
+            .Do(() =>
+            {
+                foreach (var ev in wave)
+                {
+                    int ownerPid = ev.Subject?.Snapshot?.PlayerId ?? (ev.PlayerId >= 0 ? ev.PlayerId : 1);
+                    long sid = ev.Subject?.EntityId ?? -1;
+                    int dmg = ev.Amount;
+                    Vector2 c = CenterOf(ev.Subject, ownerPid);
+                    if (sid >= 0) c += _anims.MotionOf(sid).LayoutOffset;
+                    _vfx.PlayDamage(c, dmg);
+                    if (dmg > 0) SpawnDamageFloat(c, dmg, false);
+                    if (sid >= 0) _anims.PlayHitShake(sid);
+
+                    if (sid >= 0 && dmg > 0)
+                    {
+                        int left = _pendingLifeDelta.GetValueOrDefault(sid) - dmg;
+                        if (left > 0) _pendingLifeDelta[sid] = left;
+                        else _pendingLifeDelta.Remove(sid);
+                    }
+                }
+                ApplyMotionsToWidgets();
+            })
+            .Wait(0.42f));
     }
 
     private void EnqueueEvent(VmEvent ev)
@@ -1092,6 +1146,7 @@ public partial class BattleScreenRoot : Control
                     .Do(() =>
                     {
                         Vector2 c = CenterOf(ev.Subject, ownerPid);
+                        if (sid >= 0) c += _anims.MotionOf(sid).LayoutOffset;
                         _vfx.PlayDamage(c, dmg);
                         if (dmg > 0) SpawnDamageFloat(c, dmg, false);
                         if (sid >= 0) _anims.PlayHitShake(sid);
@@ -1105,7 +1160,7 @@ public partial class BattleScreenRoot : Control
                             ApplyMotionsToWidgets();
                         }
                     })
-                    .Wait(0.18f));
+                    .Wait(0.36f));
                 break;
             }
 
@@ -1121,6 +1176,7 @@ public partial class BattleScreenRoot : Control
                     .Do(() =>
                     {
                         Vector2 c = CenterOf(ev.Subject, ownerPid);
+                        if (sid >= 0) c += _anims.MotionOf(sid).LayoutOffset;
                         _vfx.PlayHeal(c, heal);
                         if (heal > 0) SpawnDamageFloat(c, heal, true);
 
@@ -1132,7 +1188,7 @@ public partial class BattleScreenRoot : Control
                             ApplyMotionsToWidgets();
                         }
                     })
-                    .Wait(0.16f));
+                    .Wait(0.36f));
                 break;
             }
 
@@ -1236,7 +1292,21 @@ public partial class BattleScreenRoot : Control
                            ?? _ctrl.State.CardDefOf(ev.Subject?.Snapshot?.CardId ?? 0);
                 int pid2 = ev.PlayerId >= 0 ? ev.PlayerId : ownerPid;
                 if (cardDef != null && abDef != null)
-                    _seq.Enqueue(new Seq().Do(() => _toastStack?.PushToast(cardDef, abDef, pid2)));
+                {
+                    var evSubj = ev.Subject;
+                    _seq.Enqueue(new Seq()
+                        .Do(() =>
+                        {
+                            _toastStack?.PushToast(cardDef, abDef, pid2);
+                            if (sid >= 0 && evSubj?.Snapshot?.Zone == ZoneRef.Board)
+                            {
+                                _anims.PlayTriggerGlow(sid);
+                                Vector2 uc = CenterOf(evSubj, ownerPid) + _anims.MotionOf(sid).LayoutOffset;
+                                _vfx.PlayFlagGlow(new Vector2(uc.X, uc.Y + BoardUnitWidget.UnitH * 0.5f - 12f));
+                            }
+                        })
+                        .Wait(0.32f));
+                }
                 break;
             }
 
@@ -1272,7 +1342,7 @@ public partial class BattleScreenRoot : Control
                             string txt = S(da) + "/" + S(dl);
                             if (buff) _vfx.PlayBuff(c, txt); else _vfx.PlayDebuff(c, txt);
                         }
-                    }));
+                    }).Wait(0.26f));
                 }
                 break;
             }
@@ -1281,11 +1351,27 @@ public partial class BattleScreenRoot : Control
             {
                 if (sid >= 0)
                 {
+                    bool isBarrierGrant = string.Equals(ev.CounterName, "barrier", StringComparison.OrdinalIgnoreCase) && ev.Amount > 0;
+                    bool isBarrierBreak = string.Equals(ev.CounterName, "barrier", StringComparison.OrdinalIgnoreCase) && ev.Amount == -1;
+                    if (isBarrierGrant) _pendingBarrierVisual.Add(sid);
+
                     _seq.Enqueue(new Seq().Do(() =>
                     {
-                        var c = CenterOf(ev.Subject, ownerPid);
+                        var c = CenterOf(ev.Subject, ownerPid) + _anims.MotionOf(sid).LayoutOffset;
                         int kind = ev.Amount;
-                        if (kind == -99) _vfx.PlaySilence(c);
+                        if (isBarrierGrant)
+                        {
+                            _pendingBarrierVisual.Remove(sid);
+                            ApplyMotionsToWidgets();
+                            _vfx.PlayBarrierGrant(c);
+                            SpawnBurst(c, 16, 120f, new Color("38BDF8"), 0.50f, -20f, 3.0f);
+                        }
+                        else if (isBarrierBreak)
+                        {
+                            _vfx.PlayBarrierBreak(c);
+                            SpawnBurst(c, 14, 115f, new Color("38BDF8"), 0.45f, -15f, 2.8f);
+                        }
+                        else if (kind == -99) _vfx.PlaySilence(c);
                         else if (kind > 0)
                         {
                             // 按实际被赋予的关键词挑贴图，不能一律用护盾徽章。
@@ -1299,7 +1385,7 @@ public partial class BattleScreenRoot : Control
                             };
                             _vfx.PlayKeywordGrant(c, key);
                         }
-                    }));
+                    }).Wait(isBarrierGrant ? 0.30f : isBarrierBreak ? 0.24f : 0.22f));
                 }
                 break;
             }
@@ -1404,20 +1490,26 @@ public partial class BattleScreenRoot : Control
 
             case CoreEvent.OnEnterField:
             {
-                // 入队瞬间先将随从设为隐身预备态（Alpha = 0），
-                // 等队列真正轮到这一段播放时才钻出地面！
-                if (sid >= 0) _anims.PrepareEnter(sid, BoardUnitWidget.UnitH);
+                // 入队瞬间先将随从设为隐身预备态（Alpha = 0）并记入待入场集合，
+                // 让同排旧随从先钉在原位，等到真正轮到本段入场时再一边滑开让位一边现身！
+                if (sid >= 0)
+                {
+                    _pendingEnterIds.Add(sid);
+                    _anims.PrepareEnter(sid, BoardUnitWidget.UnitH);
+                }
 
                 _seq.Enqueue(new Seq()
                     .Do(() =>
                     {
+                        if (sid >= 0) _pendingEnterIds.Remove(sid);
+                        TriggerBoardReflow(ownerPid);
                         Vector2 c = CenterOf(ev.Subject, ownerPid);
                         _vfx.PlayEnterField(c);
                         SpawnBurst(c + new Vector2(0f, BoardUnitWidget.UnitH * 0.4f),
                                    12, 95f, new Color("A5B4FC"), 0.45f, -40f, 2.6f);
                         if (sid >= 0) _anims.PlayEnter(sid, BoardUnitWidget.UnitH);
                     })
-                    .Wait(0.22f));
+                    .Wait(0.24f));
                 break;
             }
 
@@ -1588,12 +1680,16 @@ public partial class BattleScreenRoot : Control
                 }
                 if (ent?.Def == null || _overlayLayer == null) return;
 
-                Vector2 atkCenter = CenterOf(atkRef, atkPid);
-                Vector2 defCenter = CenterOf(defRef, defPid);
-                startTopLeft = _unitTops.TryGetValue(atkId, out var tl)
+                Vector2 atkLayout = _anims.MotionOf(atkId).LayoutOffset;
+                long defId = defRef?.EntityId ?? -1;
+                Vector2 defLayout = (defId >= 0 && defRef?.Snapshot?.Zone == ZoneRef.Board)
+                    ? _anims.MotionOf(defId).LayoutOffset : Vector2.Zero;
+                Vector2 atkCenter = CenterOf(atkRef, atkPid) + atkLayout;
+                Vector2 defCenter = CenterOf(defRef, defPid) + defLayout;
+                startTopLeft = (_unitTops.TryGetValue(atkId, out var tl)
                     ? tl
-                    : atkCenter - new Vector2(BoardUnitWidget.UnitW * 0.5f,
-                                              BoardUnitWidget.UnitH * 0.5f);
+                    : atkCenter - atkLayout - new Vector2(BoardUnitWidget.UnitW * 0.5f,
+                                                          BoardUnitWidget.UnitH * 0.5f)) + atkLayout;
                 targetDelta = defCenter - atkCenter;
 
                 actor = new BoardUnitWidget();
@@ -1802,6 +1898,7 @@ public partial class BattleScreenRoot : Control
             w.VisualAttackOffset = _pendingAtkDelta.GetValueOrDefault(w.Entity.EntityId, 0);
             w.VisualLifeOffset = _pendingLifeDelta.GetValueOrDefault(w.Entity.EntityId, 0);
             w.HideEvolveVisual = _pendingEvolveVisual.Contains(w.Entity.EntityId);
+            w.HideBarrierVisual = _pendingBarrierVisual.Contains(w.Entity.EntityId);
 
             // 不再用控件的实时坐标回写 _unitTops / _unitCenters。
             //
@@ -2585,7 +2682,7 @@ public partial class BattleScreenRoot : Control
     public void SpawnBadgeDemo()
     {
         if (_ctrl == null) return;
-        var pool = _ctrl.Store.GetPoolView("all-clans");
+        var pool = _ctrl.Store.GetPoolView("二代");
         var cards = pool.EnumerateCollectibleCards().ToList();
 
         var none = cards.FirstOrDefault(c => UnitAbilityBadgeResolver.Resolve(c) == UnitAbilityBadge.None);

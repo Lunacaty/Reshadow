@@ -55,14 +55,23 @@ public sealed class GameSessionStore
         //   导出后 = exe 所在目录；开发期 = 仓库根。
         string exeDir = null;
 
-        // 1) 优先：从程序集位置向上找带 data/ 的目录
-        var dir0 = AppContext.BaseDirectory;
-        for (int i = 0; i < 10 && !string.IsNullOrEmpty(dir0); i++)
+        // 1) 发布包（exe 旁有 .packaged 标记）：存档根只能是 exe 目录，绝不向上回退。
+        if (ShadowverseFan.Ui.ContentPaths.IsPackagedBuild(AppContext.BaseDirectory))
         {
-            if (Directory.Exists(Path.Combine(dir0, "data"))) { exeDir = dir0; break; }
-            var parent = Path.GetDirectoryName(dir0);
-            if (parent == dir0) break;
-            dir0 = parent;
+            exeDir = AppContext.BaseDirectory;
+        }
+        else
+        {
+            // 开发期：从程序集位置向上找带 data/ 的目录
+            var dir0 = AppContext.BaseDirectory;
+            for (int i = 0; i < 10 && !string.IsNullOrEmpty(dir0); i++)
+            {
+                if (Directory.Exists(Path.Combine(dir0, "data"))) { exeDir = dir0; break; }
+                var parent = Path.GetDirectoryName(dir0);
+                if (parent == dir0) break;
+                dir0 = parent;
+                if (!string.IsNullOrEmpty(dir0) && ShadowverseFan.Ui.ContentPaths.IsPackagedBuild(dir0)) break;
+            }
         }
 
         // 2) 兜底：真实 exe 所在目录
@@ -103,29 +112,28 @@ public sealed class GameSessionStore
         // 否则无头门禁工程将无法引用它。
         Console.WriteLine(ShadowverseFan.Ui.ContentPaths.Diagnose());
 
-        var packsRoot = CardPackLoader.ResolvePacksRoot()
-            ?? throw new DirectoryNotFoundException("找不到 data/packs 目录");
+        var dataRoot = CardPackLoader.ResolveDataRoot()
+            ?? throw new DirectoryNotFoundException("找不到 data 目录（data/<卡池>/<卡包>/pack.json）");
 
         // DataRoot = 只读内容根（data/packs / data/pools 所在）。
         // 打包后它是 exe 旁边的 data/ —— 玩家可能把它装在 Program Files，
         // 那里没有写权限，所以**玩家存档不能写这里**。
-        DataRoot = Directory.GetParent(packsRoot)?.FullName ?? packsRoot;
+        DataRoot = dataRoot;
 
         // DeckRoot = 玩家可写根。固定落在 exe 根目录下的 decks/。
         // 开发期（从 .godot 目录跑）会推到仓库根的 decks/，同样可用。
         DeckRoot = ResolveWritableDeckRoot();
 
         // 1. 全量宇宙总表
-        Catalog = GlobalCatalog.LoadAll(packsRoot);
+        Catalog = GlobalCatalog.LoadAll(dataRoot);
         CardPrinter = new ChineseCardPrinter(Catalog.Glossary);
 
         // 2. 全部赛制卡池
-        var poolsDir = Path.Combine(DataRoot, "pools");
         PoolFilePaths.Clear();
-        foreach (var (cfg, path) in PoolConfigLoader.LoadAllPoolsWithPaths(poolsDir))
+        foreach (var (cfg, path) in PoolConfigLoader.LoadAllPoolsWithPaths(DataRoot))
         {
             PoolConfigs[cfg.PoolId] = cfg;
-            // 记住原文件：official-standard.pool.json 里的 id 是 "standard"，
+            // 记住原文件：pool_id 未必与文件名同名，保存时要写回原文件，
             // 按 id 拼文件名会在磁盘上造出第二个同 id 文件互相打架。
             PoolFilePaths[cfg.PoolId] = path;
 
@@ -205,7 +213,7 @@ public sealed class GameSessionStore
         var fallback = PoolRuntimes.Values.FirstOrDefault();
         if (fallback != null) EnsureArtPoolScope(fallback.PoolId);
         return fallback?.ToCardPoolView()
-               ?? new CardPool { PoolId = poolId ?? "standard", Catalog = Catalog };
+               ?? new CardPool { PoolId = poolId ?? "二代", Catalog = Catalog };
     }
 
     public CardPoolRuntime GetPoolRuntime(string poolId)
@@ -230,7 +238,7 @@ public sealed class GameSessionStore
             Name = string.IsNullOrWhiteSpace(name)
                 ? "新建" + SvWbClanName.Of(leaderClan) + "牌组"
                 : name,
-            PoolId = string.IsNullOrEmpty(poolId) ? "standard" : poolId,
+            PoolId = string.IsNullOrEmpty(poolId) ? "二代" : poolId,
             LeaderClan = string.IsNullOrEmpty(leaderClan) ? "中立" : leaderClan,
         };
         SavedDecks.Add(deck);
@@ -334,13 +342,13 @@ public sealed class GameSessionStore
         if (card == null) return;
         Initialize();
 
-        var packDir = Path.Combine(DataRoot, "packs", packId);
+        var packDir = ContentPaths.PackDirectory(packId) ?? Path.Combine(DataRoot, "未分类", packId);
         Directory.CreateDirectory(packDir);
         var packFile = Path.Combine(packDir, "pack.json");
 
         CardPackDef pack = File.Exists(packFile)
             ? CardPackLoader.LoadFromFile(packFile)
-            : new CardPackDef { PackId = packId, Name = packId, NativePoolId = "standard" };
+            : new CardPackDef { PackId = packId, Name = packId, NativePoolId = "二代" };
 
         var entry = new CardRawEntry
         {
@@ -374,7 +382,25 @@ public sealed class GameSessionStore
         };
 
         int existing = pack.Cards.FindIndex(c => c.CardId == card.CardId);
-        if (existing >= 0) pack.Cards[existing] = entry;
+        if (existing >= 0)
+        {
+            var prev = pack.Cards[existing];
+            var hist = new List<CardHistoryEntry>(prev.History ?? new List<CardHistoryEntry>());
+            bool changed = !string.Equals((prev.Text ?? "").Trim(), (entry.Text ?? "").Trim(), StringComparison.Ordinal)
+                || prev.Cost != entry.Cost || prev.Attack != entry.Attack || prev.Life != entry.Life
+                || prev.Kind != entry.Kind || prev.Rarity != entry.Rarity
+                || !string.Equals(prev.Clan ?? "", entry.Clan ?? "", StringComparison.Ordinal)
+                || !string.Equals(prev.NameChs ?? "", entry.NameChs ?? "", StringComparison.Ordinal);
+            if (changed)
+            {
+                string now = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
+                hist.Insert(0, SnapshotToHistory(prev, $"修改前 ({now})", now));
+                if (hist.Count > 20) hist.RemoveRange(20, hist.Count - 20);
+            }
+            entry.History.Clear();
+            entry.History.AddRange(hist);
+            pack.Cards[existing] = entry;
+        }
         else pack.Cards.Add(entry);
 
         // 整个 pack.json 重写：只需保留原有字段并替换 cards 段。
@@ -405,7 +431,7 @@ public sealed class GameSessionStore
         sb.Append("  \"name\": ").Append(JsonStr(pack.Name)).Append(",\n");
         sb.Append("  \"author\": ").Append(JsonStr(pack.Author ?? "")).Append(",\n");
         sb.Append("  \"version\": ").Append(JsonStr(pack.Version ?? "1.0.0")).Append(",\n");
-        sb.Append("  \"native_pool_id\": ").Append(JsonStr(pack.NativePoolId ?? "standard")).Append(",\n");
+        sb.Append("  \"native_pool_id\": ").Append(JsonStr(pack.NativePoolId ?? "二代")).Append(",\n");
         sb.Append("  \"dependencies\": ").Append(JsonArr(pack.Dependencies)).Append(",\n");
         sb.Append("  \"clans\": ").Append(JsonSymbolArr(pack.Clans)).Append(",\n");
         sb.Append("  \"traits\": ").Append(JsonSymbolArr(pack.Traits)).Append(",\n");
@@ -457,12 +483,145 @@ public sealed class GameSessionStore
             if (c.AltModes != null && c.AltModes.Count > 0)
                 sb.Append("      \"alt_modes\": ").Append(JsonAltModeArr(c.AltModes)).Append(",\n");
 
+            if (c.History != null && c.History.Count > 0)
+                sb.Append("      \"history\": ").Append(JsonHistoryArr(c.History)).Append(",\n");
+
             sb.Append("      \"text\": ").Append(JsonStr(c.Text ?? "")).Append("\n");
             sb.Append("    }").Append(i < pack.Cards.Count - 1 ? "," : "").Append("\n");
         }
 
         sb.Append("  ]\n");
         sb.Append("}\n");
+        return sb.ToString();
+    }
+
+    private static CardHistoryEntry SnapshotToHistory(CardRawEntry src, string label, string savedAt)
+        => new CardHistoryEntry
+        {
+            Label = label,
+            SavedAt = savedAt,
+            NameEng = src.NameEng ?? "",
+            NameChs = src.NameChs ?? "",
+            Kind = src.Kind,
+            IsToken = src.IsToken,
+            Clan = src.Clan ?? "中立",
+            Traits = new List<string>(src.Traits ?? new List<string>()),
+            Keywords = new List<string>(src.Keywords ?? new List<string>()),
+            Cost = src.Cost,
+            Attack = src.Attack,
+            Life = src.Life,
+            EvolvedStats = src.EvolvedStats,
+            SuperEvolvedStats = src.SuperEvolvedStats,
+            Rarity = src.Rarity,
+            SourceFormat = src.SourceFormat ?? "py_ast",
+            Text = src.Text ?? "",
+        };
+
+    /// <summary>查询某张卡在卡包 JSON 中的历史版本列表。</summary>
+    public List<CardHistoryEntry> GetCardHistory(string packId, int cardId)
+    {
+        if (string.IsNullOrWhiteSpace(packId) || cardId <= 0) return new List<CardHistoryEntry>();
+        var pack = Catalog?.Packs?.Values.FirstOrDefault(p => string.Equals(p.PackId, packId, StringComparison.OrdinalIgnoreCase));
+        var raw = pack?.Cards?.FirstOrDefault(c => c.CardId == cardId);
+        return raw?.History != null ? new List<CardHistoryEntry>(raw.History) : new List<CardHistoryEntry>();
+    }
+
+    /// <summary>将某张卡快速切换到指定历史版本，并把切换前的当前版本存入历史以便随时切回。</summary>
+    public bool RestoreCardHistoryVersion(string packId, int cardId, int historyIndex, out string message)
+    {
+        message = "";
+        if (string.IsNullOrWhiteSpace(packId) || cardId <= 0) { message = "无效的卡包或卡号"; return false; }
+        Initialize();
+        var packDir = ContentPaths.PackDirectory(packId);
+        if (string.IsNullOrEmpty(packDir)) { message = $"找不到卡包目录：{packId}"; return false; }
+        var packFile = Path.Combine(packDir, "pack.json");
+        if (!File.Exists(packFile)) { message = $"找不到卡包文件：{packFile}"; return false; }
+
+        var pack = CardPackLoader.LoadFromFile(packFile);
+        int idx = pack.Cards.FindIndex(c => c.CardId == cardId);
+        if (idx < 0) { message = $"卡包 {packId} 中未找到卡号 {cardId}"; return false; }
+
+        var cur = pack.Cards[idx];
+        var hist = new List<CardHistoryEntry>(cur.History ?? new List<CardHistoryEntry>());
+        if (historyIndex < 0 || historyIndex >= hist.Count) { message = "历史版本索引无效"; return false; }
+
+        var chosen = hist[historyIndex];
+        hist.RemoveAt(historyIndex);
+        string now = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
+        hist.Insert(0, SnapshotToHistory(cur, $"切换前 ({now})", now));
+        if (hist.Count > 20) hist.RemoveRange(20, hist.Count - 20);
+
+        pack.Cards[idx] = new CardRawEntry
+        {
+            LocalId = cur.LocalId,
+            CardId = cur.CardId,
+            NameEng = !string.IsNullOrWhiteSpace(chosen.NameEng) ? chosen.NameEng : cur.NameEng,
+            NameChs = !string.IsNullOrWhiteSpace(chosen.NameChs) ? chosen.NameChs : cur.NameChs,
+            Kind = chosen.Kind,
+            IsToken = chosen.IsToken,
+            ArtCardId = cur.ArtCardId,
+            Clan = !string.IsNullOrWhiteSpace(chosen.Clan) ? chosen.Clan : cur.Clan,
+            Traits = new List<string>(chosen.Traits ?? new List<string>()),
+            Keywords = new List<string>(chosen.Keywords ?? new List<string>()),
+            Cost = chosen.Cost,
+            HasExplicitCost = true,
+            Attack = chosen.Attack,
+            Life = chosen.Life,
+            EvolvedStats = chosen.EvolvedStats,
+            SuperEvolvedStats = chosen.SuperEvolvedStats,
+            Rarity = chosen.Rarity > 0 ? chosen.Rarity : cur.Rarity,
+            SourceFormat = !string.IsNullOrWhiteSpace(chosen.SourceFormat) ? chosen.SourceFormat : "py_ast",
+            Text = chosen.Text ?? "",
+            DeckModifiers = cur.DeckModifiers ?? new(),
+            AltModes = cur.AltModes ?? new(),
+            History = hist,
+        };
+
+        File.WriteAllText(packFile, SerializePacket(pack), new UTF8Encoding(false));
+        ReloadCatalogAndPools();
+        message = $"已切换到历史版本：{chosen.Label}";
+        return true;
+    }
+
+    private static string JsonHistoryArr(List<CardHistoryEntry> list)
+    {
+        if (list == null || list.Count == 0) return "[]";
+        var sb = new StringBuilder();
+        sb.Append("[\n");
+        for (int i = 0; i < list.Count; i++)
+        {
+            var h = list[i];
+            sb.Append("        {\n");
+            sb.Append("          \"label\": ").Append(JsonStr(h.Label ?? "")).Append(",\n");
+            sb.Append("          \"saved_at\": ").Append(JsonStr(h.SavedAt ?? "")).Append(",\n");
+            sb.Append("          \"name_eng\": ").Append(JsonStr(h.NameEng ?? "")).Append(",\n");
+            sb.Append("          \"name_chs\": ").Append(JsonStr(h.NameChs ?? "")).Append(",\n");
+            sb.Append("          \"kind\": ").Append(KindCode(h.Kind)).Append(",\n");
+            sb.Append("          \"is_token\": ").Append(h.IsToken ? "true" : "false").Append(",\n");
+            sb.Append("          \"clan\": ").Append(JsonStr(h.Clan ?? "中立")).Append(",\n");
+            sb.Append("          \"traits\": ").Append(JsonArr(h.Traits)).Append(",\n");
+            if (h.Keywords != null && h.Keywords.Count > 0)
+                sb.Append("          \"keywords\": ").Append(JsonArr(h.Keywords)).Append(",\n");
+            sb.Append("          \"cost\": ").Append(h.Cost).Append(",\n");
+            sb.Append("          \"attack\": ").Append(h.Attack).Append(",\n");
+            sb.Append("          \"life\": ").Append(h.Life).Append(",\n");
+            if (h.EvolvedStats is { } ev)
+            {
+                sb.Append("          \"evolved_attack\": ").Append(ev.Attack).Append(",\n");
+                sb.Append("          \"evolved_life\": ").Append(ev.Life).Append(",\n");
+            }
+            if (h.SuperEvolvedStats is { } sev)
+            {
+                sb.Append("          \"super_evolved_attack\": ").Append(sev.Attack).Append(",\n");
+                sb.Append("          \"super_evolved_life\": ").Append(sev.Life).Append(",\n");
+            }
+            if (h.Rarity > 0)
+                sb.Append("          \"rarity\": ").Append(h.Rarity).Append(",\n");
+            sb.Append("          \"source_format\": ").Append(JsonStr(h.SourceFormat ?? "py_ast")).Append(",\n");
+            sb.Append("          \"text\": ").Append(JsonStr(h.Text ?? "")).Append("\n");
+            sb.Append("        }").Append(i < list.Count - 1 ? "," : "").Append("\n");
+        }
+        sb.Append("      ]");
         return sb.ToString();
     }
 
@@ -623,11 +782,11 @@ public sealed class GameSessionStore
             return false;
         }
 
-        var poolsDir = Path.Combine(DataRoot, "pools");
+        var poolsDir = DataRoot;
         Directory.CreateDirectory(poolsDir);
 
         // 优先写回原文件。PoolId 与文件名未必同名
-        // （official-standard.pool.json 里装的是 pool_id="standard"），
+        // 用途：保存规则时写回原文件，而不是按 pool_id 拼文件名，
         // 按 id 拼名会造出第二个同 id 文件，两边的规则互相覆盖。
         var path = PoolFilePaths.TryGetValue(poolId, out var existingPath)
                    && !string.IsNullOrEmpty(existingPath)
@@ -755,13 +914,13 @@ public sealed class GameSessionStore
         packId = packId.Trim();
         Initialize();
 
-        var packDir = Path.Combine(DataRoot, "packs", packId);
+        var packDir = ContentPaths.PackDirectory(packId) ?? Path.Combine(DataRoot, "未分类", packId);
         Directory.CreateDirectory(packDir);
         Directory.CreateDirectory(Path.Combine(packDir, "cards"));
         var packFile = Path.Combine(packDir, "pack.json");
 
         // 所属卡池**必须显式指定**：卡包不能凭空存在，它一定属于某个卡池。
-        // 早先这里写死回落到 "standard"，等于让新建的包默认挂到一个可能不存在的池，
+        // 早先这里写死回落到一个可能不存在的卡池，等于让新建的包默认挂到空池，
         // 而 CardPoolBuilder 有「原生池脱离就拒绝构建」的铁律 —— 整座池当场炸掉。
         if (string.IsNullOrWhiteSpace(nativePoolId))
         { message = "必须指定所属卡池"; return false; }
@@ -818,7 +977,7 @@ public sealed class GameSessionStore
         if (string.Equals(packId, "official-sv", StringComparison.OrdinalIgnoreCase))
         { message = "官方卡包 [official-sv] 不可删除"; return false; }
 
-        var packDir = Path.Combine(DataRoot, "packs", packId);
+        var packDir = ContentPaths.PackDirectory(packId) ?? Path.Combine(DataRoot, "未分类", packId);
         if (Directory.Exists(packDir)) Directory.Delete(packDir, recursive: true);
 
         // 同步从所有卡池的启用列表移除，否则卡池会因「引用了不存在的包」而建不起来。
@@ -837,7 +996,7 @@ public sealed class GameSessionStore
     public bool DeleteCardFromPack(string packId, int cardId, out string message)
     {
         message = "";
-        var packFile = Path.Combine(DataRoot, "packs", packId ?? "", "pack.json");
+        var packFile = Path.Combine(ContentPaths.PackDirectory(packId ?? "") ?? Path.Combine(DataRoot, "未分类", packId ?? ""), "pack.json");
         if (!File.Exists(packFile)) { message = "找不到卡包文件"; return false; }
 
         var pack = CardPackLoader.LoadFromFile(packFile);
@@ -905,7 +1064,7 @@ public sealed class GameSessionStore
 
             // 1) 卡池自身：优先读原文件，保证字段一个不漏
             string poolPath = PoolFilePaths.TryGetValue(poolId, out var p) && File.Exists(p)
-                ? p : Path.Combine(DataRoot, "pools", poolId + ".pool.json");
+                ? p : Path.Combine(DataRoot, poolId, poolId + ".pool.json");
             if (!File.Exists(poolPath)) SavePoolRules(poolId, cfg.Rules, out _);
             bundle["pool"] = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(poolPath, System.Text.Encoding.UTF8));
 
@@ -923,7 +1082,7 @@ public sealed class GameSessionStore
             var packsArr = new System.Text.Json.Nodes.JsonArray();
             foreach (var id in wanted)
             {
-                string packPath = Path.Combine(DataRoot, "packs", id, "pack.json");
+                string packPath = Path.Combine(ContentPaths.PackDirectory(id) ?? Path.Combine(DataRoot, "未分类", id), "pack.json");
                 if (!File.Exists(packPath)) continue;
                 packsArr.Add(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(packPath, System.Text.Encoding.UTF8)));
             }
@@ -967,7 +1126,7 @@ public sealed class GameSessionStore
                 return false;
             }
 
-            string poolsDir = Path.Combine(DataRoot, "pools");
+            string poolsDir = DataRoot;
             Directory.CreateDirectory(poolsDir);
 
             // 1) 先落卡包：建池时要用它们
@@ -983,7 +1142,7 @@ public sealed class GameSessionStore
                 {
                     string pid = pk?["pack_id"]?.GetValue<string>();
                     if (string.IsNullOrWhiteSpace(pid)) continue;
-                    string dir = Path.Combine(DataRoot, "packs", pid);
+                    string dir = Path.Combine(DataRoot, "未分类", pid);
                     Directory.CreateDirectory(dir);
                     File.WriteAllText(Path.Combine(dir, "pack.json"),
                                       pk.ToJsonString(opt) + "\n", new System.Text.UTF8Encoding(false));
@@ -1040,7 +1199,7 @@ public sealed class GameSessionStore
 
         try
         {
-            string file = Path.Combine(DataRoot, "packs", packId, "pack.json");
+            string file = Path.Combine(ContentPaths.PackDirectory(packId) ?? Path.Combine(DataRoot, "未分类", packId), "pack.json");
             if (!File.Exists(file)) { message = "找不到卡包 " + packId; return false; }
 
             var node = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file, System.Text.Encoding.UTF8))
@@ -1120,7 +1279,7 @@ public sealed class GameSessionStore
         int touched = 0;
         try
         {
-            string root = Path.Combine(DataRoot, "packs");
+            string root = DataRoot;
             if (!Directory.Exists(root)) { message = "没有卡包目录"; return false; }
 
             var opt = new System.Text.Json.JsonSerializerOptions
@@ -1182,18 +1341,15 @@ public sealed class GameSessionStore
         }
     }
 
-    /// <summary>删除一个卡池。标准卡池不可删。</summary>
+    /// <summary>删除一个卡池。</summary>
     public bool DeletePool(string poolId, out string message)
     {
         message = "";
-        if (string.Equals(poolId, "standard", StringComparison.OrdinalIgnoreCase))
-        { message = "标准卡池 [standard] 不可删除"; return false; }
-
         if (PoolFilePaths.TryGetValue(poolId, out var path) && File.Exists(path))
             File.Delete(path);
         else
         {
-            var fallback = Path.Combine(DataRoot, "pools", poolId + ".pool.json");
+            var fallback = Path.Combine(DataRoot, poolId, poolId + ".pool.json");
             if (File.Exists(fallback)) File.Delete(fallback);
         }
 

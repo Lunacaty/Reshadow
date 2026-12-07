@@ -19,6 +19,7 @@ public struct UnitMotion
     public float Scale;
     public float FlipX;
     public float Alpha;
+    public float TriggerGlow;
 
     public static UnitMotion Idle => new()
     {
@@ -27,13 +28,15 @@ public struct UnitMotion
         Scale = 1f,
         FlipX = 0f,
         Alpha = 1f,
+        TriggerGlow = 0f,
     };
 
     public bool IsIdle => Offset == Vector2.Zero
                          && LayoutOffset == Vector2.Zero
                          && Mathf.IsEqualApprox(Scale, 1f)
                          && Mathf.IsEqualApprox(FlipX, 0f)
-                         && Mathf.IsEqualApprox(Alpha, 1f);
+                         && Mathf.IsEqualApprox(Alpha, 1f)
+                         && Mathf.IsEqualApprox(TriggerGlow, 0f);
 }
 
 /// <summary>
@@ -403,6 +406,20 @@ public sealed class BoardAnimDirector
         }, () =>
         {
             if (_aimingEntity != entityId) ResetKeepLayout(t);
+        }));
+    }
+
+    /// <summary>监听类能力发动：底部绿色小旗子发出一圈光环（不打断位移/其他动画）。</summary>
+    public void PlayTriggerGlow(long entityId, float duration = 0.55f)
+    {
+        var t = TrackOf(entityId);
+        t.Motion.TriggerGlow = 1f;
+        Play(entityId, new Anim(duration, Ease.Linear, v =>
+        {
+            t.Motion.TriggerGlow = 1f - v;
+        }, () =>
+        {
+            t.Motion.TriggerGlow = 0f;
         }));
     }
 }

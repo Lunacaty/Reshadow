@@ -675,7 +675,10 @@ public sealed partial class CardVm
     private void ApplyDamage(RuntimeEntity t, int amount, bool isAbility, VmScope scope = null)
     {
         var rules = (_world as Battle.BattleState)?.Rules ?? _world.Schema.Rules;
-        if (amount < 0 || (amount == 0 && !rules.ResolveZeroDamageEvents)) return;
+        bool hasBarrier = t != null && (_world is Battle.BattleState bsB
+            ? bsB.HasEffectiveKeyword(t, _world.Schema.Keyword("barrier"))
+            : t.Keywords.Contains(_world.Schema.Keyword("barrier")));
+        if (amount < 0 || (amount == 0 && !rules.ResolveZeroDamageEvents && !hasBarrier)) return;
 
         // 潜行（Ambush）铁律：造成伤害的那个随从立即失去潜行。
         // 攻击宣言时已在 ExecuteCombat 里处理；这里补「能力造成伤害」的情形。

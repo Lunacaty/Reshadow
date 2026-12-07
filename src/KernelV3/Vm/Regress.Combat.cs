@@ -144,24 +144,25 @@ public static partial class Regress
         var cr = new CombatResolver(st, st.Schema);
         cr.ExecuteCombat(atk, def, vm);
 
-        bool alive = def.Zone == ZoneRef.Board;
+        bool destroyed = def.Zone != ZoneRef.Board;
         bool barrierGone = !def.Keywords.Contains(st.Schema.Keyword("barrier"));
-        bool unHurt = def.Life == 5;
-        chk("5-2 屏障吸收后 Bane 不破坏防守方", alive && barrierGone && unHurt,
-            "zone=" + def.Zone + " barrier消费=" + barrierGone + " life=" + def.Life);
+        chk("5-2 毁灭（Bane）即使对方有屏障也直接破坏且破盾", destroyed && barrierGone,
+            "zone=" + def.Zone + " barrier消费=" + barrierGone);
 
-        // 反向：没有屏障时 Bane 必须生效，否则上一条是「让 Bane 全废」换来的
+        // 0 伤害 / 超进化己方回合免伤同样破除屏障
         var st2 = NewCombatState(9201, out _, out var vm2);
-        st2.RegisterCard(new CardDef { CardId = 611, Name = "Bane2", Kind = CardKind.Follower, BaseAttack = 1, BaseLife = 5 });
-        st2.RegisterCard(new CardDef { CardId = 612, Name = "NoBarrier", Kind = CardKind.Follower, BaseAttack = 1, BaseLife = 5 });
+        st2.RegisterCard(new CardDef { CardId = 611, Name = "SuperBarrier", Kind = CardKind.Follower, BaseAttack = 7, BaseLife = 6 });
+        st2.RegisterCard(new CardDef { CardId = 612, Name = "Target", Kind = CardKind.Follower, BaseAttack = 2, BaseLife = 5 });
         var a2 = st2.SpawnCard(611, ZoneRef.Board, 0);
         a2.EnteredTurn = 0;
-        a2.Keywords.Add(st2.Schema.Keyword("bane"));
+        a2.IsSuperEvolved = true;
+        a2.Keywords.Add(st2.Schema.Keyword("barrier"));
         var d2 = st2.SpawnCard(612, ZoneRef.Board, 1);
         d2.EnteredTurn = 0;
         new CombatResolver(st2, st2.Schema).ExecuteCombat(a2, d2, vm2);
-        chk("5-2b 无屏障时 Bane 仍然一击必杀", d2.Zone != ZoneRef.Board,
-            "zone=" + d2.Zone);
+        bool superBarrierGone = !a2.Keywords.Contains(st2.Schema.Keyword("barrier"));
+        chk("5-2b 超进化己方回合攻击（0 伤）仍破除屏障", a2.Zone == ZoneRef.Board && superBarrierGone && a2.Life == 6,
+            "zone=" + a2.Zone + " barrier消费=" + superBarrierGone + " life=" + a2.Life);
     }
 
     // ---------- 5-3 Ward + Intimidate ----------

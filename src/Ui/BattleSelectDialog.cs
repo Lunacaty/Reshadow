@@ -16,7 +16,7 @@ namespace ShadowverseFan.Ui;
 /// </summary>
 public partial class BattleSelectDialog : Control
 {
-    public event Action<ConstructedDeck, ConstructedDeck, int> OnStart;
+    public event Action<ConstructedDeck, ConstructedDeck, int, OpponentAiMode> OnStart;
     public event Action OnCancelled;
 
     private GameSessionStore _store;
@@ -31,6 +31,7 @@ public partial class BattleSelectDialog : Control
     private Label _status;
     private VBoxContainer _firstCol;
     private int _firstPlayer = 0;   // 0 = 我方先手，1 = AI 先手
+    private OpponentAiMode _aiMode = OpponentAiMode.OmegaFast;
 
     public void Boot(GameSessionStore store, ConstructedDeck presetMine = null)
     {
@@ -77,7 +78,7 @@ public partial class BattleSelectDialog : Control
         _poolCol = AddColumn(cols, "① 赛制卡池", 210, 1.0f);
         _myCol = AddColumn(cols, "② 我方牌组", 340, 1.6f);
         _foeCol = AddColumn(cols, "③ 对手（AI）牌组", 340, 1.6f);
-        _firstCol = AddColumn(cols, "④ 先后手", 190, 0.9f);
+        _firstCol = AddColumn(cols, "④ 先后手 / AI", 190, 0.9f);
         RefreshFirstPlayer();
 
         var bar = new HBoxContainer();
@@ -100,7 +101,7 @@ public partial class BattleSelectDialog : Control
         SvWbTheme.StyleButton(_startBtn, isPrimary: true, customAccent: SvWbTheme.AccentGold);
         _startBtn.Pressed += () =>
         {
-            if (_myDeck != null && _foeDeck != null) OnStart?.Invoke(_myDeck, _foeDeck, _firstPlayer);
+            if (_myDeck != null && _foeDeck != null) OnStart?.Invoke(_myDeck, _foeDeck, _firstPlayer, _aiMode);
         };
         bar.AddChild(_startBtn);
 
@@ -254,7 +255,7 @@ public partial class BattleSelectDialog : Control
         return b;
     }
 
-    /// <summary>先后手选择：默认我方先手；后手由内核按 FirstPlayer 给补偿。</summary>
+    /// <summary>先后手与 AI 模式选择：默认我方先手 + Omega V4 极速。</summary>
     private void RefreshFirstPlayer()
     {
         if (_firstCol == null) return;
@@ -272,6 +273,22 @@ public partial class BattleSelectDialog : Control
             () => { _firstPlayer = 0; RefreshFirstPlayer(); UpdateStatus(); }));
         _firstCol.AddChild(MakePickButton("② 我方后手", _firstPlayer == 1, SvWbTheme.AccentCyan,
             () => { _firstPlayer = 1; RefreshFirstPlayer(); UpdateStatus(); }));
+
+        var aiHeader = new Label
+        {
+            Text = "AI 引擎（默认 Omega V4）",
+            AutowrapMode = TextServer.AutowrapMode.WordSmart,
+        };
+        aiHeader.AddThemeFontSizeOverride("font_size", 11);
+        aiHeader.AddThemeColorOverride("font_color", SvWbTheme.TextMuted);
+        _firstCol.AddChild(aiHeader);
+
+        _firstCol.AddChild(MakePickButton("Omega V4\n极速（0搜索）", _aiMode == OpponentAiMode.OmegaFast, SvWbTheme.AccentGold,
+            () => { _aiMode = OpponentAiMode.OmegaFast; RefreshFirstPlayer(); UpdateStatus(); }));
+        _firstCol.AddChild(MakePickButton("Omega V4\n困难（Gumbel）", _aiMode == OpponentAiMode.OmegaSearch, SvWbTheme.StatusDanger,
+            () => { _aiMode = OpponentAiMode.OmegaSearch; RefreshFirstPlayer(); UpdateStatus(); }));
+        _firstCol.AddChild(MakePickButton("内置基础 AI\n（原版规则）", _aiMode == OpponentAiMode.BuiltInLegacy, SvWbTheme.AccentCyan,
+            () => { _aiMode = OpponentAiMode.BuiltInLegacy; RefreshFirstPlayer(); UpdateStatus(); }));
     }
 
     private void UpdateStatus()
@@ -282,9 +299,18 @@ public partial class BattleSelectDialog : Control
 
         if (_status != null)
         {
+            string aiText = OmegaBattleAiProvider.ModeDisplayName(_aiMode);
+            if (_aiMode != OpponentAiMode.BuiltInLegacy && !string.IsNullOrEmpty(_poolId))
+            {
+                var pool = _store?.GetPoolRuntime(_poolId);
+                if (pool != null && !OmegaBattleAiProvider.IsPoolCompatible(pool, out string reason))
+                    aiText += "（此卡池将自动回退基础AI：" + reason + "）";
+            }
+
             _status.Text = ready
                 ? "我方：" + _myDeck.Name + "　vs　AI：" + _foeDeck.Name
-                  + "　·　" + (_firstPlayer == 0 ? "我方先手" : "我方后手（多得额外能量点）")
+                  + "　·　" + (_firstPlayer == 0 ? "我方先手" : "我方后手")
+                  + "　·　" + aiText
                 : "请先选择卡池与双方牌组";
         }
     }

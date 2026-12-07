@@ -273,8 +273,8 @@ public partial class DiyWorkshopView : Control
                 int cid = _ctrl.CurrentDef.ArtCardId > 0
                     ? _ctrl.CurrentDef.ArtCardId : _ctrl.CurrentDef.CardId;
 
-                string packCardsDir = System.IO.Path.Combine(
-                    ShadowverseFan.Ui.ContentPaths.Root, "data", "packs", packId, "cards");
+                string packCardsDir = ShadowverseFan.Ui.ContentPaths.PackCardsDirectory(packId)
+                                     ?? System.IO.Path.Combine(ShadowverseFan.Ui.ContentPaths.DataRoot, "未分类", packId, "cards");
                 System.IO.Directory.CreateDirectory(packCardsDir);
                 string dstPath = System.IO.Path.Combine(packCardsDir, cid + suffix + ".png");
                 img.SavePng(dstPath);
@@ -335,10 +335,80 @@ public partial class DiyWorkshopView : Control
         // 立绘上传（126 专题三）：落盘到目标卡包自己的 cards/ 目录。
         pane.AddChild(BuildArtUploadBar());
 
+        // 历史版本快速切换栏（仅在编辑已有且存在历史版本的卡时显示）
+        pane.AddChild(BuildHistoryBar());
+
         // 已按用户要求移除左侧卡片下方的「AST 规范形」预览区，把空间留给卡面与中文预览。
         _astLabel = null;
 
         return pane;
+    }
+
+    private HBoxContainer _historyBar;
+    private OptionButton _historyPicker;
+
+    private Control BuildHistoryBar()
+    {
+        _historyBar = new HBoxContainer { Visible = false };
+        _historyBar.AddThemeConstantOverride("separation", 6);
+        var lbl = new Label { Text = "历史版本" };
+        lbl.AddThemeFontSizeOverride("font_size", 11);
+        lbl.AddThemeColorOverride("font_color", new Color("7DD3FC"));
+        _historyBar.AddChild(lbl);
+
+        _historyPicker = new OptionButton { SizeFlagsHorizontal = SizeFlags.ExpandFill, CustomMinimumSize = new Vector2(0, 26) };
+        _historyBar.AddChild(_historyPicker);
+
+        var btn = new Button { Text = "↺ 切换", CustomMinimumSize = new Vector2(64, 26) };
+        SvWbTheme.StyleButton(btn);
+        btn.Pressed += OnRestoreHistoryVersion;
+        _historyBar.AddChild(btn);
+        return _historyBar;
+    }
+
+    private void RefreshHistoryBar()
+    {
+        if (_historyBar == null || _historyPicker == null) return;
+        _historyPicker.Clear();
+        string packId = _ctrl?.LoadedOriginPackId;
+        int cardId = _ctrl?.LoadedOriginCardId ?? 0;
+        if (string.IsNullOrWhiteSpace(packId) || cardId <= 0)
+        {
+            _historyBar.Visible = false;
+            return;
+        }
+        var list = _store.GetCardHistory(packId, cardId);
+        if (list.Count == 0)
+        {
+            _historyBar.Visible = false;
+            return;
+        }
+        for (int i = 0; i < list.Count; i++)
+        {
+            var h = list[i];
+            string label = !string.IsNullOrWhiteSpace(h.Label) ? h.Label : (h.SavedAt ?? $"版本 #{i + 1}");
+            _historyPicker.AddItem($"{label} ({h.Cost}费)", i);
+        }
+        _historyPicker.Selected = 0;
+        _historyBar.Visible = true;
+    }
+
+    private void OnRestoreHistoryVersion()
+    {
+        if (_historyPicker == null || _historyPicker.Selected < 0) return;
+        string packId = _ctrl?.LoadedOriginPackId;
+        int cardId = _ctrl?.LoadedOriginCardId ?? 0;
+        if (string.IsNullOrWhiteSpace(packId) || cardId <= 0) return;
+        if (_store.RestoreCardHistoryVersion(packId, cardId, _historyPicker.Selected, out string msg))
+        {
+            var reloaded = _store.Catalog?.TryGetCard(cardId);
+            if (reloaded != null) _ctrl.LoadExistingCard(reloaded);
+            _statusLabel.Text = msg;
+        }
+        else
+        {
+            _statusLabel.Text = msg;
+        }
     }
 
     private Control BuildRightPane()
@@ -679,6 +749,7 @@ public partial class DiyWorkshopView : Control
         if (_astLabel != null) _astLabel.Text = SvWbTheme.FormatAstWithCardNames(
             _ctrl.GetCanonicalAstText(), cardLookup);
         _statusLabel.Text = _ctrl.LastStatusMessage;
+        RefreshHistoryBar();
 
         RefreshEndpoint();
     }

@@ -92,6 +92,21 @@ public partial class BattleVfxDirector : Control
     public void PlayHeal(Vector2 targetCenter, int amount)
         => Push("heal", targetCenter, new Color("10B981"), 0.75f, $"+{amount}");
 
+    /// <summary>赋予屏障：青蓝蜂巢护盾展开 + 扩散光环。</summary>
+    public void PlayBarrierGrant(Vector2 targetCenter)
+    {
+        Push("barrier", targetCenter, new Color("38BDF8"), 0.68f, "✦ 屏障");
+        Push("summon", targetCenter, new Color("7DD3FC"), 0.48f);
+    }
+
+    /// <summary>屏障抵消伤害。</summary>
+    public void PlayBarrierBreak(Vector2 targetCenter)
+        => Push("barrier", targetCenter, new Color("38BDF8"), 0.58f, "✦ 屏障抵消");
+
+    /// <summary>监听效果发动：底部绿色小旗子外扩光环。</summary>
+    public void PlayFlagGlow(Vector2 flagCenter)
+        => Push("summon", flagCenter, new Color("22C55E"), 0.48f);
+
     public void PlayDestroy(Vector2 unitCenter, string cardName = "")
         => Push("destroy", unitCenter, new Color("DC2626"), 0.48f,
                 string.IsNullOrEmpty(cardName) ? "破坏" : $"💀 {cardName}");

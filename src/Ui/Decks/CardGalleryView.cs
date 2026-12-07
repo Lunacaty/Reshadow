@@ -409,8 +409,8 @@ public partial class CardGalleryView : Control
                 int artId = def.ArtCardId > 0 ? def.ArtCardId : def.CardId;
                 string packId = string.IsNullOrEmpty(def.PackId) ? "testset-v2" : def.PackId;
 
-                string dir = System.IO.Path.Combine(
-                    ShadowverseFan.Ui.ContentPaths.Root, "data", "packs", packId, "cards");
+                string dir = ShadowverseFan.Ui.ContentPaths.PackCardsDirectory(packId)
+                          ?? System.IO.Path.Combine(ShadowverseFan.Ui.ContentPaths.DataRoot, "未分类", packId, "cards");
                 System.IO.Directory.CreateDirectory(dir);
                 string dst = System.IO.Path.Combine(dir, artId + "_3.png");
                 img.SavePng(dst);
@@ -441,9 +441,16 @@ public partial class CardGalleryView : Control
         _detail.AddChild(title);
 
         string packLabel = string.IsNullOrEmpty(def.PackId) ? "" : CardGalleryQuery.FormatPackLabel(_store, def.PackId);
+        string traitsText = (def.Traits != null && def.Traits.Count > 0)
+            ? string.Join(" · ", def.Traits
+                .Select(t => _store?.CardPrinter?.TraitZh(t.Name) ?? t.Name)
+                .Where(x => !string.IsNullOrEmpty(x))
+                .Distinct())
+            : "";
         var sub = new Label
         {
             Text = $"{def.CardId}　{(def.Name ?? "")}　{(def.Clan.IsValid ? def.Clan.Name : "")}"
+                 + (string.IsNullOrEmpty(traitsText) ? "" : $"　兵种：{traitsText}")
                  + (string.IsNullOrEmpty(packLabel) ? "" : $"　[{packLabel}]")
                  + (def.IsToken ? "　Token" : ""),
             AutowrapMode = TextServer.AutowrapMode.WordSmart,
@@ -481,6 +488,41 @@ public partial class CardGalleryView : Control
         if (tex != null) art.Texture = tex;
         artWrap.AddChild(art);
         _detail.AddChild(artWrap);
+
+        // 历史版本快速切换（仅当该卡存有历史版本时展示）
+        var histList = !string.IsNullOrEmpty(def.PackId)
+            ? _store.GetCardHistory(def.PackId, def.CardId)
+            : new System.Collections.Generic.List<ShadowverseFan.KernelV3.Packs.CardHistoryEntry>();
+        if (histList.Count > 0)
+        {
+            var hHead = new Label { Text = $"历史版本（共 {histList.Count} 个，点击快速切换）" };
+            hHead.AddThemeFontSizeOverride("font_size", 13);
+            hHead.AddThemeColorOverride("font_color", new Color("7DD3FC"));
+            _detail.AddChild(hHead);
+
+            var hRow = new HFlowContainer();
+            hRow.AddThemeConstantOverride("h_separation", 6);
+            hRow.AddThemeConstantOverride("v_separation", 6);
+            for (int hi = 0; hi < histList.Count; hi++)
+            {
+                var h = histList[hi];
+                int capturedIdx = hi;
+                string hLabel = !string.IsNullOrWhiteSpace(h.Label) ? h.Label : (h.SavedAt ?? $"版本 #{hi + 1}");
+                var hb = new Button { Text = $"↺ {hLabel} ({h.Cost}费)", CustomMinimumSize = new Vector2(0, 28) };
+                SvWbTheme.StyleButton(hb);
+                hb.Pressed += () =>
+                {
+                    if (_store.RestoreCardHistoryVersion(def.PackId, def.CardId, capturedIdx, out _))
+                    {
+                        var updated = _store.Catalog?.TryGetCard(def.CardId);
+                        RefreshGrid();
+                        if (updated != null) ShowDetail(updated);
+                    }
+                };
+                hRow.AddChild(hb);
+            }
+            _detail.AddChild(hRow);
+        }
 
         // 立绘版本切换台（原画 ⇄ 异画）+
         // ★ 无论有没有现成异画文件都要显示 —— 早先整个区块包在

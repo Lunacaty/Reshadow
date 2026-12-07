@@ -30,21 +30,9 @@ public partial class CreateDeckWizardModal : Control
     private Button _nextBtn;
     private LineEdit _nameEdit;
 
-    /// <summary>
-    /// 构造时**从卡池读**职业列表，不硬编码。
-    ///
-    /// 职业归属卡池（164 专题二），每个卡池开放哪些职业由它自己的配置决定；
-    /// 写死一张表会让自造卡池的自定义职业永远选不到。
-    /// </summary>
-    private readonly List<string> Clans;
-
     public CreateDeckWizardModal(GameSessionStore store)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
-
-        // 职业来自卡池配置；卡池没配就用卡包里声明过的职业。
-        // 「中立」是公共归属、不是主战者职业，选它做牌组没有意义 —— 过滤掉。
-        Clans = StoreClansFor(store);
     }
 
     public override void _Ready()
@@ -190,6 +178,8 @@ public partial class CreateDeckWizardModal : Control
             {
                 if (e is InputEventMouseButton mb && mb.Pressed && mb.ButtonIndex == MouseButton.Left)
                 {
+                    if (!string.Equals(_poolId, pid, StringComparison.OrdinalIgnoreCase))
+                        _clan = "";
                     _poolId = pid;
                     RenderStep();
                 }
@@ -207,21 +197,33 @@ public partial class CreateDeckWizardModal : Control
     /// **过滤掉「中立」**：它是公共归属，不是主战者职业，
     /// 选它建牌组没有意义（中立卡任何职业都能用）。对所有卡池一律生效。
     /// </summary>
-    private static List<string> StoreClansFor(GameSessionStore store)
+    private static List<string> StoreClansFor(GameSessionStore store, string poolId)
     {
         var list = new List<string>();
         try
         {
-            // 先把所有卡池声明的职业并起来，再与卡包声明的职业合并。
-            //
-            // 早先只取「第一个非空 PoolClans」就 break：只要某个池子被写进了
-            // 一条自定义职业，整个向导的职业列表就只剩那一条 —— 而卡包数据里
-            // 明明声明了八大职业。合并而不是取第一个，才能容忍这种局部配置。
-            foreach (var cfg in store.PoolConfigs.Values)
-                if (cfg.PoolClans is { Count: > 0 })
-                    foreach (var cn in cfg.PoolClans)
-                        if (!string.IsNullOrWhiteSpace(cn) && !list.Contains(cn))
-                            list.Add(cn);
+            if (!string.IsNullOrEmpty(poolId)
+                && store.PoolConfigs.TryGetValue(poolId, out var selectedCfg)
+                && selectedCfg?.PoolClans is { Count: > 0 })
+            {
+                foreach (var cn in selectedCfg.PoolClans)
+                    if (!string.IsNullOrWhiteSpace(cn) && !list.Contains(cn))
+                        list.Add(cn);
+            }
+            else if (!string.IsNullOrEmpty(poolId))
+            {
+                foreach (var cn in CardGalleryQuery.GetClanOptions(store, poolId))
+                    if (!string.IsNullOrWhiteSpace(cn) && !list.Contains(cn))
+                        list.Add(cn);
+            }
+            else
+            {
+                foreach (var cfg in store.PoolConfigs.Values)
+                    if (cfg.PoolClans is { Count: > 0 })
+                        foreach (var cn in cfg.PoolClans)
+                            if (!string.IsNullOrWhiteSpace(cn) && !list.Contains(cn))
+                                list.Add(cn);
+            }
         }
         catch (Exception) { }
 
@@ -252,6 +254,10 @@ public partial class CreateDeckWizardModal : Control
         _stepLabel.Text = "Step 2 / 3  选择主战者职业";
         _nextBtn.Text = "下一步 →";
 
+        var clans = StoreClansFor(_store, _poolId);
+        if (!string.IsNullOrEmpty(_clan) && !clans.Contains(_clan, StringComparer.OrdinalIgnoreCase))
+            _clan = "";
+
         var grid = new GridContainer
         {
             Columns = 8,
@@ -260,7 +266,7 @@ public partial class CreateDeckWizardModal : Control
         grid.AddThemeConstantOverride("h_separation", 10);
         _body.AddChild(grid);
 
-        foreach (var clan in Clans)
+        foreach (var clan in clans)
         {
             Color col = SvWbTheme.ClanColor(clan);
             bool selected = string.Equals(_clan, clan, StringComparison.OrdinalIgnoreCase);

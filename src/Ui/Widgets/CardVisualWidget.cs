@@ -492,23 +492,33 @@ public partial class CardVisualWidget : Control
             Vector2 embSize = font.GetStringSize(emblem, HorizontalAlignment.Left, -1, 44);
             DrawString(font, new Vector2(mc.X - embSize.X * 0.5f, mc.Y + 14f),
                        emblem, HorizontalAlignment.Left, -1, 44, new Color(1f, 1f, 1f, 0.26f));
+        }
 
-            if (Card.Traits != null && Card.Traits.Count > 0)
+        // 无论是否加载立绘，只要卡牌持有兵种（含运行期动态赋予的兵种，如「亡者」），
+        // 均在立绘区下方居中渲染半透明兵种铭牌，确保手牌/一览/构筑/预览都能一眼看清兵种。
+        System.Collections.Generic.IEnumerable<ShadowverseFan.KernelV3.Core.SymbolId<ShadowverseFan.KernelV3.Core.TraitTag>> traitsSrc =
+            (_runtimeEntity?.Traits is { Count: > 0 } rtTraits)
+                ? rtTraits
+                : (System.Collections.Generic.IEnumerable<ShadowverseFan.KernelV3.Core.SymbolId<ShadowverseFan.KernelV3.Core.TraitTag>>)Card.Traits;
+        if (traitsSrc != null)
+        {
+            string trName = string.Join("·",
+                traitsSrc.Select(t => TraitDisplayName(t.Name))
+                         .Where(x => !string.IsNullOrEmpty(x))
+                         .Distinct());
+            if (!string.IsNullOrEmpty(trName))
             {
-                // 必须显示**全部**兵种：被亡者召还的随从同时拥有原兵种与「亡者」，
-                // 只取 [0] 会让玩家完全看不到「亡者」这个兵种。
-                string trName = string.Join("·",
-                    Card.Traits.Select(t => TraitDisplayName(t.Name))
-                              .Where(x => !string.IsNullOrEmpty(x))
-                              .Distinct());
-                string badgeText = $"— {SvWbTheme.ClanDisplayZh(Card.Clan.IsValid ? Card.Clan.Name : null)} · {trName} —";
-                int fs = 11;
-                float tw = font.GetStringSize(badgeText, HorizontalAlignment.Left, -1, fs).X;
-                // 放在立绘区偏下（约 82% 高度处）：
-                // 贴 r.End.Y 会被下方卡框边缘切掉，而露不全的标签比没有更难看。
-                float badgeY = r.Position.Y + r.Size.Y * 0.82f;
-                DrawString(font, new Vector2(mc.X - tw * 0.5f, badgeY),
-                           badgeText, HorizontalAlignment.Left, -1, fs, new Color(0.92f, 0.94f, 1f, 0.62f));
+                int fs = r.Size.X < 130f ? 9 : 11;
+                Vector2 ts = font.GetStringSize(trName, HorizontalAlignment.Left, -1, fs);
+                float pillW = Mathf.Min(r.Size.X - 10f, ts.X + 12f);
+                float pillH = fs + 6f;
+                float pillX = r.Position.X + (r.Size.X - pillW) * 0.5f;
+                float pillY = r.Position.Y + r.Size.Y * 0.78f - pillH * 0.5f;
+                DrawRect(new Rect2(pillX, pillY, pillW, pillH), new Color(0.05f, 0.07f, 0.14f, 0.80f));
+                DrawRect(new Rect2(pillX, pillY, pillW, pillH), clanCol.Lightened(0.25f) with { A = 0.70f }, filled: false, width: 1.0f);
+                float textX = r.Position.X + (r.Size.X - Mathf.Min(ts.X, pillW - 6f)) * 0.5f;
+                DrawString(font, new Vector2(textX, pillY + pillH - 4f),
+                           trName, HorizontalAlignment.Left, pillW - 6f, fs, new Color("F1F5F9"));
             }
         }
 

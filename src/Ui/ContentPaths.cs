@@ -4,15 +4,21 @@ using System.IO;
 namespace ShadowverseFan.Ui;
 
 /// <summary>
-/// 热加载内容定位器。
+/// 内容定位器。
 ///
-/// 官方卡库与立绘是**热加载资源**：以松散文件放在 exe 旁边的 assets/ 与 data/，
-/// 不打进 pck。改一张图、加一个卡包，重启即生效，不用重新导出。
+/// 目录布局是**唯一**的，不存在第二种形式，也**不做任何向上级目录搜索**：
+///
+///   &lt;root&gt;/assets/cards.json          权威卡名表
+///   &lt;root&gt;/assets/kernel/glossary.json 术语表
+///   &lt;root&gt;/data/&lt;卡池&gt;/&lt;卡池&gt;.pool.json
+///   &lt;root&gt;/data/&lt;卡池&gt;/&lt;卡包&gt;/pack.json
+///   &lt;root&gt;/data/&lt;卡池&gt;/&lt;卡包&gt;/cards/&lt;卡号&gt;.png
+///
+/// 早先这里会从程序集目录向上找 10 层，导致把发布包放进开发仓库后
+/// 删掉 build/data 依然能摸到 game/data —— 「内容到底从哪读」变成玄学。
+/// 现在只认三个明确位置，找不到就是没有。
 ///
 /// **本类绝不能引用 Godot** —— Bridge 层要能在无头测试工程里直接跑。
-/// 早先用 OS.GetExecutablePath() 定位，导致 RegressDeckUi 在 .et 里
-/// 因缺少 Godot 程序集直接抛 TypeInitializationException。
-/// 现在只用 System.IO / Environment。
 /// </summary>
 public static class ContentPaths
 {
@@ -33,29 +39,39 @@ public static class ContentPaths
                 return _root;
             }
 
-            // 2) 程序集目录向上找（开发期从 .godot 或 .et 启动）
-            var dir = AppContext.BaseDirectory;
-            for (int i = 0; i < 10 && !string.IsNullOrEmpty(dir); i++)
+            // 2) 程序集目录（开发期从 .godot / .et 启动）
+            var baseDir = AppContext.BaseDirectory;
+            if (!string.IsNullOrEmpty(baseDir) && HasContent(baseDir))
             {
-                if (HasContent(dir)) { _root = dir; return _root; }
-                var parent = Path.GetDirectoryName(dir);
-                if (parent == dir) break;
-                dir = parent;
+                _root = baseDir;
+                return _root;
             }
 
-            // 3) 当前工作目录向上找
-            dir = Directory.GetCurrentDirectory();
-            for (int i = 0; i < 10 && !string.IsNullOrEmpty(dir); i++)
+            // 3) 当前工作目录
+            var cwd = Directory.GetCurrentDirectory();
+            if (!string.IsNullOrEmpty(cwd) && HasContent(cwd))
             {
-                if (HasContent(dir)) { _root = dir; return _root; }
-                var parent = Path.GetDirectoryName(dir);
-                if (parent == dir) break;
-                dir = parent;
+                _root = cwd;
+                return _root;
             }
 
-            _root = Directory.GetCurrentDirectory();
+            // 都不满足：就用进程目录兜底，后续读取会明确报「找不到」，不再静默上溯。
+            _root = procDir ?? baseDir ?? cwd;
             return _root;
         }
+    }
+
+    /// <summary>data/ 根：其下每个子目录是一个卡池。</summary>
+    public static string DataRoot => Path.Combine(Root, "data");
+
+    /// <summary>该目录是否为打包发布根（打包脚本写入 .packaged 标记）。</summary>
+    public static bool IsPackagedBuild(string dir)
+    {
+        try
+        {
+            return !string.IsNullOrEmpty(dir) && File.Exists(Path.Combine(dir, ".packaged"));
+        }
+        catch { return false; }
     }
 
     private static bool HasContent(string dir)
@@ -63,7 +79,7 @@ public static class ContentPaths
         try
         {
             return Directory.Exists(Path.Combine(dir, "assets"))
-                || Directory.Exists(Path.Combine(dir, "data", "packs"));
+                && Directory.Exists(Path.Combine(dir, "data"));
         }
         catch { return false; }
     }
@@ -88,39 +104,59 @@ public static class ContentPaths
     public static string FilePath(params string[] parts)
         => Path.Combine(Root, Path.Combine(parts));
 
-    /// <summary>卡牌立绘的绝对路径（不保证存在）。</summary>
-    public static string CardArtPath(int cardId)
-        => Path.Combine(Root, "assets", "cards", cardId + ".png");
-
-    /// <summary>进化后立绘：源素材文件名 {id}+1，导入时落成 &lt;id&gt;_e.png。</summary>
-    public static string CardArtPath(int cardId, bool evolved)
-        => Path.Combine(Root, "assets", "cards", cardId + (evolved ? "_e" : "") + ".png");
-
     /// <summary>
-    /// 启动自检：把定位结果打成文本。
+    /// 卡包目录：data/&lt;卡池&gt;/&lt;卡包&gt;/
     ///
-    /// 打包后「内容到底有没有读到」不能靠猜 —— 上一轮我以为 exe 旁边
-    /// 放 data/ 就够了，但从没验证过。现在开局就打印，一眼可查。
+    /// 卡包名就是目录名（中文），卡池是它的上一级。找不到就返回 null，
+    /// 调用方据此跳过该卡包，不再猜别的路径。
     /// </summary>
+    public static string PackDirectory(string packName)
+    {
+        if (string.IsNullOrWhiteSpace(packName)) return null;
+        try
+        {
+            var dataRoot = DataRoot;
+            if (!Directory.Exists(dataRoot)) return null;
+            foreach (var poolDir in Directory.GetDirectories(dataRoot))
+            {
+                var candidate = Path.Combine(poolDir, packName);
+                if (Directory.Exists(candidate)) return candidate;
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    /// <summary>卡包自带的 cards/ 目录。</summary>
+    public static string PackCardsDirectory(string packName)
+    {
+        var packDir = PackDirectory(packName);
+        return packDir == null ? null : Path.Combine(packDir, "cards");
+    }
+
+    /// <summary>启动自检：把定位结果打成文本。</summary>
     public static string Diagnose()
     {
         var sb = new System.Text.StringBuilder();
         sb.AppendLine("[ContentPaths] root = " + Root);
         sb.AppendLine("  proc = " + (ProcDir() ?? "?"));
         sb.AppendLine("  base = " + AppContext.BaseDirectory);
-        sb.AppendLine("  cwd  = " + Directory.GetCurrentDirectory());
-        sb.AppendLine("  assets/      " + (Directory.Exists(Path.Combine(Root, "assets")) ? "OK" : "MISSING"));
-        sb.AppendLine("  data/packs/  " + (Directory.Exists(Path.Combine(Root, "data", "packs")) ? "OK" : "MISSING"));
-        sb.AppendLine("  data/pools/  " + (Directory.Exists(Path.Combine(Root, "data", "pools")) ? "OK" : "MISSING"));
+        sb.AppendLine("  assets/  " + (Directory.Exists(Path.Combine(Root, "assets")) ? "OK" : "MISSING"));
+        sb.AppendLine("  data/    " + (Directory.Exists(DataRoot) ? "OK" : "MISSING"));
 
-        int n = 0;
+        int pools = 0, packs = 0;
         try
         {
-            var cardsDir = Path.Combine(Root, "assets", "cards");
-            if (Directory.Exists(cardsDir)) n = Directory.GetFiles(cardsDir, "*.png").Length;
+            if (Directory.Exists(DataRoot))
+                foreach (var poolDir in Directory.GetDirectories(DataRoot))
+                {
+                    pools++;
+                    foreach (var packDir in Directory.GetDirectories(poolDir))
+                        if (File.Exists(Path.Combine(packDir, "pack.json"))) packs++;
+                }
         }
         catch { }
-        sb.AppendLine("  assets/cards/*.png  " + n);
+        sb.AppendLine("  pools=" + pools + " packs=" + packs);
         return sb.ToString();
     }
 }

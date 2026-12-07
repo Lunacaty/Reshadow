@@ -205,18 +205,19 @@ public partial class DeckManagementRoot : Control
         dlg.Boot(_store, presetMine);
 
         dlg.OnCancelled += () => dlg.QueueFree();
-        dlg.OnStart += (my, foe, firstPlayer) =>
+        dlg.OnStart += (my, foe, firstPlayer, aiMode) =>
         {
             dlg.QueueFree();
-            StartBattle(my, foe, firstPlayer);
+            StartBattle(my, foe, firstPlayer, aiMode);
         };
     }
 
-    private void StartBattle(ConstructedDeck my, ConstructedDeck foe, int firstPlayer = 0)
+    private void StartBattle(ConstructedDeck my, ConstructedDeck foe, int firstPlayer = 0,
+                             OpponentAiMode aiMode = OpponentAiMode.OmegaFast)
     {
         var view = new Battle.BattleScreenRoot();
         Swap(view);
-        view.Boot(_store, my, foe, firstPlayer);
+        view.Boot(_store, my, foe, firstPlayer, aiMode);
         view.OnExitToDecks += ShowMainMenu;
     }
 
@@ -328,7 +329,7 @@ public partial class DeckManagementRoot : Control
         title.AddThemeFontSizeOverride("font_size", 24);
         title.AddThemeColorOverride("font_color", new Color("FEF08A"));
 
-        var pool = _store.GetPoolView("official");
+        var pool = _store.GetPoolView("二代");
         string[] names = { "青铜", "白银", "黄金", "虹彩" };
         Color[] hues = { new("B07A4A"), new("C8D0DC"), new("E6B23C"), new("C77DFF") };
 
@@ -380,7 +381,7 @@ public partial class DeckManagementRoot : Control
         if (_store == null) return;
         // 挑一副有卡的，没有就现造一副
         var deck = _store.SavedDecks.OrderByDescending(d => d.Cards.Count).FirstOrDefault()
-                   ?? _store.CreateDeck("standard", "皇家护卫", "截图牌组");
+                   ?? _store.CreateDeck("二代", "皇家护卫", "截图牌组");
         ShowBuilder(deck);
     }
 
@@ -397,7 +398,7 @@ public partial class DeckManagementRoot : Control
     {
         if (_store == null) return;
         var deck = _store.SavedDecks.OrderByDescending(d => d.Cards.Count).FirstOrDefault()
-                   ?? _store.CreateDeck("standard", "皇家护卫", "截图牌组");
+                   ?? _store.CreateDeck("二代", "皇家护卫", "截图牌组");
         var view = new DeckBuilderView(_store, deck);
         view.OnSaveAndBack += _ => ShowDeckList();
         Swap(view);
@@ -414,7 +415,7 @@ public partial class DeckManagementRoot : Control
     {
         if (_store == null) return;
         var deck = _store.SavedDecks.OrderByDescending(d => d.Cards.Count).FirstOrDefault()
-                   ?? _store.CreateDeck("all-clans", "精灵", "截图牌组");
+                   ?? _store.CreateDeck("二代", "精灵", "截图牌组");
 
         var view = new Battle.BattleScreenRoot();
         Swap(view);

@@ -92,9 +92,17 @@ public partial class CardInspectorModal : Control
         cardWidget.CustomMinimumSize = new Vector2(258, 364);
         leftCol.AddChild(cardWidget);
 
+        string clanText = SvWbTheme.ClanDisplayZh(def.Clan.IsValid ? def.Clan.Name : null);
+        string traitText = (def.Traits != null && def.Traits.Count > 0)
+            ? string.Join(" · ", def.Traits
+                .Select(t => printer?.TraitZh(t.Name) ?? t.Name)
+                .Where(x => !string.IsNullOrEmpty(x))
+                .Distinct())
+            : "无";
         var meta = new Label
         {
-            Text = $"来自卡包: [{packLabel ?? (string.IsNullOrEmpty(def.PackId) ? "内置" : def.PackId)}]\n"
+            Text = $"职业: {clanText}　兵种: {traitText}\n"
+                 + $"来自卡包: [{packLabel ?? (string.IsNullOrEmpty(def.PackId) ? "内置" : def.PackId)}]\n"
                  + $"CardId: {def.CardId}" + (def.IsToken ? "\n类型: 衍生卡(不可收藏)" : ""),
             AutowrapMode = TextServer.AutowrapMode.WordSmart,
         };

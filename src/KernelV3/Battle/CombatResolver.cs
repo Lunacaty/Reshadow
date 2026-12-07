@@ -331,33 +331,22 @@ public sealed class CombatResolver
             exchangedWithFollower = true;
             // 双方在交换伤害前取值，避免本次受伤先降低了反击伤害。
             int retaliation = CombatDamage(defender);
-            // 屏障必须在伤害管线之前取快照：ApplyDamage 命中屏障时会当场把
-            // barrier 关键词删掉，之后再 Has() 永远为 false，
-            // 于是「被屏障抵消」与「真的造成 0 点伤害」无从区分，Bane 直接破坏对方。
-            bool defenderHadBarrier = Has(defender, "barrier");
-            // 攻击方的屏障同样要取快照：反击伤害打进来时它会被当场删掉。
-            bool attackerHadBarrier = Has(attacker, "barrier");
-
             // 8. 被攻击方反击
             int dealtToDefender = ApplyDamage(defender, atk, attacker.PlayerId, vm,
-                                               Ast.DamageSourceMask.Combat, attacker);
+                                               Ast.DamageSourceMask.Combat, attacker, out bool blockedByBarrier);
             attackDamage = dealtToDefender;
             ApplyDrain(attacker, dealtToDefender, vm);
             int dealtToAttacker = ApplyDamage(attacker, retaliation, defender.PlayerId, vm,
-                                               Ast.DamageSourceMask.Combat, defender);
+                                               Ast.DamageSourceMask.Combat, defender, out bool blockedAttackerByBarrier);
             // 【虹吸 Drain】只在「主动发动攻击造成伤害」时回血。
             // 被攻击方的反击不触发它自己的 Drain（官方定义）。
             // 之前这里也调了 ApplyDrain(defender, ...)，
             // 于是带 Drain 的随从被打时也会回血。
 
-            // 9. 双方体力 <= 0 的破坏；必杀（Bane）即使 0 伤害也破坏。
-            // 例外：伤害被屏障 Barrier 抵消时， Bane 不生效（R-6.1）。
-            bool blockedByBarrier = dealtToDefender == 0 && defenderHadBarrier;
-            if (attackerHasBane && !blockedByBarrier && defender.Zone == ZoneRef.Board)
+            // 9. 双方体力 <= 0 的破坏；毁灭（Bane）交战即直接破坏（即使对方有屏障也一样破坏）。
+            if (attackerHasBane && defender.Zone == ZoneRef.Board)
                 _state.DestroyEntity(defender, byRule: false, bySuperEvolved: attacker.IsSuperEvolved);
-            // 反击的 Bane 同样被屏障抵消（R-6.1 对称适用）。
-            bool blockedAttackerByBarrier = dealtToAttacker == 0 && attackerHadBarrier;
-            if (defenderHasBane && !blockedAttackerByBarrier && attacker.Zone == ZoneRef.Board)
+            if (defenderHasBane && attacker.Zone == ZoneRef.Board)
                 _state.DestroyEntity(attacker, byRule: false, bySuperEvolved: false);
         }
 
@@ -414,15 +403,45 @@ public sealed class CombatResolver
                            CardVm vm = null,
                            DamageSourceMask source = DamageSourceMask.Ability,
                            RuntimeEntity sourceEntity = null)
+        => ApplyDamage(target, amount, sourcePlayerId, vm, source, sourceEntity, out _);
+
+    public int ApplyDamage(RuntimeEntity target, int amount, int sourcePlayerId,
+                           CardVm vm,
+                           DamageSourceMask source,
+                           RuntimeEntity sourceEntity,
+                           out bool blockedByBarrier)
     {
+        blockedByBarrier = false;
         bool resolveZero = _state.Rules.ResolveZeroDamageEvents;
-        if (target == null || amount < 0 || (amount == 0 && !resolveZero)) return 0;
+        if (target == null || amount < 0) return 0;
 
         if (target.Zone == ZoneRef.Leader && Has(target, "redirect_damage_to_enemy_leader"))
         {
             // 每次伤害最多改向一次，避免双方同时拥有改向能力时来回跳转。
             target = _state.Players[1 - target.PlayerId].Leader ?? target;
         }
+
+        // 屏障最优先结算：只要受到一次伤害判定（即使伤害为 0、或处于超进化己方回合免伤、或被减伤归零），
+        // 屏障都会被消耗并把该次伤害归零（仍不发 OnDamaged，避免误触发「受到伤害时」能力）。
+        var barrierKey = _schema.Keyword("barrier");
+        if (_state.HasEffectiveKeyword(target, barrierKey))
+        {
+            target.Keywords.Remove(barrierKey);
+            _state.ConsumeGrantedKeyword(target, barrierKey);
+            _state.RemoveTemporaryKeywordGrants(target, barrierKey);
+            blockedByBarrier = true;
+            EmitOrEnqueue(vm, new VmEvent
+            {
+                Kind = CoreEvent.OnKeywordModified,
+                Subject = EntityRef.From(target),
+                PlayerId = target.PlayerId,
+                CounterName = "barrier",
+                Amount = -1,
+            });
+            return 0;
+        }
+
+        if (amount == 0 && !resolveZero) return 0;
 
         if (target.IsSuperEvolved && _state.ActivePlayer == target.PlayerId) return 0;
 
@@ -470,21 +489,6 @@ public sealed class CombatResolver
         if (target.KeywordValues.TryGetValue(capKey, out var cap)) amount = Math.Min(amount, cap);
         if (amount <= 0 && !resolveZero) return 0;
         amount = Math.Max(0, amount);
-
-        var barrierKey = _schema.Keyword("barrier");
-        // 必须走 HasEffectiveKeyword：光环授予的屏障同样要拦。
-        if (amount > 0 && _state.HasEffectiveKeyword(target, barrierKey))
-        {
-            // 移除要覆盖**三种来源**：实体 Keywords、限时授予的 TempModifiers、
-            // 以及 GrantAbilityNode 的 _granted。早先只写 Keywords.Remove，
-            // 于是被授予的屏障永远删不掉，变成无限屏障（179 号文档 P1-11）。
-            target.Keywords.Remove(barrierKey);
-            _state.ConsumeGrantedKeyword(target, barrierKey);
-            _state.RemoveTemporaryKeywordGrants(target, barrierKey);
-            // 屏障把本次伤害抵消为 0 —— 规则上**没有造成过伤害**，
-            // 绝不能发 OnDamaged，否则「受到伤害时」能力会被误触发（174 号文档 三.8）。
-            return 0;
-        }
 
         if (target.Life > 0 && target.Life - amount <= 0)
             target.LifeBeforeDestruction = target.Life;

@@ -220,7 +220,7 @@ public partial class DeckListView : Control
 
         AddPoolTab("全部卡池", null);
         // Dictionary 遍历顺序不稳定，页签位置每次启动都可能变。
-        // 按 PoolId 排序保证顺序固定（standard 会在最后，符合「官方标准」的定位）。
+        // 按 PoolId 排序保证顺序固定。
         foreach (var kv in _store.PoolConfigs.OrderBy(k => k.Key, StringComparer.Ordinal))
             AddPoolTab(kv.Value.Name ?? kv.Key, kv.Key);
     }
@@ -490,7 +490,7 @@ public partial class DeckListView : Control
                 {
                     DeckId = Guid.NewGuid().ToString("N").Substring(0, 8),
                     Name = r.TryGetProperty("name", out var n) ? (n.GetString() ?? "导入牌组") : "导入牌组",
-                    PoolId = r.TryGetProperty("pool_id", out var pi) ? (pi.GetString() ?? "standard") : "standard",
+                    PoolId = r.TryGetProperty("pool_id", out var pi) ? (pi.GetString() ?? "二代") : "二代",
                     LeaderClan = r.TryGetProperty("leader_clan", out var lc) ? (lc.GetString() ?? "中立") : "中立",
                 };
                 if (r.TryGetProperty("cards", out var cs) && cs.ValueKind == System.Text.Json.JsonValueKind.Array)

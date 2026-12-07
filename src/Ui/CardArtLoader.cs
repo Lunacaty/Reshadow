@@ -204,8 +204,7 @@ public static class CardArtLoader
 
         try
         {
-            string resPath = "res://assets/cards/" + cardId + ".png";
-            if (ResourceLoader.Exists(resPath)) return UpgradeResourceTexture(GD.Load<Texture2D>(resPath));
+            // 卡图已全部迁入各卡包 cards/，res://assets/cards 不再存在。
         }
         catch { }
 
@@ -253,8 +252,7 @@ public static class CardArtLoader
 
         try
         {
-            string resPath = "res://assets/cards/" + cardId + "_e.png";
-            if (ResourceLoader.Exists(resPath)) return UpgradeResourceTexture(GD.Load<Texture2D>(resPath));
+            // 卡图已全部迁入各卡包 cards/，res://assets/cards 不再存在。
         }
         catch { }
 
@@ -362,32 +360,36 @@ public static class CardArtLoader
     private static readonly Dictionary<(string PackId, int CardId, int Variant, bool Evolved), Texture2D> _variantCache = new();
 
     /// <summary>
-    /// 按优先级找立绘文件：卡包自包含目录 data/packs/&lt;packId&gt;/cards/ 优先，
-    /// 全局 assets/cards/ 兜底；同时兼容 &lt;id&gt;_3.png 与源素材 9 位 &lt;id&gt;3.png。
+    /// 找立绘文件：只查卡包自己的 cards/ 目录。
+    ///
+    /// 布局唯一：data/&lt;卡池&gt;/&lt;卡包&gt;/cards/&lt;卡号&gt;.png
+    /// 不存在全局图库兜底，也不跨卡包扫描 —— 卡图与卡包严格一对一。
+    /// 兼容 &lt;id&gt;_3.png（异画）与源素材 9 位 &lt;id&gt;3.png。
     /// </summary>
     private static string ResolveArtFile(int cardId, int variant, bool evolved, string packId = null)
     {
-        // 查找优先级（按卡包严格隔离，绝不跨卡池扫描）：
-        //   0. 调用方显式传入的卡包 data/packs/<explicitPackId>/cards/；
-        //   1. 本卡登记所属卡包 data/packs/<packId>/cards/；
-        //   2. 当前激活卡池启用的其余卡包的 cards/（同卡池内跨包衍生物引用）；
-        //   3. 全局 assets/cards/ 兜底（兼容旧版官方图库）。
         var dirs = new List<string>();
 
-        if (!string.IsNullOrEmpty(packId))
-            dirs.Add(ContentPaths.FilePath("data", "packs", packId, "cards"));
+        // 1) 调用方显式传入的卡包
+        var explicitDir = ContentPaths.PackCardsDirectory(packId);
+        if (explicitDir != null) dirs.Add(explicitDir);
 
+        // 2) 本卡登记所属卡包
         string regPackId = _cardPackId.TryGetValue(cardId, out var pid) ? pid : null;
-        if (!string.IsNullOrEmpty(regPackId) && !string.Equals(regPackId, packId, System.StringComparison.OrdinalIgnoreCase))
-            dirs.Add(ContentPaths.FilePath("data", "packs", regPackId, "cards"));
+        if (!string.Equals(regPackId, packId, System.StringComparison.OrdinalIgnoreCase))
+        {
+            var regDir = ContentPaths.PackCardsDirectory(regPackId);
+            if (regDir != null) dirs.Add(regDir);
+        }
 
+        // 3) 当前激活卡池内其余卡包（同池内衍生物复用立绘）
         foreach (var ap in _activePoolPacks)
         {
             if (string.Equals(ap, packId, System.StringComparison.OrdinalIgnoreCase)
                 || string.Equals(ap, regPackId, System.StringComparison.OrdinalIgnoreCase)) continue;
-            dirs.Add(ContentPaths.FilePath("data", "packs", ap, "cards"));
+            var d = ContentPaths.PackCardsDirectory(ap);
+            if (d != null) dirs.Add(d);
         }
-        dirs.Add(ContentPaths.FilePath("assets", "cards"));
 
         // 末位映射：原画 0/1；异画 n 的进化前是 n、进化后是 n+1（3->3/4，5->5/6）。
         string[] names = variant switch

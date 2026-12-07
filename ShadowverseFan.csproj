@@ -2,12 +2,21 @@
   <PropertyGroup>
     <TargetFramework>net9.0</TargetFramework>
     <EnableDynamicLoading>true</EnableDynamicLoading>
+    <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>disable</Nullable>
     <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <!-- V3 重写期：旧版 KernelV2 整体归档，不参与编译 -->
   <ItemGroup>
     <Compile Remove="tools/decksearch/**/*.cs" />
+  </ItemGroup>
+
+  <!-- 复用 tools/decksearch 的纯 C# Omega NativeSIMD 推理与 Gumbel 搜索核心（排除 CLI 入口与 Web 实验台） -->
+  <ItemGroup>
+    <Compile Include="../tools/decksearch/**/*.cs"
+             Exclude="../tools/decksearch/Program.cs;../tools/decksearch/Dashboard.cs;../tools/decksearch/bin/**;../tools/decksearch/obj/**"
+             Link="DeckSearch/%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

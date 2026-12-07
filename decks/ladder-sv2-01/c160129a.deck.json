@@ -1,0 +1,73 @@
+{
+  "deck_id": "c160129a",
+  "name": "\u4E2D\u901F\u68A6",
+  "pool_id": "\u4E8C\u4EE3",
+  "leader_clan": "\u68A6\u9B47",
+  "chosen_extra_clans": [],
+  "cards": [
+    {
+      "card_id": 10151310,
+      "count": 1
+    },
+    {
+      "card_id": 10103110,
+      "count": 2
+    },
+    {
+      "card_id": 10152110,
+      "count": 3
+    },
+    {
+      "card_id": 10153120,
+      "count": 3
+    },
+    {
+      "card_id": 10151130,
+      "count": 3
+    },
+    {
+      "card_id": 10153310,
+      "count": 3
+    },
+    {
+      "card_id": 10152210,
+      "count": 3
+    },
+    {
+      "card_id": 10153110,
+      "count": 2
+    },
+    {
+      "card_id": 10153130,
+      "count": 2
+    },
+    {
+      "card_id": 10151150,
+      "count": 3
+    },
+    {
+      "card_id": 10154130,
+      "count": 3
+    },
+    {
+      "card_id": 10104110,
+      "count": 2
+    },
+    {
+      "card_id": 10154120,
+      "count": 2
+    },
+    {
+      "card_id": 10154110,
+      "count": 3
+    },
+    {
+      "card_id": 10001120,
+      "count": 2
+    },
+    {
+      "card_id": 10051130,
+      "count": 3
+    }
+  ]
+}
