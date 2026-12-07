@@ -2334,7 +2334,7 @@
       "attack": 3,
       "life": 5,
       "source_format": "py_ast",
-      "text": "card 90073110 \"毁灭创造物α\" (Follower, clan=超越者, cost=5, atk=3, life=5, rarity=3, token):\n    traits: [创造物]\n    fuse: self:hand All where has trait 创造物\n    traits: [创造物]\n    on_fuse zone=Hand on($self) if ctr:fuse_kinds >= 2:\n        transform $self into #90074110\n    turn_end turn=Self:\n        restore 3 life to self:leader",
+      "text": "card 90073110 \"毁灭创造物α\" (Follower, clan=超越者, cost=5, atk=3, life=5, rarity=3, token):\n    traits: [创造物]\n    fuse: self:hand All where (named #90073120 or named #90073130)\n    on_fuse zone=Hand on($self) if ctr:fuse_kinds >= 2:\n        transform $self into #90074110\n    turn_end turn=Self:\n        restore 3 life to self:leader",
       "rarity": 3,
       "name": "毁灭创造物α"
     },
