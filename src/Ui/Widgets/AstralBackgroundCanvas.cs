@@ -15,6 +15,7 @@ public partial class AstralBackgroundCanvas : Control
     {
         SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
         MouseFilter = MouseFilterEnum.Ignore;
+        Resized += QueueRedraw;
     }
 
     public override void _Draw()
@@ -22,16 +23,17 @@ public partial class AstralBackgroundCanvas : Control
         Vector2 sz = Size;
         if (sz.X <= 0 || sz.Y <= 0) return;
 
-        // 1. 垂直渐变（深皇家紫 → 近黑 → 幽蓝）
+        // 1. 垂直渐变（深皇家紫 → 近黑 → 幽蓝），严格覆盖到 sz.Y 底部无黑边
         var top = new Color("0B0A1F");
         var mid = new Color("120F2A");
         var bot = new Color("070A14");
-        int bands = 40;
+        int bands = 48;
+        float bandH = sz.Y / bands;
         for (int i = 0; i < bands; i++)
         {
             float f = i / (float)(bands - 1);
             Color c = f < 0.5f ? top.Lerp(mid, f * 2f) : mid.Lerp(bot, (f - 0.5f) * 2f);
-            DrawRect(new Rect2(0, f * sz.Y, sz.X, sz.Y / bands + 1f), c);
+            DrawRect(new Rect2(0, i * bandH, sz.X, bandH + 2f), c);
         }
 
         // 2. 星轨同心圆（以屏幕上方偏中为圆心，营造穹顶感）
@@ -66,8 +68,6 @@ public partial class AstralBackgroundCanvas : Control
             DrawCircle(new Vector2(x, y), r, new Color(1f, 1f, 1f, alpha));
         }
 
-        // 5. 底部暗角，压住画面下沿
-        DrawRect(new Rect2(0, sz.Y * 0.82f, sz.X, sz.Y * 0.18f),
-                 new Color(0.02f, 0.03f, 0.06f, 0.45f));
+        // 底部已由垂直渐变平滑过渡至深蓝 #070A14，不再叠加硬边暗色矩形横条。
     }
 }

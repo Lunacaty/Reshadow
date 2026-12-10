@@ -54,6 +54,14 @@ public sealed partial class BattleState : IVmWorld
 
     public int PlayerTurnNumber(int playerId) => TurnNumber + Players[playerId].ExtraTurnsStarted;
 
+    /// <summary>
+    /// 计算随从进入战场时的召唤失调时间戳。
+    /// 若在对手回合进场（ActivePlayer != owner），返回 PlayerTurnNumber(owner) - 1，
+    /// 确保无论先手还是后手，轮到拥有者下一回合时均无召唤失调、可直接攻击。
+    /// </summary>
+    internal int EnteredTurnFor(int owner)
+        => (ActivePlayer >= 0 && owner != ActivePlayer) ? PlayerTurnNumber(owner) - 1 : PlayerTurnNumber(owner);
+
     private int _winnerByEffect = -1;
 
     public void WinMatch(int playerId)
@@ -1332,7 +1340,7 @@ public sealed partial class BattleState : IVmWorld
                 BattleLogs.Add(Side(pid) + " 抽取了 " + (pid == 0 ? NameOf(ev.Subject) : "1 张卡牌"));
                 break;
             case CoreEvent.OnCardBurned:
-                BattleLogs.Add(Side(pid) + " 手牌已满，烧毁了 " + NameOf(ev.Subject));
+                BattleLogs.Add(Side(pid) + " 手牌已满，烧毁了 " + (pid == 0 ? NameOf(ev.Subject) : "1 张卡牌"));
                 break;
             case CoreEvent.OnDiscard:
                 BattleLogs.Add(Side(pid) + " 舍弃了 " + NameOf(ev.Subject));
@@ -1348,6 +1356,7 @@ public sealed partial class BattleState : IVmWorld
                 break;
             case CoreEvent.OnAbilityActivated:
             {
+                if (IsHiddenPrivateZone(ev.Subject)) break;
                 string line = ev.ActivatedAbility != null
                     ? new Lang.ChineseCardPrinter().PrintAbility(ev.ActivatedAbility) : "";
                 BattleLogs.Add(Side(pid) + " " + NameOf(ev.Subject) + " 发动效果：" + line);
@@ -1361,6 +1370,7 @@ public sealed partial class BattleState : IVmWorld
                 break;
             case CoreEvent.OnStatsModified:
             {
+                if (IsHiddenPrivateZone(ev.Subject)) break;
                 string sa = (ev.Amount >= 0 ? "+" : "") + ev.Amount;
                 string sl2 = (ev.SecondaryAmount >= 0 ? "+" : "") + ev.SecondaryAmount;
                 BattleLogs.Add(NameOf(ev.Subject) + " 身材变更：" + sa + "/" + sl2);
@@ -1368,6 +1378,7 @@ public sealed partial class BattleState : IVmWorld
             }
             case CoreEvent.OnKeywordModified:
             {
+                if (IsHiddenPrivateZone(ev.Subject)) break;
                 // 关键词要显示中文：ev.CounterName 是内部词条名（ward / bane），
                 // 直接印进对局日志玩家看不懂。走 Glossary 翻译，
                 // 没登记的也原样回落，不会印出空白。
@@ -1395,6 +1406,16 @@ public sealed partial class BattleState : IVmWorld
                 BattleLogs.Add(Side(pid) + " 【瞬念召唤】了 " + NameOf(ev.Subject));
                 break;
         }
+    }
+
+    private bool IsHiddenPrivateZone(EntityRef? er)
+    {
+        if (er == null) return false;
+        var snap = er.Value.Snapshot;
+        if (snap == null) return false;
+        if (snap.Zone is not (ZoneRef.Hand or ZoneRef.Deck or ZoneRef.ExArea)) return false;
+        var live = GetLive(er.Value.EntityId, er.Value.EntrySerial);
+        return live == null || !live.IsRevealed;
     }
 
     // ---------- 实体生命周期 ----------
@@ -1540,7 +1561,12 @@ public sealed partial class BattleState : IVmWorld
     {
         var p = Players[playerId];
         var list = p.Zone(zone);
-        if (list == null) return;
+        if (list == null)
+        {
+            e.Zone = zone;
+            e.PlayerId = playerId;
+            return;
+        }
 
         // 纹章唯一铁律：同名纹章不可重复持有。
         // 已有纹章 A 时再获得 A，直接忽略（连倒计时也不刷新）。
@@ -1570,6 +1596,19 @@ public sealed partial class BattleState : IVmWorld
             }
             if (zone == ZoneRef.Hand)
             {
+                // 抽牌爆牌已在 Draw 中提前发出 OnCardBurned；若是衍生加入手牌/回手爆牌，补发一次纯表现+日志事件（不触发任何能力）
+                bool alreadyLogged = EventLog.Count > 0
+                    && EventLog[^1].Kind == CoreEvent.OnCardBurned
+                    && EventLog[^1].Subject?.EntityId == e.EntityId;
+                if (!alreadyLogged)
+                {
+                    EmitEvent(new VmEvent
+                    {
+                        Kind = CoreEvent.OnCardBurned,
+                        Subject = EntityRef.From(e),
+                        PlayerId = playerId,
+                    });
+                }
                 e.Zone = ZoneRef.Cemetery;
                 e.EntrySerial++;
                 p.Cemetery.Add(e);
@@ -1613,7 +1652,7 @@ public sealed partial class BattleState : IVmWorld
             //
             // 进战场的路径不止一条（MoveEntity / CreateEntity 都经过这里），
             // 额外回合只推进该玩家的入场时钟。
-            e.EnteredTurn = PlayerTurnNumber(e.PlayerId);
+            e.EnteredTurn = EnteredTurnFor(e.PlayerId);
             e.BoardEntryOrder = _nextBoardEntryOrder++;
             p.EnteredThisMatch.Add(e.TakeSnapshot());
         }
@@ -2788,7 +2827,7 @@ public sealed partial class BattleState : IVmWorld
         else _all.Add(pilot);
         pilot.EntrySerial++;
         pilot.Zone = ZoneRef.Board;
-        pilot.EnteredTurn = PlayerTurnNumber(owner);
+        pilot.EnteredTurn = EnteredTurnFor(owner);
         pilot.BoardEntryOrder = _nextBoardEntryOrder++;
         board.Add(pilot);
         EmitEvent(new VmEvent { Kind = CoreEvent.OnDismount, PlayerId = owner, Subject = EntityRef.From(pilot) });

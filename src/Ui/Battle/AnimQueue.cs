@@ -80,22 +80,30 @@ public sealed class Seq
 
             if (a.Duration <= 0f)
             {
-                a.Step(0f);
                 _steps.RemoveAt(0);
+                try { a.Step(0f); }
+                catch (Exception ex) { Console.WriteLine("[AnimQueue] 瞬时动画步骤异常，已跳过防卡死：" + ex.Message); }
                 continue;
             }
 
             float left = Mathf.Max(0f, a.Duration - a.Elapsed);
             if (remain < left - 1e-5f)
             {
-                a.Step(remain);
+                try { a.Step(remain); }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("[AnimQueue] 动画步骤异常，已丢弃防卡死：" + ex.Message);
+                    _steps.RemoveAt(0);
+                    continue;
+                }
                 leftover = 0f;
                 return true;
             }
 
-            a.Step(left);
-            remain = Mathf.Max(0f, remain - left);
             _steps.RemoveAt(0);
+            try { a.Step(left); }
+            catch (Exception ex) { Console.WriteLine("[AnimQueue] 动画收尾异常，已跳过防卡死：" + ex.Message); }
+            remain = Mathf.Max(0f, remain - left);
         }
 
         leftover = remain;
@@ -149,7 +157,19 @@ public sealed class AnimQueue
             }
 
             anyStepped = true;
-            bool alive = _current.Step(remain, out float leftover);
+            bool alive;
+            float leftover;
+            try
+            {
+                alive = _current.Step(remain, out leftover);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("[AnimQueue] 队列段推进异常，已清空当前段防卡死：" + ex.Message);
+                _current = null;
+                leftover = 0f;
+                alive = false;
+            }
             if (alive) return true;
 
             _current = null;

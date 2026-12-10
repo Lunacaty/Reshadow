@@ -20,6 +20,8 @@ public partial class BattleInfoModal : Control
     private BattleSessionController _ctrl;
     private int _activeTab;
     private HBoxContainer _tabRow;
+    private ScrollContainer _scroll;
+    private int _scrollBottomFrames;
     private VBoxContainer _body;
 
     public void Setup(BattleSessionController ctrl)
@@ -66,15 +68,26 @@ public partial class BattleInfoModal : Control
         _tabRow.AddThemeConstantOverride("separation", 8);
         root.AddChild(_tabRow);
 
-        var scroll = new ScrollContainer { SizeFlagsVertical = SizeFlags.ExpandFill };
-        root.AddChild(scroll);
-        SvWbTheme.StyleScroll(scroll);
+        _scroll = new ScrollContainer { SizeFlagsVertical = SizeFlags.ExpandFill };
+        root.AddChild(_scroll);
+        SvWbTheme.StyleScroll(_scroll);
 
         _body = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         _body.AddThemeConstantOverride("separation", 6);
-        scroll.AddChild(_body);
+        _scroll.AddChild(_body);
 
         SwitchTab(0);
+    }
+
+    public override void _Process(double delta)
+    {
+        if (_scrollBottomFrames > 0 && _scroll != null && IsInstanceValid(_scroll))
+        {
+            var bar = _scroll.GetVScrollBar();
+            if (bar != null)
+                _scroll.ScrollVertical = (int)Math.Ceiling(bar.MaxValue);
+            _scrollBottomFrames--;
+        }
     }
 
     private void SwitchTab(int tabIndex)
@@ -116,10 +129,26 @@ public partial class BattleInfoModal : Control
 
         switch (_activeTab)
         {
-            case 0: BuildLogTab(); break;
-            case 1: BuildPlayedCardsTab(); break;
-            case 2: BuildDestroyedCardsTab(); break;
-            case 3: BuildCountersTab(); break;
+            case 0:
+                BuildLogTab();
+                // RichTextLabel(FitContent=true) 需等 2 帧完成排版计算后再贴底，确保默认看到最新状态
+                _scrollBottomFrames = 3;
+                break;
+            case 1:
+                _scrollBottomFrames = 0;
+                if (_scroll != null) _scroll.ScrollVertical = 0;
+                BuildPlayedCardsTab();
+                break;
+            case 2:
+                _scrollBottomFrames = 0;
+                if (_scroll != null) _scroll.ScrollVertical = 0;
+                BuildDestroyedCardsTab();
+                break;
+            case 3:
+                _scrollBottomFrames = 0;
+                if (_scroll != null) _scroll.ScrollVertical = 0;
+                BuildCountersTab();
+                break;
         }
     }
 

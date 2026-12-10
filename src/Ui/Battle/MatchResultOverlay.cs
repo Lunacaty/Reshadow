@@ -13,6 +13,7 @@ public partial class MatchResultOverlay : Control
 {
     public event Action OnRematch;
     public event Action OnBackToDecks;
+    public event Action<Action<string>> OnSaveReplay;
 
     public void Setup(bool isVictory, int turnCount, bool isNetworkMatch = false)
     {
@@ -77,16 +78,28 @@ public partial class MatchResultOverlay : Control
 
         if (!isNetworkMatch)
         {
-            var rematch = new Button { Text = "⚔ 再战一局", CustomMinimumSize = new Vector2(200, 48) };
+            var rematch = new Button { Text = "⚔ 再战一局", CustomMinimumSize = new Vector2(160, 46) };
             SvWbTheme.StyleButton(rematch, isPrimary: true, customAccent: accent);
             rematch.Pressed += () => OnRematch?.Invoke();
             row.AddChild(rematch);
+
+            var saveBtn = new Button { Text = "💾 保存回放", CustomMinimumSize = new Vector2(150, 46) };
+            SvWbTheme.StyleButton(saveBtn, isPrimary: false);
+            saveBtn.Pressed += () =>
+            {
+                saveBtn.Disabled = true;
+                OnSaveReplay?.Invoke(msg =>
+                {
+                    saveBtn.Text = string.IsNullOrEmpty(msg) ? "✓ 已保存回放" : msg;
+                });
+            };
+            row.AddChild(saveBtn);
         }
 
         var back = new Button
         {
-            Text = isNetworkMatch ? "← 返回主菜单" : "← 返回牌组一览",
-            CustomMinimumSize = new Vector2(200, 48)
+            Text = isNetworkMatch ? "← 返回主菜单" : "← 返回主菜单",
+            CustomMinimumSize = new Vector2(160, 46)
         };
         SvWbTheme.StyleButton(back, isPrimary: isNetworkMatch, customAccent: isNetworkMatch ? accent : null);
         back.Pressed += () => OnBackToDecks?.Invoke();

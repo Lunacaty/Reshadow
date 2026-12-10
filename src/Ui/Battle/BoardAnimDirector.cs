@@ -48,27 +48,20 @@ public sealed class BoardAnimDirector
     {
         public UnitMotion Motion = UnitMotion.Idle;
         public readonly List<Anim> Running = new();
+        /// <summary>独立的布局重排补间通道，避免被攻击/受击/离场动画的 Running.Clear 误杀，也避免多次 Rebuild 叠加互相抢写。</summary>
+        public Anim LayoutAnim;
     }
 
     /// <summary>
-    /// 动画结束复位 Motion，但**保留 LayoutOffset**。
+    /// 动画结束复位 Motion，但**始终保留 LayoutOffset**。
     ///
-    /// LayoutOffset 是「被钉在旧槽位上的残余偏移」，由布局重排自行收敛。
-    /// 直接赋 UnitMotion.Idle 会把它清零，正在平滑过渡的随从就会瞬间跳到新位置 ——
-    /// 表现是「被攻击/被选中时先往下瞬移一下」。
+    /// LayoutOffset 专属于 PinAtOldSlot / PlayLayoutReflow / PlayEnter / PlayEvolve 管理，
+    /// 任何一次性演出（受击抖动、攻防弹跳、攻击冲锋）结束都绝不清空它，
+    /// 否则处于「钉在旧槽位等待合拢」的棋子在受击或操作瞬间就会瞬移到后端新坐标。
     /// </summary>
     private static void ResetKeepLayout(Track t)
     {
         if (t == null) return;
-        // 192 号文档 3-B：动作动画结束时若队列里已经没有别的动画，
-        // 说明此前的槽位重排被 Running.Clear() 误杀了 ——
-        // 此时保留残余 LayoutOffset 会把它永久锁死在旧槽位。
-        bool othersPending = t.Running != null && t.Running.Count > 0;
-        if (!othersPending)
-        {
-            t.Motion = UnitMotion.Idle;
-            return;
-        }
         var keep = t.Motion.LayoutOffset;
         t.Motion = UnitMotion.Idle;
         t.Motion.LayoutOffset = keep;
@@ -102,9 +95,63 @@ public sealed class BoardAnimDirector
     {
         if (_aimingEntity >= 0 && _tracks.TryGetValue(_aimingEntity, out var t))
         {
-            if (t.Running.Count == 0) ResetKeepLayout(t);
+            // 放下瞄准态时绝不能调用 ResetKeepLayout 误清 LayoutOffset：
+            // 当棋子正钉在旧槽位等待前方离场/入场动画结束后 TriggerBoardReflow 时，
+            // 清零 LayoutOffset 会导致玩家松开鼠标的瞬间棋子瞬移到结算位置！
+            if (t.Running.Count == 0)
+            {
+                t.Motion.Offset = Vector2.Zero;
+                t.Motion.Scale = 1f;
+                t.Motion.FlipX = 0f;
+                t.Motion.Alpha = 1f;
+            }
         }
         _aimingEntity = -1;
+    }
+
+    /// <summary>
+    /// 确认攻击松手后，将棋子定格在浮空最高点（保持 LayoutOffset），
+    /// 直到攻击冲锋动画真正播完后再平滑过渡回常态，避免松手瞬间向下瞬移。
+    /// </summary>
+    public void HoldAimingPeak(long entityId)
+    {
+        _aimingEntity = -1;
+        var t = TrackOf(entityId);
+        t.Motion.Offset = new Vector2(0f, -22f);
+        t.Motion.Scale = 1.06f;
+        t.Motion.Alpha = 1f;
+    }
+
+    /// <summary>攻击动画播完后清除浮空偏移（仍保留 LayoutOffset）。</summary>
+    public void ClearAimingPeak(long entityId)
+    {
+        if (_tracks.TryGetValue(entityId, out var t))
+        {
+            t.Motion.Offset = Vector2.Zero;
+            t.Motion.Scale = 1f;
+            t.Motion.FlipX = 0f;
+            t.Motion.Alpha = 1f;
+        }
+    }
+
+    /// <summary>取消拖拽攻击时，平滑从浮空态落回常态（保留 LayoutOffset）。</summary>
+    public void ReleaseAimingSmooth()
+    {
+        long eid = _aimingEntity;
+        _aimingEntity = -1;
+        if (eid < 0 || !_tracks.TryGetValue(eid, out var t)) return;
+        if (t.Running.Count > 0) return;
+        Vector2 startOff = t.Motion.Offset;
+        float startScale = t.Motion.Scale;
+        Play(eid, new Anim(0.14f, Ease.OutCubic, v =>
+        {
+            t.Motion.Offset = startOff * (1f - v);
+            t.Motion.Scale = Mathf.Lerp(startScale, 1f, v);
+        }, () =>
+        {
+            t.Motion.Offset = Vector2.Zero;
+            t.Motion.Scale = 1f;
+        }));
     }
 
     private Track TrackOf(long id)
@@ -122,7 +169,7 @@ public sealed class BoardAnimDirector
 
     public bool IsAnimating(long entityId)
         => entityId == _aimingEntity
-        || (_tracks.TryGetValue(entityId, out var t) && (t.Running.Count > 0 || !t.Motion.IsIdle));
+        || (_tracks.TryGetValue(entityId, out var t) && (t.Running.Count > 0 || t.LayoutAnim != null || !t.Motion.IsIdle));
 
     public void Clear(long entityId) => _tracks.Remove(entityId);
 
@@ -143,6 +190,7 @@ public sealed class BoardAnimDirector
     {
         var t = TrackOf(entityId);
         if (t == null) return;
+        t.LayoutAnim = null;
         t.Motion.LayoutOffset = oldTopLeft - newTopLeft;
     }
 
@@ -161,17 +209,18 @@ public sealed class BoardAnimDirector
             Vector2 start = t.Motion.LayoutOffset;
             if (start.LengthSquared() < 1f)
             {
+                t.LayoutAnim = null;
                 t.Motion.LayoutOffset = Vector2.Zero;
                 continue;
             }
 
-            Play(id, new Anim(duration, Ease.OutCubic, v =>
+            t.LayoutAnim = new Anim(duration, Ease.OutCubic, v =>
             {
                 t.Motion.LayoutOffset = start * (1f - v);
             }, () =>
             {
                 t.Motion.LayoutOffset = Vector2.Zero;
-            }));
+            });
         }
     }
 
@@ -202,6 +251,11 @@ public sealed class BoardAnimDirector
         foreach (var kv in _tracks)
         {
             var t = kv.Value;
+            if (t.LayoutAnim != null)
+            {
+                if (!t.LayoutAnim.Step(dt))
+                    t.LayoutAnim = null;
+            }
             if (t.Running.Count > 0)
             {
                 for (int i = t.Running.Count - 1; i >= 0; i--)
@@ -211,7 +265,7 @@ public sealed class BoardAnimDirector
                 }
             }
 
-            if (t.Running.Count == 0 && t.Motion.IsIdle && kv.Key != _aimingEntity)
+            if (t.Running.Count == 0 && t.LayoutAnim == null && t.Motion.IsIdle && kv.Key != _aimingEntity)
             {
                 (finished ??= new List<long>()).Add(kv.Key);
             }
@@ -297,16 +351,14 @@ public sealed class BoardAnimDirector
     }
 
     /// <summary>进化 / 超进化（阻塞性）：升空 → 顶点翻面 → 砸落。</summary>
-    public void PlayEvolve(long entityId, bool super)
+    /// <param name="keepPinnedLayout">
+    /// 若本侧还有待入场随从（例如进化时召唤随从，将在进化结束后统一 TriggerBoardReflow），
+    /// 进化期间必须保持钉在旧槽位（LayoutOffset 不提前归零），避免进化棋子单独左移撞到左侧未移动的同伴身上。
+    /// </param>
+    public void PlayEvolve(long entityId, bool super, bool keepPinnedLayout = false)
     {
         var t = TrackOf(entityId);
 
-        // 191 号文档 问题 3：进化动画会把「槽位重排」的平移动画杀掉，
-        // 收尾的 ResetKeepLayout 又把残余 LayoutOffset 永久锁死 ——
-        // 于是进化时若能力召唤了新随从（A 的槽位左移），A 会永远卡在旧位置。
-        //
-        // 修法：Clear 之前先把未走完的偏移抓下来，在升空阶段顺滑归零，
-        // 砸落时自然落进新分配的槽位。
         Vector2 startLayoutOffset = t.Motion.LayoutOffset;
         t.Running.Clear();
 
@@ -316,10 +368,17 @@ public sealed class BoardAnimDirector
         {
             t.Motion.Alpha = 1f;
 
-            // 前 42%（升空阶段）把旧槽位偏移插值归零，
-            // 砸落结束时 LayoutOffset 已经是 0，不会被 ResetKeepLayout 锁死。
-            float layoutT = Mathf.Clamp(v / 0.42f, 0f, 1f);
-            t.Motion.LayoutOffset = startLayoutOffset * (1f - Ease.OutCubic(layoutT));
+            if (keepPinnedLayout)
+            {
+                t.Motion.LayoutOffset = startLayoutOffset;
+            }
+            else
+            {
+                // 前 42%（升空阶段）把旧槽位偏移插值归零，
+                // 砸落结束时 LayoutOffset 已经是 0，不会被 ResetKeepLayout 锁死。
+                float layoutT = Mathf.Clamp(v / 0.42f, 0f, 1f);
+                t.Motion.LayoutOffset = startLayoutOffset * (1f - Ease.OutCubic(layoutT));
+            }
 
             if (v < 0.42f)
             {
@@ -342,7 +401,19 @@ public sealed class BoardAnimDirector
                 t.Motion.FlipX = 0f;
                 t.Motion.Scale = 1f + 0.12f * Mathf.Sin(k * Mathf.Pi);
             }
-        }, () => { ResetKeepLayout(t); }));
+        }, () =>
+        {
+            if (keepPinnedLayout)
+            {
+                var kept = t.Motion.LayoutOffset;
+                t.Motion = UnitMotion.Idle;
+                t.Motion.LayoutOffset = kept;
+            }
+            else
+            {
+                ResetKeepLayout(t);
+            }
+        }));
     }
 
     /// <summary>被超进化随从击杀：高速弹射砸向其所属主战者，撞击后碎裂。</summary>

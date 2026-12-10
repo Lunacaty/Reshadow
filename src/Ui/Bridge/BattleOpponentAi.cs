@@ -39,8 +39,8 @@ public static class OmegaBattleAiProvider
 
     public static string ModeDisplayName(OpponentAiMode mode) => mode switch
     {
-        OpponentAiMode.OmegaFast => "Omega V4（极速·0搜索）",
-        OpponentAiMode.OmegaSearch => "Omega V4（困难·Gumbel N=8）",
+        OpponentAiMode.OmegaFast => "Omega V6（极速·0搜索）",
+        OpponentAiMode.OmegaSearch => "Omega V6（困难·树搜索 N=20）",
         OpponentAiMode.BuiltInLegacy => "内置基础 AI（原版）",
         _ => mode.ToString(),
     };
@@ -149,17 +149,30 @@ public static class OmegaBattleAiProvider
             }
 
             bool useSearch = mode == OpponentAiMode.OmegaSearch;
-            int simBudget = useSearch ? 8 : 0;
-            var pilot = new GumbelSearchPilot(
-                pool: pool,
-                encoder: encoder,
-                inferencer: inferencer,
-                ownDeck: foeDeck,
-                simulationBudget: simBudget,
-                maxSampledActions: 8,
-                addGumbelNoise: false,
-                enableExactLethalVerifier: useSearch,
-                searchChoiceBranches: useSearch);
+            ITacticalAgent pilot = useSearch
+                ? new OmegaHistoryPilot(
+                    encoder: encoder,
+                    inferencer: inferencer,
+                    simulationBudget: 20,
+                    leafBatchSize: 8,
+                    maxSearchDepth: 16,
+                    maxSearchTurns: 1,
+                    enableEnemyResponse: true,
+                    useAutoregressiveChoice: false,
+                    pool: pool,
+                    exactLethalNodeLimit: 64,
+                    fastLeafEval: true,
+                    maxSearchMs: 1800)
+                : new GumbelSearchPilot(
+                    pool: pool,
+                    encoder: encoder,
+                    inferencer: inferencer,
+                    ownDeck: foeDeck,
+                    simulationBudget: 0,
+                    maxSampledActions: 8,
+                    addGumbelNoise: false,
+                    enableExactLethalVerifier: false,
+                    searchChoiceBranches: false);
 
             activeLabel = ModeDisplayName(mode);
             return pilot;

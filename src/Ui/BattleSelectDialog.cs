@@ -85,12 +85,16 @@ public partial class BattleSelectDialog : Control
         bar.AddThemeConstantOverride("separation", 12);
         root.AddChild(bar);
 
-        _status = new Label { Text = "" };
+        _status = new Label
+        {
+            Text = "",
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            ClipText = true,
+            TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis,
+        };
         _status.AddThemeFontSizeOverride("font_size", 12);
         _status.AddThemeColorOverride("font_color", SvWbTheme.TextMuted);
         bar.AddChild(_status);
-
-        bar.AddChild(new Control { SizeFlagsHorizontal = SizeFlags.ExpandFill });
 
         var cancel = new Button { Text = "取消", CustomMinimumSize = new Vector2(120, 44) };
         SvWbTheme.StyleButton(cancel);

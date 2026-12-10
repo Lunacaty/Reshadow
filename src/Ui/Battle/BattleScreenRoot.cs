@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Godot;
+using ShadowverseFan.KernelV3.Battle;
 using ShadowverseFan.KernelV3.Core;
 using ShadowverseFan.KernelV3.Packs;
 using ShadowverseFan.KernelV3.Vm;
@@ -51,12 +52,19 @@ public partial class BattleScreenRoot : Control
     private PendingChoiceOverlay _pending;
     private MatchResultOverlay _result;
     private double _aiTimer;
+    private double _aiThinkElapsed;
+    private double _seqBusyElapsed;
+    private int _aiPendingStuckChoiceId = -1;
+    private int _aiPendingStuckFrames;
+    private System.Threading.Tasks.Task<(IReadOnlyList<PlayerAction> Pool, int Idx, bool Fallback, int SnapTurn, int SnapEvents)> _aiThinkTask;
     private int _lastEventIdx;
 
     private readonly Dictionary<long, Vector2> _unitCenters = new();
     private readonly Dictionary<long, Vector2> _unitTops = new();
     private readonly Dictionary<long, RuntimeEntity> _lastBoardEntities = new();
     private readonly Dictionary<long, BoardUnitWidget> _dyingProxies = new();
+    /// <summary>当前正由浮层攻击替身接管绘制的棋子 ID，防止攻击中途 RebuildBoards 重建出重复静止棋子。</summary>
+    private readonly HashSet<long> _hiddenAttackingIds = new();
 
     /// <summary>
     /// 未播伤害账本：entityId -> 需要**补回去**的生命值。
@@ -76,7 +84,10 @@ public partial class BattleScreenRoot : Control
     /// </summary>
     private readonly HashSet<long> _pendingEvolveVisual = new();
     private readonly HashSet<long> _pendingEnterIds = new();
+    private readonly HashSet<long> _pendingDrawIds = new();
     private readonly HashSet<long> _pendingBarrierVisual = new();
+    private readonly Dictionary<long, Vector2> _handVisualPos = new();
+    private readonly Dictionary<long, Vector2> _handTargetPos = new();
 
     private bool _handExpanded;
     private bool _externalAttackDrag;
@@ -125,8 +136,16 @@ public partial class BattleScreenRoot : Control
     /// </summary>
     public bool IsInputBlocked
         => _seq.HasBlocking
+        || _ctrl?.IsReplayMode == true
         || _ctrl?.IsWaitingForInput == true
         || _ctrl?.IsFinished == true;
+
+    private ReplayControlBar _replayBar;
+    private DirectorControlBar _directorBar;
+    private Control _godHandLayer;
+    private bool _replayPlaying;
+    private float _replaySpeed = 1.0f;
+    private double _replayTimer;
 
     public void Boot(GameSessionStore store, ConstructedDeck mine, ConstructedDeck foe,
                      int firstPlayer = 0, OpponentAiMode aiMode = OpponentAiMode.OmegaFast)
@@ -144,6 +163,293 @@ public partial class BattleScreenRoot : Control
         BuildUi();
         Rebuild();
         RefreshOverlays();
+        _actionPanel?.RefreshLiveView();
+    }
+
+    /// <summary>导演模式启动：双边手操 + 上帝视角明牌 + 牌库置顶/调牌 + 无限撤销 + AI 建议 + 一键保存标准回放。</summary>
+    public void BootDirector(GameSessionStore store, ConstructedDeck deck0, ConstructedDeck deck1, int firstPlayer = 0)
+    {
+        _store = store;
+        _myDeck = deck0;
+        _foeDeck = deck1;
+        _ctrl = BattleSessionController.CreateDirector(store, deck0, deck1, firstPlayer);
+        BoardUnitWidget.CurrentController = _ctrl;
+
+        _lastEventIdx = _ctrl.State.EventLog.Count;
+
+        BuildUi();
+        BuildDirectorUi();
+        Rebuild();
+        RefreshOverlays();
+        _actionPanel?.RefreshLiveView();
+        SyncDirectorBar();
+    }
+
+    private void BuildDirectorUi()
+    {
+        _godHandLayer = new Control
+        {
+            MouseFilter = MouseFilterEnum.Ignore,
+            ZIndex = 45,
+        };
+        _godHandLayer.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+        AddChild(_godHandLayer);
+
+        _directorBar = new DirectorControlBar();
+        AddChild(_directorBar);
+        _directorBar.SetAnchorsPreset(LayoutPreset.TopLeft);
+        string n0 = _myDeck?.Name ?? "玩家 0";
+        string n1 = _foeDeck?.Name ?? "玩家 1";
+        _directorBar.Setup(n0, n1);
+        _directorBar.LayoutAt(GetEffectiveViewportSize());
+
+        _directorBar.OnStartMatch += () =>
+        {
+            _ctrl.DirectorStartMatch();
+            SyncDirectorLeaders();
+            Rebuild();
+            RefreshOverlays();
+        _actionPanel?.RefreshLiveView();
+            SyncDirectorBar();
+        };
+        _directorBar.OnOpenDeckEditor += pid =>
+        {
+            var modal = new DirectorDeckModal();
+            AddChild(modal);
+            modal.Setup(_ctrl, pid, pid == 0 ? n0 : n1);
+            modal.OnChanged += () =>
+            {
+                Rebuild();
+                SyncDirectorBar();
+            };
+        };
+        _directorBar.OnTogglePerspective += () =>
+        {
+            _ctrl.DirectorTogglePerspective();
+            SyncDirectorLeaders();
+            Rebuild();
+            SyncDirectorBar();
+        };
+        _directorBar.OnUndo += () =>
+        {
+            if (_ctrl.DirectorUndo())
+            {
+                _lastEventIdx = _ctrl.State.EventLog.Count;
+                _seq.Clear();
+                SyncDirectorLeaders();
+                Rebuild();
+                RefreshOverlays();
+        _actionPanel?.RefreshLiveView();
+                SyncDirectorBar("↩ 已撤销上一步");
+            }
+            else
+            {
+                SyncDirectorBar("已回到开局，无可撤销步骤");
+            }
+        };
+        _directorBar.OnAskAiHint += () =>
+        {
+            string hint = _ctrl.DirectorAskAiHint();
+            SyncDirectorBar(hint);
+        };
+        _directorBar.OnSaveReplay += () =>
+        {
+            try
+            {
+                string path = _ctrl.SaveCurrentReplay(source: "director");
+                _directorBar.SetSaveButtonText("✓ 已保存");
+                SyncDirectorBar("💾 已保存导演回放：" + System.IO.Path.GetFileName(path));
+            }
+            catch (Exception ex)
+            {
+                SyncDirectorBar("保存失败：" + ex.Message);
+            }
+        };
+        _directorBar.OnExit += () => OnExitToDecks?.Invoke();
+    }
+
+    private void SyncDirectorLeaders()
+    {
+        if (_ctrl == null || !_ctrl.IsDirectorMode) return;
+        _allyLeader?.Setup(_ctrl, _ctrl.MyPlayerId, false);
+        _foeLeader?.Setup(_ctrl, 1 - _ctrl.MyPlayerId, true);
+    }
+
+    private void SyncDirectorBar(string customHint = null)
+    {
+        if (_directorBar == null || !IsInstanceValid(_directorBar) || _ctrl == null) return;
+        _directorBar.UpdateState(
+            _ctrl.IsInMulligan,
+            _ctrl.State?.ActivePlayer ?? 0,
+            _ctrl.MyPlayerId,
+            _myDeck?.Name ?? "玩家 0",
+            _foeDeck?.Name ?? "玩家 1",
+            _ctrl.Recorder.Steps.Count,
+            customHint);
+    }
+
+    /// <summary>回放模式启动：复用完整战场与动画，底部挂接回放控制条，支持单步/暂停/明牌/随时接管。</summary>
+    public void BootReplay(GameSessionStore store, BattleReplayFile replay)
+    {
+        _store = store;
+        _ctrl = new BattleSessionController(store, replay, OpponentAiMode.OmegaSearch);
+        _myDeck = _ctrl.ReplayPlayer.Deck0;
+        _foeDeck = _ctrl.ReplayPlayer.Deck1;
+        BoardUnitWidget.CurrentController = _ctrl;
+
+        _lastEventIdx = _ctrl.State.EventLog.Count;
+        _replayPlaying = false;
+        _replaySpeed = 1.0f;
+        _replayTimer = 0;
+
+        BuildUi();
+        BuildReplayUi(replay);
+        Rebuild();
+        RefreshOverlays();
+        _actionPanel?.RefreshLiveView();
+        SyncReplayBar();
+    }
+
+    private void BuildReplayUi(BattleReplayFile replay)
+    {
+        _godHandLayer = new Control
+        {
+            MouseFilter = MouseFilterEnum.Ignore,
+            ZIndex = 45,
+        };
+        _godHandLayer.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+        AddChild(_godHandLayer);
+
+        _replayBar = new ReplayControlBar();
+        AddChild(_replayBar);
+        _replayBar.SetAnchorsPreset(LayoutPreset.TopLeft);
+        _replayBar.Setup(replay.Player0Label, replay.Player1Label, _ctrl.ReplayPlayer.TotalLogicalSteps);
+
+        _replayBar.OnTogglePlay += () =>
+        {
+            if (_ctrl?.ReplayPlayer == null) return;
+            if (_ctrl.ReplayPlayer.IsAtEnd)
+            {
+                _ctrl.JumpReplayTo(0);
+                _lastEventIdx = _ctrl.State.EventLog.Count;
+                Rebuild();
+            }
+            _replayPlaying = !_replayPlaying;
+            _replayTimer = 0;
+            SyncReplayBar();
+        };
+        _replayBar.OnStepForward += () =>
+        {
+            _replayPlaying = false;
+            ExecuteReplayStepForward();
+        };
+        _replayBar.OnStepBack += () =>
+        {
+            _replayPlaying = false;
+            if (_ctrl.StepReplayBackward())
+            {
+                _lastEventIdx = _ctrl.State.EventLog.Count;
+                Rebuild();
+                SyncReplayBar();
+            }
+        };
+        _replayBar.OnSeek += step =>
+        {
+            _replayPlaying = false;
+            _ctrl.JumpReplayTo(step);
+            _lastEventIdx = _ctrl.State.EventLog.Count;
+            Rebuild();
+            SyncReplayBar();
+        };
+        _replayBar.OnSpeedChanged += spd => _replaySpeed = spd;
+        _replayBar.OnGodViewToggled += on =>
+        {
+            _ctrl.GodView = on;
+            RebuildGodHand();
+        };
+        _replayBar.OnTakeOver += humanId => TakeOverReplay(humanId);
+        _replayBar.OnExit += () => OnExitToDecks?.Invoke();
+    }
+
+    private void ExecuteReplayStepForward()
+    {
+        if (_ctrl?.ReplayPlayer == null || _ctrl.ReplayPlayer.IsAtEnd)
+        {
+            _replayPlaying = false;
+            SyncReplayBar();
+            return;
+        }
+        _ctrl.StepReplayForward();
+        Rebuild();
+        SyncReplayBar();
+    }
+
+    private void SyncReplayBar()
+    {
+        if (_replayBar == null || !IsInstanceValid(_replayBar) || _ctrl?.ReplayPlayer == null) return;
+        _replayBar.UpdateState(
+            _ctrl.ReplayPlayer.CurrentLogicalStep,
+            _ctrl.ReplayPlayer.TotalLogicalSteps,
+            _replayPlaying,
+            _ctrl.ReplayPlayer.LastSummary);
+    }
+
+    private void TakeOverReplay(int humanPlayerId)
+    {
+        _replayPlaying = false;
+        _ctrl.TakeOverFromReplay(humanPlayerId, OpponentAiMode.OmegaSearch);
+        if (_replayBar != null && IsInstanceValid(_replayBar))
+        {
+            _replayBar.QueueFree();
+            _replayBar = null;
+        }
+        if (_godHandLayer != null && IsInstanceValid(_godHandLayer))
+        {
+            _godHandLayer.QueueFree();
+            _godHandLayer = null;
+        }
+        int myId = _ctrl.MyPlayerId;
+        int foeId = 1 - myId;
+        _allyLeader?.Setup(_ctrl, myId, false);
+        _foeLeader?.Setup(_ctrl, foeId, true);
+        _lastEventIdx = _ctrl.State.EventLog.Count;
+        Rebuild();
+        RefreshOverlays();
+        _actionPanel?.RefreshLiveView();
+    }
+
+    private void RebuildGodHand()
+    {
+        if (_godHandLayer == null || !IsInstanceValid(_godHandLayer)) return;
+        foreach (var ch in _godHandLayer.GetChildren()) ch.QueueFree();
+        if (_ctrl == null || !_ctrl.GodView) return;
+
+        int oppId = 1 - _ctrl.MyPlayerId;
+        var hand = _ctrl.Hand(oppId);
+        if (hand.Count == 0) return;
+
+        var vp = Size.X > 0 ? Size : GetViewportRect().Size;
+        float cardW = 66f, cardH = 88f, gap = 6f;
+        float totalW = hand.Count * cardW + Math.Max(0, hand.Count - 1) * gap;
+        float startX = Mathf.Max(12f, (vp.X - totalW) * 0.5f);
+        float y = 86f;
+
+        for (int i = 0; i < hand.Count; i++)
+        {
+            var e = hand[i];
+            var w = new CardVisualWidget();
+            _godHandLayer.AddChild(w);
+            w.Rebind(e.Def, e, _store.CardPrinter);
+            w.CustomMinimumSize = new Vector2(cardW, cardH);
+            w.Size = new Vector2(cardW, cardH);
+            w.Position = new Vector2(startX + i * (cardW + gap), y);
+            w.MouseFilter = MouseFilterEnum.Stop;
+            w.GuiInput += ev =>
+            {
+                if (ev is InputEventMouseButton mb && mb.Pressed && mb.ButtonIndex == MouseButton.Left)
+                    _actionPanel?.ShowForEntity(e);
+            };
+        }
     }
 
     /// <summary>
@@ -181,6 +487,7 @@ public partial class BattleScreenRoot : Control
         BuildUi();
         Rebuild();
         RefreshOverlays();
+        _actionPanel?.RefreshLiveView();
 
         if (_remoteClient != null)
         {
@@ -320,6 +627,7 @@ public partial class BattleScreenRoot : Control
     private void ApplyRemoteSnapshotOnMainThread()
     {
         if (_ctrl == null) return;
+        if (_ctrl.IsReplayMode) return;
 
         // 把这一帧积压的所有快照按到达顺序全部应用，再统一重绘一次。
         // 早先「只取最后一包」会丢单，而「按次数重复取同一包」会重复应用 ——
@@ -335,14 +643,16 @@ public partial class BattleScreenRoot : Control
 
         Rebuild();
         RefreshOverlays();
+        _actionPanel?.RefreshLiveView();
     }
 
     private void RefreshOverlays()
     {
         if (_ctrl == null) return;
+        if (_ctrl.IsReplayMode) return;
 
-        // ① 换牌阶段
-        if (_ctrl.IsInMulligan)
+        // ① 换牌阶段（导演模式不弹遮罩，直接用顶部导演栏的「调牌库」定制起手并点「开始第 1 回合」）
+        if (_ctrl.IsInMulligan && !_ctrl.IsDirectorMode)
         {
             if (_mulligan == null || !IsInstanceValid(_mulligan))
             {
@@ -380,6 +690,20 @@ public partial class BattleScreenRoot : Control
                 else
                 {
                     _result.OnRematch += () => RestartMatch();
+                    _result.OnSaveReplay += cb =>
+                    {
+                        try
+                        {
+                            string path = _ctrl.SaveCurrentReplay();
+                            cb?.Invoke("✓ 已保存");
+                            System.Console.WriteLine("[Replay] 已保存回放：" + path);
+                        }
+                        catch (Exception ex)
+                        {
+                            cb?.Invoke("保存失败");
+                            System.Console.WriteLine("[Replay] 保存失败：" + ex.Message);
+                        }
+                    };
                     _result.OnBackToDecks += () => OnExitToDecks?.Invoke();
                 } 
             }
@@ -449,6 +773,7 @@ public partial class BattleScreenRoot : Control
             if (IsInputBlocked) return;
             if (IsRemote) { RemoteEndTurn(); return; }
             _ctrl.EndTurn();
+            if (_ctrl.IsDirectorMode) SyncDirectorLeaders();
             Rebuild();
         };
         _rightCol.OnExtraPpClicked += () =>
@@ -555,8 +880,9 @@ public partial class BattleScreenRoot : Control
             }
         }
 
-        // 1. 第一层（无条件动画）：手牌拖拽跟随 + 棋子瞄准浮动与轨道推进
+        // 1. 第一层（无条件动画）：手牌拖拽跟随 + 手牌平滑让位 + 棋子瞄准浮动与轨道推进
         StepDragFollow(dt);
+        StepHandSmoothLayout(dt);
         _anims.Step(dt);
         ApplyMotionsToWidgets();
 
@@ -571,14 +897,53 @@ public partial class BattleScreenRoot : Control
         }
 
         // 当队列刚好从 Busy 变为 Idle 时：立刻唤醒等待中的 Choose 弹窗、候选高亮或终局结算窗！
+        if (_seq.Busy)
+        {
+            _seqBusyElapsed += delta;
+            if (_seqBusyElapsed >= 8.0)
+            {
+                BattleSessionController.LogAiDiag($"动画队列持续 Busy 超过 8.0s（Pending={_seq.PendingCount}），强制清空防界面假死");
+                _seq.Clear();
+                _seqBusyElapsed = 0;
+                _pendingDrawIds.Clear();
+                _hiddenAttackingIds.Clear();
+                Rebuild();
+            }
+        }
+        else
+        {
+            _seqBusyElapsed = 0;
+        }
+
         if (wasBusy && !_seq.Busy)
         {
+            if (_pendingDrawIds.Count > 0)
+            {
+                _pendingDrawIds.Clear();
+                RebuildHand();
+            }
             ApplyChoiceHighlightToLeaders();
             ApplyChoiceHighlightToBoards();
             RefreshOverlays();
+        _actionPanel?.RefreshLiveView();
         }
 
-        StepOpponentIfNeeded(delta);
+        if (_ctrl != null && _ctrl.IsReplayMode)
+        {
+            if (_replayPlaying && !_seq.Busy)
+            {
+                _replayTimer += delta * _replaySpeed;
+                if (_replayTimer >= 0.75)
+                {
+                    _replayTimer = 0;
+                    ExecuteReplayStepForward();
+                }
+            }
+        }
+        else
+        {
+            StepOpponentIfNeeded(delta);
+        }
         UpdateAimLine();
     }
 
@@ -624,18 +989,111 @@ public partial class BattleScreenRoot : Control
 
     private void StepOpponentIfNeededCore(double delta)
     {
-        if (_ctrl == null || _ctrl.IsFinished) return;
+        if (_ctrl == null || _ctrl.IsFinished || _ctrl.IsReplayMode) { _aiThinkTask = null; _aiThinkElapsed = 0; return; }
         if (_ctrl.IsInMulligan) return;
-        if (_ctrl.IsMyTurn || _ctrl.IsWaitingForInput) { _aiTimer = 0; return; }
-        // 对手回合等待当前动画段播完再走下一步，防止动作堆叠
-        if (_seq.Busy) return;
 
-        _aiTimer += delta;
-        if (_aiTimer < 0.35) return;
-        _aiTimer = 0;
+        try
+        {
+            // 若出现孤儿挂起（IsWaitingForInput=true 但 PendingChoice=null），立即强恢复防死锁
+            if (_ctrl.IsOrphanWaitingInput)
+            {
+                _aiThinkTask = null;
+                _aiThinkElapsed = 0;
+                _ctrl.ForceRecoverAiPendingDeadlock();
+                Rebuild();
+                return;
+            }
 
-        _ctrl.StepOpponentTurn();
-        Rebuild();
+            // 若当前挂起选择属于 AI（而非玩家），立刻消解，绝不让 IsWaitingForInput 把对局永久锁死！
+            if (_ctrl.IsAiPendingChoice)
+            {
+                _aiThinkTask = null;
+                _aiThinkElapsed = 0;
+                int cid = _ctrl.Runner.PendingChoice?.ChoiceId ?? -1;
+                if (cid == _aiPendingStuckChoiceId)
+                    _aiPendingStuckFrames++;
+                else
+                {
+                    _aiPendingStuckChoiceId = cid;
+                    _aiPendingStuckFrames = 0;
+                }
+                if (_aiPendingStuckFrames >= 2)
+                {
+                    _ctrl.ForceRecoverAiPendingDeadlock();
+                    _aiPendingStuckFrames = 0;
+                    _aiPendingStuckChoiceId = -1;
+                }
+                else
+                {
+                    _ctrl.ResolveAiPendingIfAny();
+                }
+                Rebuild();
+                return;
+            }
+            _aiPendingStuckChoiceId = -1;
+            _aiPendingStuckFrames = 0;
+
+            if (_ctrl.IsMyTurn || _ctrl.IsWaitingForInput) { _aiTimer = 0; _aiThinkTask = null; _aiThinkElapsed = 0; return; }
+
+            // 后台线程正在为 AI 思考时，主线程直接返回保持 60 FPS 丝滑渲染；
+            // 后台仅使用主线程克隆的私有快照，因此即使触发 5.0s 硬上限兜底也不会与活状态产生任何数据竞争！
+            if (_aiThinkTask != null)
+            {
+                if (!_aiThinkTask.IsCompleted)
+                {
+                    _aiThinkElapsed += delta;
+                    if (_aiThinkElapsed >= 5.0)
+                    {
+                        BattleSessionController.LogAiDiag("后台思考超过 5.0s，触发超时熔断并执行兜底动作");
+                        _aiThinkTask = null;
+                        _aiThinkElapsed = 0;
+                        _ctrl.StepOpponentTurn(skipOmegaSearch: true);
+                        Rebuild();
+                    }
+                    return;
+                }
+                var res = _aiThinkTask.IsCompletedSuccessfully ? _aiThinkTask.Result : (null, -1, true, -1, -1);
+                _aiThinkTask = null;
+                _aiThinkElapsed = 0;
+                _ctrl.CommitOpponentAction(res.Pool, res.Idx, res.Fallback, res.SnapTurn, res.SnapEvents);
+                Rebuild();
+                return;
+            }
+
+            // 对手回合等待当前动画段播完再走下一步，防止动作堆叠
+            if (_seq.Busy) return;
+
+            _aiTimer += delta;
+            if (_aiTimer < 0.35) return;
+            _aiTimer = 0;
+            _aiThinkElapsed = 0;
+
+            var ctrlRef = _ctrl;
+            var snap = ctrlRef.PrepareOpponentThinkSnapshot();
+            if (snap == null)
+            {
+                // 仅剩 0~1 个合法动作、无 Omega 权重或非搜索模式：主线程直接瞬间执行，零线程开销
+                ctrlRef.StepOpponentTurn(skipOmegaSearch: true);
+                Rebuild();
+                return;
+            }
+            _aiThinkTask = System.Threading.Tasks.Task.Run(() => ctrlRef.ThinkOpponentAction(snap));
+        }
+        catch (Exception ex)
+        {
+            BattleSessionController.LogAiDiag("StepOpponentIfNeededCore 异常，强制回退兜底：" + ex);
+            _aiThinkTask = null;
+            _aiThinkElapsed = 0;
+            try
+            {
+                _ctrl.StepOpponentTurn(skipOmegaSearch: true);
+                Rebuild();
+            }
+            catch (Exception ex2)
+            {
+                BattleSessionController.LogAiDiag("兜底回退仍异常：" + ex2.Message);
+            }
+        }
     }
 
     // ---------------------------------------------------------------- 重建与坐标计算
@@ -648,15 +1106,18 @@ public partial class BattleScreenRoot : Control
         ConsumeNewEventsToVfx();
         RebuildBoards();
         RebuildHand();
+        RebuildGodHand();
         ApplyChoiceHighlightToLeaders();
         ApplyChoiceHighlightToBoards();
 
         _allyLeader.QueueRedraw();
         _foeLeader.QueueRedraw();
+        if (_ctrl.IsDirectorMode) SyncDirectorBar();
         _rightCol.QueueRedraw();
         _field.QueueRedraw();
 
         RefreshOverlays();
+        _actionPanel?.RefreshLiveView();
 
         // 房主每次状态变化后把脱敏快照推给客机。
         // 当由客机指令出队驱动刷新时，避免重入再次广播。
@@ -671,8 +1132,8 @@ public partial class BattleScreenRoot : Control
                         && p.Kind == ChoiceKind.SelectTarget
                         && p.PlayerId == _ctrl.MyPlayerId;
 
-        ApplyLeader(_allyLeader, _ctrl.Leader(0), choosing, p);
-        ApplyLeader(_foeLeader, _ctrl.Leader(1), choosing, p);
+        ApplyLeader(_allyLeader, _ctrl.Leader(_ctrl.MyPlayerId), choosing, p);
+        ApplyLeader(_foeLeader, _ctrl.Leader(1 - _ctrl.MyPlayerId), choosing, p);
 
         static void ApplyLeader(LeaderMedallionWidget w, RuntimeEntity e,
                                 bool choosing, PendingChoice p)
@@ -770,8 +1231,8 @@ public partial class BattleScreenRoot : Control
         foreach (var c in _boardAlly.GetChildren()) c.QueueFree();
         foreach (var c in _boardFoe.GetChildren()) c.QueueFree();
 
-        AddBoardRow(_boardFoe, 1);
-        AddBoardRow(_boardAlly, 0);
+        AddBoardRow(_boardFoe, 1 - _ctrl.MyPlayerId);
+        AddBoardRow(_boardAlly, _ctrl.MyPlayerId);
         ApplyMotionsToWidgets();
     }
 
@@ -845,6 +1306,8 @@ public partial class BattleScreenRoot : Control
                     _anims.PlayLayoutReflow(new[] { (long)e.EntityId }, 0.20f);
             }
             w.ApplyMotion(_anims.MotionOf(e.EntityId));
+            if (_hiddenAttackingIds.Contains(e.EntityId))
+                w.SuppressDraw = true;
 
             w.OnClicked = ent =>
             {
@@ -871,7 +1334,9 @@ public partial class BattleScreenRoot : Control
                 _anims.SetAiming(ent.EntityId);
                 _attacker = ent;
                 _field.IsDraggingAttack = true;
-                _field.AttackDragStart = _unitCenters.TryGetValue(ent.EntityId, out var c) ? c : pos;
+                _field.AttackDragStart = _unitCenters.TryGetValue(ent.EntityId, out var c)
+                    ? c + _anims.MotionOf(ent.EntityId).LayoutOffset
+                    : pos;
                 _field.AttackDragCurrent = pos;
                 _field.QueueRedraw();
                 // 立刻把敌方所有合法目标点亮、非法目标标好原因。
@@ -955,6 +1420,9 @@ public partial class BattleScreenRoot : Control
         proxy.MouseFilter = MouseFilterEnum.Ignore;
         proxy.Position = topLeft;
         proxy.ZIndex = 52;
+        proxy.ApplyMotion(_anims.MotionOf(entityId));
+        if (_hiddenAttackingIds.Contains(entityId))
+            proxy.SuppressDraw = true;
         _overlayLayer.AddChild(proxy);
         _dyingProxies[entityId] = proxy;
     }
@@ -975,6 +1443,18 @@ public partial class BattleScreenRoot : Control
         {
             long id = r.Value.EntityId;
             if (_unitCenters.TryGetValue(id, out var c)) return c;
+            // 手牌区精确命中：减费/增幅特效直接播在该手牌中心，不再回落到主战者身上
+            foreach (var (rect, card) in _handHitRects)
+                if (card != null && card.EntityId == id)
+                    return rect.GetCenter();
+            if (r.Value.Snapshot?.Zone == ZoneRef.Hand)
+            {
+                int hPid = r.Value.Snapshot.PlayerId;
+                if (hPid == _ctrl?.MyPlayerId && _handRect.Size.X > 0f)
+                    return _handRect.GetCenter();
+                var vp = GetEffectiveViewportSize();
+                return new Vector2(Mathf.Min(vp.X * 0.5f, 460f), 44f);
+            }
             if (r.Value.Snapshot?.Zone == ZoneRef.Leader)
                 return LeaderCenterOf(r.Value.Snapshot.PlayerId);
         }
@@ -1016,15 +1496,48 @@ public partial class BattleScreenRoot : Control
         var batch = new List<VmEvent>(Math.Max(0, log.Count - _lastEventIdx));
         for (int i = _lastEventIdx; i < log.Count; i++) batch.Add(log[i]);
 
-        // 敌方从手牌打出随从/护符时，内核先发 OnEnterField 再发 OnPlay；
-        // 视觉上必须先悬浮展示敌方打出的牌（OnPlay），再让棋子入场现身（OnEnterField），
+        // 为同批次中「入场后又立刻离场」的短命随从（如久苑 10 费爆能强化招式神再献祭）
+        // 预先分配互不重叠的独立棋盘槽位，避免所有短命随从被当成不存在或挤在同一个点上。
+        var ephemeralIds = new HashSet<long>();
+        var ephemeralByOwner = new Dictionary<int, List<long>> { [0] = new(), [1] = new() };
+        var aliveBoardIds = new HashSet<long>();
+        for (int pid = 0; pid <= 1; pid++)
+            foreach (var e in _ctrl.Board(pid)) aliveBoardIds.Add(e.EntityId);
+
+        foreach (var ev in batch)
+        {
+            if (ev.Kind != CoreEvent.OnEnterField || ev.Subject == null) continue;
+            if (IsCrestEvent(ev)) continue;
+            long eid = ev.Subject.Value.EntityId;
+            if (eid < 0 || aliveBoardIds.Contains(eid) || !ephemeralIds.Add(eid)) continue;
+            int pid = ev.Subject.Value.Snapshot?.PlayerId ?? (ev.PlayerId >= 0 ? ev.PlayerId : 0);
+            if (!ephemeralByOwner.ContainsKey(pid)) ephemeralByOwner[pid] = new();
+            ephemeralByOwner[pid].Add(eid);
+        }
+        foreach (var (pid, eids) in ephemeralByOwner)
+        {
+            if (eids.Count == 0) continue;
+            int aliveCnt = _ctrl.Board(pid).Count;
+            int totalSlots = Math.Clamp(aliveCnt + eids.Count, eids.Count, 5);
+            int startSlot = Math.Max(0, totalSlots - eids.Count);
+            for (int k = 0; k < eids.Count; k++)
+            {
+                int slot = Math.Min(totalSlots - 1, startSlot + k);
+                Vector2 tl = ComputeSlotTopLeft(pid, slot, totalSlots);
+                _unitTops[eids[k]] = tl;
+                _unitCenters[eids[k]] = tl + new Vector2(BoardUnitWidget.UnitW * 0.5f, BoardUnitWidget.UnitH * 0.5f);
+            }
+        }
+
+        // 敌方（或回放观战时的双方 AI）从手牌打出随从/护符时，内核先发 OnEnterField 再发 OnPlay；
+        // 视觉上必须先悬浮展示打出的牌（OnPlay），再让棋子入场现身（OnEnterField），
         // 同时立刻把该棋子置为隐身预备态（PrepareEnter），避免卡面还没展示完棋子就先蹦出来。
         for (int i = 0; i < batch.Count; i++)
         {
             if (batch[i].Kind != CoreEvent.OnPlay) continue;
-            bool isMinePlay = batch[i].PlayerId < 0 || batch[i].PlayerId == _ctrl.MyPlayerId;
+            bool isHumanLocalPlay = !_ctrl.IsReplayMode && (batch[i].PlayerId < 0 || batch[i].PlayerId == _ctrl.MyPlayerId);
             long playEid = batch[i].Subject?.EntityId ?? -1;
-            if (isMinePlay || playEid < 0) continue;
+            if (isHumanLocalPlay || playEid < 0) continue;
 
             for (int j = 0; j < i; j++)
             {
@@ -1039,17 +1552,35 @@ public partial class BattleScreenRoot : Control
             }
         }
 
-        for (int i = 0; i < batch.Count; i++)
+        // 先过滤掉无视觉表现的纯内核计数/触发事件（如 OnBuff / OnRallyCount / 普通计数器变更），
+        // 避免这些隐形事件把同一实体发出的连续周期性动作序列（如阿玛利亚的 增益+守护 × 4）错误打断！
+        var visualBatch = new List<VmEvent>(batch.Count);
+        foreach (var ev0 in batch)
         {
-            var ev = batch[i];
+            if (HasVisualEffect(ev0))
+                visualBatch.Add(ev0);
+        }
+
+        for (int i = 0; i < visualBatch.Count; i++)
+        {
+            var ev = visualBatch[i];
 
             // 手动超进化会先后发出 OnEvolve 与 OnSuperEvolve 两条事件；
             // 合并为一次【超进化阻塞动画】，避免同一个随从连翻两次面。
             if (ev.Kind == CoreEvent.OnEvolve
-                && i + 1 < batch.Count
-                && batch[i + 1].Kind == CoreEvent.OnSuperEvolve
-                && batch[i + 1].Subject?.EntityId == ev.Subject?.EntityId)
+                && i + 1 < visualBatch.Count
+                && visualBatch[i + 1].Kind == CoreEvent.OnSuperEvolve
+                && visualBatch[i + 1].Subject?.EntityId == ev.Subject?.EntityId)
             {
+                continue;
+            }
+
+            // 通用规则：同一实体发出的、连续且周期性重复的可合并动作序列（如阿玛利亚连续发出 [能力发动, 增益, 守护] × 4），
+            // 中途无违反“同源 + 周期重复”的动画 → 全部合并同时播放！
+            if (TryMatchPeriodicSameSourceWave(visualBatch, i, out int periodicEnd))
+            {
+                EnqueuePeriodicMergedWave(visualBatch.GetRange(i, periodicEnd - i));
+                i = periodicEnd - 1;
                 continue;
             }
 
@@ -1057,20 +1588,494 @@ public partial class BattleScreenRoot : Control
             if (ev.Kind == CoreEvent.OnDamaged)
             {
                 int j = i + 1;
-                while (j < batch.Count && batch[j].Kind == CoreEvent.OnDamaged) j++;
+                while (j < visualBatch.Count && visualBatch[j].Kind == CoreEvent.OnDamaged) j++;
                 if (j - i > 1)
                 {
-                    EnqueueDamageWave(batch.GetRange(i, j - i));
+                    EnqueueDamageWave(visualBatch.GetRange(i, j - i));
                     i = j - 1;
                     continue;
                 }
             }
 
-            EnqueueEvent(ev);
+            // 合并连续的手牌减费/魔力增幅特效（跨越夹杂的 OnAbilityActivated，让魔力增幅涉及的所有手牌减费真正同帧同步播放）
+            if (IsCostOrSpellboostEvent(ev)
+                || (ev.Kind == CoreEvent.OnAbilityActivated
+                    && i + 1 < visualBatch.Count
+                    && IsCostOrSpellboostEvent(visualBatch[i + 1])))
+            {
+                int j = i;
+                int costEvents = 0;
+                while (j < visualBatch.Count)
+                {
+                    if (IsCostOrSpellboostEvent(visualBatch[j]))
+                    {
+                        costEvents++;
+                        j++;
+                    }
+                    else if (visualBatch[j].Kind == CoreEvent.OnAbilityActivated
+                             && j + 1 < visualBatch.Count
+                             && IsCostOrSpellboostEvent(visualBatch[j + 1]))
+                    {
+                        j++;
+                    }
+                    else break;
+                }
+                if (costEvents > 1 || (costEvents == 1 && j - i > 1))
+                {
+                    EnqueueCostModWave(visualBatch.GetRange(i, j - i));
+                    i = j - 1;
+                    continue;
+                }
+            }
+
+            // 合并连续的同类 Buff / 关键词赋予
+            if (ev.Kind is CoreEvent.OnStatsModified or CoreEvent.OnKeywordModified
+                || (ev.Kind == CoreEvent.OnAbilityActivated
+                    && i + 1 < visualBatch.Count
+                    && visualBatch[i + 1].Kind is CoreEvent.OnStatsModified or CoreEvent.OnKeywordModified))
+            {
+                int j = i;
+                var firstAb = ev.Kind == CoreEvent.OnAbilityActivated ? ev.ActivatedAbility : null;
+                long firstAbSrc = ev.Kind == CoreEvent.OnAbilityActivated ? (ev.Subject?.EntityId ?? -1) : -1;
+                int buffCount = 0;
+                while (j < visualBatch.Count)
+                {
+                    var cur = visualBatch[j];
+                    if (cur.Kind is CoreEvent.OnStatsModified or CoreEvent.OnKeywordModified)
+                    {
+                        buffCount++;
+                        j++;
+                    }
+                    else if (cur.Kind == CoreEvent.OnAbilityActivated
+                             && firstAb != null
+                             && ReferenceEquals(cur.ActivatedAbility, firstAb)
+                             && (cur.Subject?.EntityId ?? -1) == firstAbSrc
+                             && j + 1 < visualBatch.Count
+                             && visualBatch[j + 1].Kind is CoreEvent.OnStatsModified or CoreEvent.OnKeywordModified)
+                    {
+                        j++;
+                    }
+                    else break;
+                }
+                if (buffCount > 1)
+                {
+                    EnqueueBuffWave(visualBatch.GetRange(i, j - i));
+                    i = j - 1;
+                    continue;
+                }
+            }
+
+            EnqueueEvent(ev, ephemeralIds);
         }
 
         _lastEventIdx = log.Count;
         _lastHitBySuperEvolved = false;
+    }
+
+    /// <summary>
+    /// 战争迷雾铁律：敌方未明牌的手牌/牌库/EX区卡牌的任何减费、增益、关键词、手牌触发能力，
+    /// 绝不向本机玩家播放动画或弹出能力提示（上帝视角/回放模式除外）。
+    /// </summary>
+    private bool IsHiddenFromLocalViewer(EntityRef? er)
+    {
+        if (_ctrl == null || _ctrl.GodView || er == null) return false;
+        var snap = er.Value.Snapshot;
+        if (snap == null) return false;
+        if (snap.Zone is not (ZoneRef.Hand or ZoneRef.Deck or ZoneRef.ExArea)) return false;
+        if (snap.PlayerId == _ctrl.MyPlayerId) return false;
+        var live = _ctrl.State?.GetLive(er.Value.EntityId, er.Value.EntrySerial);
+        if (live != null && live.IsRevealed) return false;
+        return true;
+    }
+
+    private bool HasVisualEffect(VmEvent ev)
+    {
+        if (ev.Kind is CoreEvent.OnCounterChange or CoreEvent.OnStatsModified
+                or CoreEvent.OnKeywordModified or CoreEvent.OnAbilityActivated or CoreEvent.OnTransform
+            && IsHiddenFromLocalViewer(ev.Subject))
+        {
+            return false;
+        }
+
+        return ev.Kind switch
+        {
+            CoreEvent.OnAttack or CoreEvent.OnDamaged or CoreEvent.OnHealed
+                or CoreEvent.OnDestroy or CoreEvent.OnBanish or CoreEvent.OnReturnToHand
+                or CoreEvent.OnEvolve or CoreEvent.OnSuperEvolve or CoreEvent.OnPlay
+                or CoreEvent.OnAbilityActivated or CoreEvent.OnStatsModified or CoreEvent.OnKeywordModified
+                or CoreEvent.OnBurialRite or CoreEvent.OnBoardMerge or CoreEvent.OnManeuver
+                or CoreEvent.OnInvoke or CoreEvent.OnEnterField or CoreEvent.OnDraw
+                or CoreEvent.OnCardBurned or CoreEvent.TurnStart or CoreEvent.TurnEnd
+                or CoreEvent.OnTransform or CoreEvent.OnFuse => true,
+            CoreEvent.OnCounterChange =>
+                (string.Equals(ev.CounterName, "extra_turn", StringComparison.OrdinalIgnoreCase) && ev.Amount > 0)
+                || string.Equals(ev.CounterName, "special_win", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(ev.CounterName, "replace_deck", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(ev.CounterName, "reset_attack", StringComparison.OrdinalIgnoreCase)
+                || (string.Equals(ev.CounterName, "cost_mod", StringComparison.OrdinalIgnoreCase) && ev.Amount != 0),
+            _ => false,
+        };
+    }
+
+    private static bool IsMergeablePeriodicEvent(VmEvent ev)
+    {
+        return ev.Kind switch
+        {
+            CoreEvent.OnAbilityActivated or CoreEvent.OnStatsModified or CoreEvent.OnKeywordModified
+                or CoreEvent.OnDamaged or CoreEvent.OnHealed => true,
+            CoreEvent.OnCounterChange =>
+                string.Equals(ev.CounterName, "cost_mod", StringComparison.OrdinalIgnoreCase) && ev.Amount != 0,
+            _ => false,
+        };
+    }
+
+    private static long GetVisualSourceEntityId(VmEvent ev)
+    {
+        if (ev.Kind == CoreEvent.OnAbilityActivated)
+            return ev.Subject?.EntityId ?? -1;
+        return ev.Object?.EntityId ?? -1;
+    }
+
+    private static bool SamePeriodicEventSignature(VmEvent a, VmEvent b)
+    {
+        if (a.Kind != b.Kind) return false;
+        if (a.Kind == CoreEvent.OnAbilityActivated)
+            return ReferenceEquals(a.ActivatedAbility, b.ActivatedAbility);
+        if (a.Kind == CoreEvent.OnKeywordModified || a.Kind == CoreEvent.OnCounterChange)
+            return string.Equals(a.CounterName, b.CounterName, StringComparison.OrdinalIgnoreCase);
+        return true;
+    }
+
+    /// <summary>
+    /// 检测从 start 开始是否存在“同一实体发出、连续且周期性重复（周期 P=1..6，重复次数 K>=2）”的动作序列。
+    /// 中途一旦出现不同来源或破坏周期签名的动画立即停止。
+    /// </summary>
+    private static bool TryMatchPeriodicSameSourceWave(List<VmEvent> visualBatch, int start, out int end)
+    {
+        end = start;
+        if (start >= visualBatch.Count || !IsMergeablePeriodicEvent(visualBatch[start]))
+            return false;
+
+        long srcId = GetVisualSourceEntityId(visualBatch[start]);
+        if (srcId < 0) return false;
+
+        // 先找出连续满足“同一来源实体且可合并”的最长前缀 [start, runEnd)
+        int runEnd = start;
+        while (runEnd < visualBatch.Count
+               && IsMergeablePeriodicEvent(visualBatch[runEnd])
+               && GetVisualSourceEntityId(visualBatch[runEnd]) == srcId)
+        {
+            runEnd++;
+        }
+        int runLen = runEnd - start;
+        if (runLen < 2) return false;
+
+        // 寻找最小周期 P (1..6)，使至少连续重复 K>=2 个完整周期，且周期内包含实际效果事件（不只是孤立 OnAbilityActivated）
+        int bestEnd = start;
+        for (int p = 1; p <= 6 && p * 2 <= runLen; p++)
+        {
+            bool hasEffect = false;
+            for (int k = 0; k < p; k++)
+            {
+                if (visualBatch[start + k].Kind != CoreEvent.OnAbilityActivated)
+                {
+                    hasEffect = true;
+                    break;
+                }
+            }
+            if (!hasEffect) continue;
+
+            int cycles = 1;
+            while (start + (cycles + 1) * p <= runEnd)
+            {
+                bool match = true;
+                for (int k = 0; k < p; k++)
+                {
+                    if (!SamePeriodicEventSignature(visualBatch[start + k], visualBatch[start + cycles * p + k]))
+                    {
+                        match = false;
+                        break;
+                    }
+                }
+                if (!match) break;
+                cycles++;
+            }
+            if (cycles >= 2)
+            {
+                int candEnd = start + cycles * p;
+                if (candEnd > bestEnd)
+                    bestEnd = candEnd;
+            }
+        }
+
+        if (bestEnd > start)
+        {
+            end = bestEnd;
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>将同一实体的连续周期性重复动作序列合并为单帧同步播放。</summary>
+    private void EnqueuePeriodicMergedWave(List<VmEvent> wave)
+    {
+        bool hasDamage = wave.Any(e => e.Kind == CoreEvent.OnDamaged);
+        bool hasBuffOrKw = wave.Any(e => e.Kind is CoreEvent.OnStatsModified or CoreEvent.OnKeywordModified);
+        bool hasHeal = wave.Any(e => e.Kind == CoreEvent.OnHealed);
+        bool hasCost = wave.Any(e => e.Kind == CoreEvent.OnCounterChange
+            && string.Equals(e.CounterName, "cost_mod", StringComparison.OrdinalIgnoreCase) && e.Amount != 0);
+
+        // 若整波次全为纯伤害，复用成熟的 EnqueueDamageWave；若全为纯 Buff/关键词，复用 EnqueueBuffWave；否则统一同帧齐发
+        if (hasDamage && !hasBuffOrKw && !hasHeal && !hasCost)
+        {
+            EnqueueDamageWave(wave.Where(e => e.Kind == CoreEvent.OnDamaged).ToList());
+            return;
+        }
+        if (hasBuffOrKw && !hasDamage && !hasHeal && !hasCost)
+        {
+            EnqueueBuffWave(wave);
+            return;
+        }
+        if (hasCost && !hasDamage && !hasBuffOrKw && !hasHeal)
+        {
+            EnqueueCostModWave(wave);
+            return;
+        }
+
+        // 混合效果波次（例如同时含回血+加攻+守护或伤害+Buff）：先统一登记视觉账本，再同帧齐播
+        foreach (var ev in wave)
+        {
+            long sid = ev.Subject?.EntityId ?? -1;
+            if (sid < 0) continue;
+            if (ev.Kind == CoreEvent.OnStatsModified)
+            {
+                _pendingAtkDelta[sid] = _pendingAtkDelta.GetValueOrDefault(sid) - ev.Amount;
+                _pendingLifeDelta[sid] = _pendingLifeDelta.GetValueOrDefault(sid) - ev.SecondaryAmount;
+            }
+            else if (ev.Kind == CoreEvent.OnDamaged && ev.Amount > 0)
+            {
+                _pendingLifeDelta[sid] = _pendingLifeDelta.GetValueOrDefault(sid) + ev.Amount;
+            }
+            else if (ev.Kind == CoreEvent.OnHealed && ev.Amount > 0)
+            {
+                _pendingLifeDelta[sid] = _pendingLifeDelta.GetValueOrDefault(sid) - ev.Amount;
+            }
+            else if (ev.Kind == CoreEvent.OnKeywordModified
+                     && string.Equals(ev.CounterName, "barrier", StringComparison.OrdinalIgnoreCase)
+                     && ev.Amount > 0)
+            {
+                _pendingBarrierVisual.Add(sid);
+            }
+        }
+
+        VmEvent firstAbEv = wave.FirstOrDefault(e => e.Kind == CoreEvent.OnAbilityActivated);
+        _seq.Enqueue(new Seq()
+            .Do(() =>
+            {
+                if (firstAbEv != null)
+                {
+                    var cardDef = firstAbEv.Subject?.Snapshot?.Def
+                               ?? _ctrl.State.CardDefOf(firstAbEv.Subject?.Snapshot?.CardId ?? 0);
+                    int abPid = firstAbEv.PlayerId >= 0 ? firstAbEv.PlayerId : (firstAbEv.Subject?.Snapshot?.PlayerId ?? 1);
+                    if (cardDef != null && firstAbEv.ActivatedAbility != null)
+                        _toastStack?.PushToast(cardDef, firstAbEv.ActivatedAbility, abPid);
+                    long abSid = firstAbEv.Subject?.EntityId ?? -1;
+                    if (abSid >= 0 && firstAbEv.Subject?.Snapshot?.Zone == ZoneRef.Board)
+                        _anims.PlayTriggerGlow(abSid);
+                }
+
+                foreach (var ev in wave)
+                {
+                    long sid = ev.Subject?.EntityId ?? -1;
+                    if (sid < 0) continue;
+                    int ownerPid = ev.Subject?.Snapshot?.PlayerId ?? (ev.PlayerId >= 0 ? ev.PlayerId : 1);
+                    var c = CenterOf(ev.Subject, ownerPid);
+
+                    if (ev.Kind == CoreEvent.OnStatsModified)
+                    {
+                        int da = ev.Amount, dl = ev.SecondaryAmount;
+                        bool buff = da + dl >= 0;
+                        _pendingAtkDelta[sid] = _pendingAtkDelta.GetValueOrDefault(sid) + da;
+                        _pendingLifeDelta[sid] = _pendingLifeDelta.GetValueOrDefault(sid) + dl;
+                        if (_pendingAtkDelta[sid] == 0) _pendingAtkDelta.Remove(sid);
+                        if (_pendingLifeDelta[sid] == 0) _pendingLifeDelta.Remove(sid);
+                        _anims.PlayStatPulse(sid, buff);
+                        string S(int v) => (v >= 0 ? "+" : "") + v;
+                        string txt = S(da) + "/" + S(dl);
+                        if (buff) _vfx.PlayBuff(c, txt); else _vfx.PlayDebuff(c, txt);
+                    }
+                    else if (ev.Kind == CoreEvent.OnDamaged && ev.Amount > 0)
+                    {
+                        _pendingLifeDelta[sid] = _pendingLifeDelta.GetValueOrDefault(sid) - ev.Amount;
+                        if (_pendingLifeDelta[sid] == 0) _pendingLifeDelta.Remove(sid);
+                        _vfx.PlayDamage(c, ev.Amount);
+                        _anims.PlayHitShake(sid);
+                    }
+                    else if (ev.Kind == CoreEvent.OnHealed && ev.Amount > 0)
+                    {
+                        _pendingLifeDelta[sid] = _pendingLifeDelta.GetValueOrDefault(sid) + ev.Amount;
+                        if (_pendingLifeDelta[sid] == 0) _pendingLifeDelta.Remove(sid);
+                        _vfx.PlayHeal(c, ev.Amount);
+                        _anims.PlayStatPulse(sid, true);
+                    }
+                    else if (ev.Kind == CoreEvent.OnKeywordModified)
+                    {
+                        var kc = c + _anims.MotionOf(sid).LayoutOffset;
+                        if (string.Equals(ev.CounterName, "barrier", StringComparison.OrdinalIgnoreCase) && ev.Amount > 0)
+                        {
+                            _pendingBarrierVisual.Remove(sid);
+                            _vfx.PlayBarrierGrant(kc);
+                            _anims.PlayStatPulse(sid, true);
+                        }
+                        else if (string.Equals(ev.CounterName, "barrier", StringComparison.OrdinalIgnoreCase) && ev.Amount == -1)
+                        {
+                            _vfx.PlayBarrierBreak(kc);
+                            _anims.PlayHitShake(sid);
+                        }
+                        else if (ev.Amount == -99)
+                        {
+                            _vfx.PlaySilence(kc);
+                        }
+                        else if (ev.Amount > 0)
+                        {
+                            string key = ev.CounterName switch
+                            {
+                                "bane" => "badge_bane",
+                                "drain" => "badge_drain",
+                                "free_evolve" or "free_super_evolve" => "badge_free_evolve",
+                                "max_attacks_per_turn" => "badge_multi_attack",
+                                _ => "badge_shield",
+                            };
+                            _vfx.PlayKeywordGrant(kc, key);
+                            _anims.PlayStatPulse(sid, true);
+                        }
+                    }
+                    else if (ev.Kind == CoreEvent.OnCounterChange
+                             && string.Equals(ev.CounterName, "cost_mod", StringComparison.OrdinalIgnoreCase)
+                             && ev.Amount != 0)
+                    {
+                        _vfx.PlayCostModify(c, ev.Amount);
+                    }
+                }
+                ApplyMotionsToWidgets();
+            })
+            .Wait(0.28f));
+    }
+
+    private static bool IsCostOrSpellboostEvent(VmEvent ev)
+        => ev.Kind == CoreEvent.OnCounterChange
+           && (string.Equals(ev.CounterName, "cost_mod", StringComparison.OrdinalIgnoreCase)
+               || string.Equals(ev.CounterName, "spellboost", StringComparison.OrdinalIgnoreCase));
+
+    private void EnqueueCostModWave(List<VmEvent> wave)
+    {
+        var mods = wave.Where(e => string.Equals(e.CounterName, "cost_mod", StringComparison.OrdinalIgnoreCase) && e.Amount != 0).ToList();
+        if (mods.Count == 0) return;
+        _seq.Enqueue(new Seq()
+            .Do(() =>
+            {
+                foreach (var ev in mods)
+                {
+                    int ownerPid = ev.Subject?.Snapshot?.PlayerId ?? (ev.PlayerId >= 0 ? ev.PlayerId : 1);
+                    _vfx.PlayCostModify(CenterOf(ev.Subject, ownerPid), ev.Amount);
+                }
+            })
+            .Wait(0.22f));
+    }
+
+    private void EnqueueBuffWave(List<VmEvent> wave)
+    {
+        // 先把整波次的身材/护盾增量统一记入视觉账本，播放瞬间全员同帧跳变
+        foreach (var ev in wave)
+        {
+            long sid = ev.Subject?.EntityId ?? -1;
+            if (sid < 0) continue;
+            if (ev.Kind == CoreEvent.OnStatsModified)
+            {
+                _pendingAtkDelta[sid] = _pendingAtkDelta.GetValueOrDefault(sid) - ev.Amount;
+                _pendingLifeDelta[sid] = _pendingLifeDelta.GetValueOrDefault(sid) - ev.SecondaryAmount;
+            }
+            else if (ev.Kind == CoreEvent.OnKeywordModified
+                     && string.Equals(ev.CounterName, "barrier", StringComparison.OrdinalIgnoreCase)
+                     && ev.Amount > 0)
+            {
+                _pendingBarrierVisual.Add(sid);
+            }
+        }
+
+        VmEvent firstAbEv = wave.FirstOrDefault(e => e.Kind == CoreEvent.OnAbilityActivated);
+        _seq.Enqueue(new Seq()
+            .Do(() =>
+            {
+                if (firstAbEv != null)
+                {
+                    var cardDef = firstAbEv.Subject?.Snapshot?.Def
+                               ?? _ctrl.State.CardDefOf(firstAbEv.Subject?.Snapshot?.CardId ?? 0);
+                    int abPid = firstAbEv.PlayerId >= 0 ? firstAbEv.PlayerId : (firstAbEv.Subject?.Snapshot?.PlayerId ?? 1);
+                    if (cardDef != null && firstAbEv.ActivatedAbility != null)
+                        _toastStack?.PushToast(cardDef, firstAbEv.ActivatedAbility, abPid);
+                    long abSid = firstAbEv.Subject?.EntityId ?? -1;
+                    if (abSid >= 0 && firstAbEv.Subject?.Snapshot?.Zone == ZoneRef.Board)
+                        _anims.PlayTriggerGlow(abSid);
+                }
+
+                foreach (var ev in wave)
+                {
+                    long sid = ev.Subject?.EntityId ?? -1;
+                    if (sid < 0) continue;
+                    int ownerPid = ev.Subject?.Snapshot?.PlayerId ?? (ev.PlayerId >= 0 ? ev.PlayerId : 1);
+                    if (ev.Kind == CoreEvent.OnStatsModified)
+                    {
+                        int da = ev.Amount, dl = ev.SecondaryAmount;
+                        bool buff = da + dl >= 0;
+                        _pendingAtkDelta[sid] = _pendingAtkDelta.GetValueOrDefault(sid) + da;
+                        _pendingLifeDelta[sid] = _pendingLifeDelta.GetValueOrDefault(sid) + dl;
+                        if (_pendingAtkDelta[sid] == 0) _pendingAtkDelta.Remove(sid);
+                        if (_pendingLifeDelta[sid] == 0) _pendingLifeDelta.Remove(sid);
+                        var c = CenterOf(ev.Subject, ownerPid);
+                        _anims.PlayStatPulse(sid, buff);
+                        string S(int v) => (v >= 0 ? "+" : "") + v;
+                        string txt = S(da) + "/" + S(dl);
+                        if (buff) _vfx.PlayBuff(c, txt); else _vfx.PlayDebuff(c, txt);
+                    }
+                    else if (ev.Kind == CoreEvent.OnKeywordModified)
+                    {
+                        bool isBarrierGrant = string.Equals(ev.CounterName, "barrier", StringComparison.OrdinalIgnoreCase) && ev.Amount > 0;
+                        bool isBarrierBreak = string.Equals(ev.CounterName, "barrier", StringComparison.OrdinalIgnoreCase) && ev.Amount == -1;
+                        var c = CenterOf(ev.Subject, ownerPid) + _anims.MotionOf(sid).LayoutOffset;
+                        if (isBarrierGrant)
+                        {
+                            _pendingBarrierVisual.Remove(sid);
+                            _vfx.PlayBarrierGrant(c);
+                            _anims.PlayStatPulse(sid, true);
+                        }
+                        else if (isBarrierBreak)
+                        {
+                            _vfx.PlayBarrierBreak(c);
+                            _anims.PlayHitShake(sid);
+                        }
+                        else if (ev.Amount == -99)
+                        {
+                            _vfx.PlaySilence(c);
+                        }
+                        else if (ev.Amount > 0)
+                        {
+                            string key = ev.CounterName switch
+                            {
+                                "bane" => "badge_bane",
+                                "drain" => "badge_drain",
+                                "free_evolve" or "free_super_evolve" => "badge_free_evolve",
+                                "max_attacks_per_turn" => "badge_multi_attack",
+                                _ => "badge_shield",
+                            };
+                            _vfx.PlayKeywordGrant(c, key);
+                            _anims.PlayStatPulse(sid, true);
+                        }
+                    }
+                }
+                ApplyMotionsToWidgets();
+            })
+            .Wait(0.28f));
     }
 
     private void EnqueueDamageWave(List<VmEvent> wave)
@@ -1109,7 +2114,7 @@ public partial class BattleScreenRoot : Control
             .Wait(0.42f));
     }
 
-    private void EnqueueEvent(VmEvent ev)
+    private void EnqueueEvent(VmEvent ev, HashSet<long> ephemeralIds = null)
     {
         int ownerPid = ev.Subject?.Snapshot?.PlayerId ?? (ev.PlayerId >= 0 ? ev.PlayerId : 1);
         Vector2 center = CenterOf(ev.Subject, ownerPid);
@@ -1197,20 +2202,18 @@ public partial class BattleScreenRoot : Control
                 if (sid >= 0 && ev.Subject?.Snapshot?.Zone == ZoneRef.Board)
                     EnsureDyingProxy(sid, ev.Subject);
 
-                Vector2 unitCenter = center;
-                if (sid >= 0 && _unitTops.TryGetValue(sid, out var t0))
-                    unitCenter = t0 + new Vector2(BoardUnitWidget.UnitW * 0.5f, BoardUnitWidget.UnitH * 0.5f);
-
                 if (hitBySuper && sid >= 0)
                 {
                     Vector2 leaderCenter = LeaderCenterOf(ownerPid);
-                    Vector2 toward = leaderCenter - unitCenter;
 
                     // 超进化击飞演出：替身棋子高速撞向所属主战者 → 主战者处爆开紫金粒子与斩击 → 销毁替身
                     _seq.Enqueue(new Seq()
                         .Do(() =>
                         {
-                            _anims.PlayKnockToLeader(sid, toward);
+                            Vector2 curCenter = _unitTops.TryGetValue(sid, out var t0)
+                                ? t0 + _anims.MotionOf(sid).LayoutOffset + new Vector2(BoardUnitWidget.UnitW * 0.5f, BoardUnitWidget.UnitH * 0.5f)
+                                : center;
+                            _anims.PlayKnockToLeader(sid, leaderCenter - curCenter);
                         })
                         .Wait(0.34f)
                         .Do(() =>
@@ -1230,8 +2233,11 @@ public partial class BattleScreenRoot : Control
                     _seq.Enqueue(new Seq()
                         .Do(() =>
                         {
-                            _vfx.PlayDestroy(unitCenter);
-                            SpawnBurst(unitCenter, 22, 150f, new Color("93C5FD"), 0.65f);
+                            Vector2 curCenter = (sid >= 0 && _unitTops.TryGetValue(sid, out var t0))
+                                ? t0 + _anims.MotionOf(sid).LayoutOffset + new Vector2(BoardUnitWidget.UnitW * 0.5f, BoardUnitWidget.UnitH * 0.5f)
+                                : center;
+                            _vfx.PlayDestroy(curCenter);
+                            SpawnBurst(curCenter, 22, 150f, new Color("93C5FD"), 0.65f);
                             if (sid >= 0) _anims.PlayLeave(sid);
                         })
                         .Wait(0.26f)
@@ -1251,15 +2257,14 @@ public partial class BattleScreenRoot : Control
                 if (sid >= 0 && ev.Subject?.Snapshot?.Zone == ZoneRef.Board)
                     EnsureDyingProxy(sid, ev.Subject);
 
-                Vector2 unitCenter = center;
-                if (sid >= 0 && _unitTops.TryGetValue(sid, out var t0))
-                    unitCenter = t0 + new Vector2(BoardUnitWidget.UnitW * 0.5f, BoardUnitWidget.UnitH * 0.5f);
-
                 _seq.Enqueue(new Seq()
                     .Do(() =>
                     {
-                        _vfx.PlayBanish(unitCenter);
-                        SpawnBurst(unitCenter, 18, 140f, new Color("A78BFA"), 0.60f);
+                        Vector2 curCenter = (sid >= 0 && _unitTops.TryGetValue(sid, out var t0))
+                            ? t0 + _anims.MotionOf(sid).LayoutOffset + new Vector2(BoardUnitWidget.UnitW * 0.5f, BoardUnitWidget.UnitH * 0.5f)
+                            : center;
+                        _vfx.PlayBanish(curCenter);
+                        SpawnBurst(curCenter, 18, 140f, new Color("A78BFA"), 0.60f);
                         if (sid >= 0) _anims.PlayLeave(sid);
                     })
                     .Wait(0.24f)
@@ -1277,11 +2282,13 @@ public partial class BattleScreenRoot : Control
             {
                 // 按值捕获这张卡的定义。用成员变量的话，一回合内连续出牌
                 // 会让后一张覆盖前一张，前面排队的动画全部画成同一张卡。
-                bool isMine = ev.PlayerId < 0 || ev.PlayerId == _ctrl.MyPlayerId;
+                // 玩家自己操作/接管后已有拖拽动画不再播；回放观战时我方 AI 同样播放出牌展示动画（从己方底部升起，与敌方顶部区分）。
+                bool isAllyActor = ev.PlayerId < 0 || ev.PlayerId == _ctrl.MyPlayerId;
+                bool isHumanLocalPlay = !_ctrl.IsReplayMode && isAllyActor;
                 var playedDef = ev.Subject?.Snapshot?.Def
                              ?? _ctrl.State.CardDefOf(ev.Subject?.Snapshot?.CardId ?? 0);
-                if (!isMine && playedDef != null)
-                    _seq.Enqueue(BuildEnemyPlayCardSeq(playedDef));
+                if (!isHumanLocalPlay && playedDef != null)
+                    _seq.Enqueue(BuildEnemyPlayCardSeq(playedDef, fromAllySide: isAllyActor));
                 break;
             }
             case CoreEvent.OnAbilityActivated:
@@ -1490,8 +2497,39 @@ public partial class BattleScreenRoot : Control
 
             case CoreEvent.OnEnterField:
             {
+                // 纹章（CrestArea）入场绝不能当作战场棋子生成替身：仅刷新主战者旁的纹章槽并在槽位播轻光效。
+                if (IsCrestEvent(ev))
+                {
+                    int cPid = ownerPid;
+                    long crestSid = sid;
+                    _seq.Enqueue(new Seq()
+                        .Do(() =>
+                        {
+                            _field?.QueueRedraw();
+                            var sz = GetEffectiveViewportSize();
+                            var centers = cPid == (_ctrl?.MyPlayerId ?? 0)
+                                ? BattlefieldCanvas.GetAllyCrestCenters(sz)
+                                : BattlefieldCanvas.GetEnemyCrestCenters(sz);
+                            var list = _ctrl?.Crests(cPid);
+                            int idx = 0;
+                            if (list != null)
+                            {
+                                for (int ci = 0; ci < list.Count; ci++)
+                                    if (list[ci].EntityId == crestSid) { idx = ci; break; }
+                            }
+                            if (centers.Length > 0)
+                                SpawnBurst(centers[Math.Min(idx, centers.Length - 1)], 10, 55f, SvWbTheme.AccentGold, 0.40f, -20f, 2.2f);
+                        })
+                        .Wait(0.16f));
+                    break;
+                }
+
                 // 入队瞬间先将随从设为隐身预备态（Alpha = 0）并记入待入场集合，
                 // 让同排旧随从先钉在原位，等到真正轮到本段入场时再一边滑开让位一边现身！
+                // 若该随从在本批次内入场后又立刻离场（如久苑爆能强化），先在独立槽位建视觉替身再演入场！
+                bool isEphemeral = sid >= 0 && ephemeralIds != null && ephemeralIds.Contains(sid);
+                if (isEphemeral)
+                    EnsureDyingProxy(sid, ev.Subject);
                 if (sid >= 0)
                 {
                     _pendingEnterIds.Add(sid);
@@ -1513,19 +2551,42 @@ public partial class BattleScreenRoot : Control
                 break;
             }
 
+            case CoreEvent.OnCardBurned:
+            {
+                bool isMine = ev.PlayerId < 0 || ev.PlayerId == _ctrl.MyPlayerId;
+                bool revealFace = isMine || _ctrl.GodView;
+                var burnedDef = revealFace
+                    ? (ev.Subject?.Snapshot?.Def ?? _ctrl.State.CardDefOf(ev.Subject?.Snapshot?.CardId ?? 0))
+                    : null;
+                if (revealFace && burnedDef == null)
+                {
+                    _seq.Enqueue(new Seq().Do(() => _rightCol?.QueueRedraw()).Wait(0.18f));
+                }
+                else
+                {
+                    _seq.Enqueue(BuildCardBurnedSeq(burnedDef, isMine, revealFace));
+                }
+                break;
+            }
+
             case CoreEvent.OnDraw:
             {
                 // 只有我方抽牌才播「飞进手牌区」的动画。
-                // 敌方抽牌玩家看不到手牌，原版也只有牌库数量的变化 ——
-                // 早先不判断归属，敌方每抽一张都在右下角飞一张牌出去，
-                // 看起来像是自己在抽牌。
+                // 先将刚抽到的牌记入 _pendingDrawIds 暂不显现在手牌中，待飞入动画落地后再销账并 RebuildHand，
+                // 彻底根除「牌先瞬移到手上再播抽牌动画」的视觉穿帮。
                 bool isMine = ev.PlayerId < 0 || ev.PlayerId == _ctrl.MyPlayerId;
 
                 if (isMine)
                 {
+                    long drawnSid = sid;
+                    if (drawnSid >= 0) _pendingDrawIds.Add(drawnSid);
                     _seq.Enqueue(new Seq()
                         .Then(CreateDrawFlyIn())
-                        .Do(RebuildHand));
+                        .Do(() =>
+                        {
+                            if (drawnSid >= 0) _pendingDrawIds.Remove(drawnSid);
+                            RebuildHand();
+                        }));
                 }
                 else
                 {
@@ -1538,16 +2599,43 @@ public partial class BattleScreenRoot : Control
             }
 
             case CoreEvent.TurnStart:
+            {
+                int tPid = ev.PlayerId >= 0 ? ev.PlayerId : (_ctrl?.State?.ActivePlayer ?? 0);
+                int tNum = _ctrl?.State?.PlayerTurnNumber(tPid) ?? 1;
+                bool isMyTurnStart = tPid == (_ctrl?.MyPlayerId ?? 0);
+                string mainTitle = isMyTurnStart ? "YOUR TURN" : "ENEMY TURN";
+                string subTitle = isMyTurnStart ? $"第 {tNum} 回合 · 我方回合" : $"第 {tNum} 回合 · 敌方回合";
+                if (_ctrl?.IsReplayMode == true || _ctrl?.IsDirectorMode == true)
+                {
+                    string who = tPid == 0 ? (_myDeck?.Name ?? "玩家 0") : (_foeDeck?.Name ?? "玩家 1");
+                    mainTitle = $"TURN {tNum}";
+                    subTitle = $"{who} 的回合";
+                }
+                Color accent = isMyTurnStart ? SvWbTheme.AccentGold : new Color("F43F5E");
                 _seq.Enqueue(new Seq()
-                    .Do(() => _rightCol?.QueueRedraw())
-                    .Wait(0.18f));
+                    .Do(() =>
+                    {
+                        _rightCol?.QueueRedraw();
+                        _vfx.PlayTurnBanner(mainTitle, subTitle, accent, 0.72f);
+                    })
+                    .Wait(0.32f));
                 break;
+            }
 
             case CoreEvent.TurnEnd:
+            {
+                int tPid = ev.PlayerId >= 0 ? ev.PlayerId : (_ctrl?.State?.ActivePlayer ?? 0);
+                bool isMyTurnEnd = tPid == (_ctrl?.MyPlayerId ?? 0);
+                Color accent = isMyTurnEnd ? SvWbTheme.AccentCyan : new Color("94A3B8");
                 _seq.Enqueue(new Seq()
-                    .Do(() => _rightCol?.QueueRedraw())
-                    .Wait(0.15f));
+                    .Do(() =>
+                    {
+                        _rightCol?.QueueRedraw();
+                        _vfx.PlayTurnBanner("TURN END", "回合结束", accent, 0.44f);
+                    })
+                    .Wait(0.20f));
                 break;
+            }
 
             case CoreEvent.OnTransform:
                 _seq.Enqueue(new Seq()
@@ -1578,7 +2666,8 @@ public partial class BattleScreenRoot : Control
                             // 翻面开始的这一刻才切换成进化态：金框与身材同帧到位。
                             _pendingEvolveVisual.Remove(sid);
                             ApplyMotionsToWidgets();
-                            _anims.PlayEvolve(sid, false);
+                            bool hasPendingEnter = _ctrl != null && _ctrl.Board(ownerPid).Any(u => _pendingEnterIds.Contains(u.EntityId));
+                            _anims.PlayEvolve(sid, false, keepPinnedLayout: hasPendingEnter);
                         }
                     })
                     .Wait(0.58f));
@@ -1599,7 +2688,8 @@ public partial class BattleScreenRoot : Control
                         {
                             _pendingEvolveVisual.Remove(sid);
                             ApplyMotionsToWidgets();
-                            _anims.PlayEvolve(sid, true);
+                            bool hasPendingEnter = _ctrl != null && _ctrl.Board(ownerPid).Any(u => _pendingEnterIds.Contains(u.EntityId));
+                            _anims.PlayEvolve(sid, true, keepPinnedLayout: hasPendingEnter);
                         }
                     })
                     .Wait(0.58f));
@@ -1637,6 +2727,8 @@ public partial class BattleScreenRoot : Control
     {
         BoardUnitWidget actor = null;
         Vector2 startTopLeft = Vector2.Zero;
+        Vector2 initialLift = Vector2.Zero;
+        float initialScale = 1f;
         Vector2 targetDelta = Vector2.Zero;
         bool hitFired = false;
 
@@ -1680,7 +2772,10 @@ public partial class BattleScreenRoot : Control
                 }
                 if (ent?.Def == null || _overlayLayer == null) return;
 
-                Vector2 atkLayout = _anims.MotionOf(atkId).LayoutOffset;
+                var curMotion = _anims.MotionOf(atkId);
+                Vector2 atkLayout = curMotion.LayoutOffset;
+                initialLift = curMotion.Offset;
+                initialScale = Mathf.Max(1f, curMotion.Scale);
                 long defId = defRef?.EntityId ?? -1;
                 Vector2 defLayout = (defId >= 0 && defRef?.Snapshot?.Zone == ZoneRef.Board)
                     ? _anims.MotionOf(defId).LayoutOffset : Vector2.Zero;
@@ -1696,14 +2791,20 @@ public partial class BattleScreenRoot : Control
                 actor.Setup(ent, false, false);
                 actor.VisualLifeOffset = _pendingLifeDelta.GetValueOrDefault(atkId, 0);
                 actor.MouseFilter = MouseFilterEnum.Ignore;
-                actor.Position = startTopLeft;
+                actor.Position = startTopLeft + initialLift;
+                actor.Scale = new Vector2(initialScale, initialScale);
                 actor.ZIndex = 62;
                 _overlayLayer.AddChild(actor);
 
+                _hiddenAttackingIds.Add(atkId);
                 SetStationaryVisible(false);
             }
 
             if (!IsInstanceValid(actor)) return;
+
+            // 攻击中途若发生板面重排，实时跟随攻击者当前视觉槽位，确保落地像素与本体严丝合缝
+            if (_unitTops.TryGetValue(atkId, out var liveTop))
+                startTopLeft = liveTop + _anims.MotionOf(atkId).LayoutOffset;
 
             Vector2 offset;
             float scale;
@@ -1711,13 +2812,13 @@ public partial class BattleScreenRoot : Control
             if (v < 0.25f)
             {
                 float k = Ease.OutQuad(v / 0.25f);
-                offset = -dir * (18f * k);
-                scale = 1f + 0.12f * k;
+                offset = initialLift.Lerp(initialLift - dir * 18f, k);
+                scale = Mathf.Lerp(initialScale, 1.12f, k);
             }
             else if (v < 0.52f)
             {
                 float k = Ease.InQuad((v - 0.25f) / 0.27f);
-                Vector2 windup = -dir * 18f;
+                Vector2 windup = initialLift - dir * 18f;
                 offset = windup.Lerp(targetDelta * 0.84f, k);
                 scale = 1.12f + 0.06f * k;
             }
@@ -1726,8 +2827,11 @@ public partial class BattleScreenRoot : Control
                 if (!hitFired)
                 {
                     hitFired = true;
-                    Vector2 atkC = CenterOf(atkRef, atkPid);
-                    Vector2 defC = CenterOf(defRef, defPid);
+                    long defId = defRef?.EntityId ?? -1;
+                    Vector2 atkC = CenterOf(atkRef, atkPid) + _anims.MotionOf(atkId).LayoutOffset;
+                    Vector2 defC = CenterOf(defRef, defPid)
+                        + ((defId >= 0 && defRef?.Snapshot?.Zone == ZoneRef.Board)
+                            ? _anims.MotionOf(defId).LayoutOffset : Vector2.Zero);
                     _vfx?.PlayAttackLunge(null, atkC, defC);
                 }
                 float k = Ease.OutCubic((v - 0.52f) / 0.48f);
@@ -1751,7 +2855,11 @@ public partial class BattleScreenRoot : Control
         }, () =>
         {
             if (actor != null && IsInstanceValid(actor)) actor.QueueFree();
+            _hiddenAttackingIds.Remove(atkId);
+            _anims.ClearAimingPeak(atkId);
             SetStationaryVisible(true);
+            // 立刻把 ClearAimingPeak 后的 (0,0,Scale=1) 同步到本体控件，杜绝当帧本体还在浮空位闪一下再瞬移落回
+            ApplyMotionsToWidgets();
         });
     }
 
@@ -1762,7 +2870,7 @@ public partial class BattleScreenRoot : Control
     /// 入队时创建会让连续出牌的几张卡同时抢同一个起点，
     /// 而且 CreateEnemyPlayOut 在入队那一刻读坐标时第一段还没跑，拿到的是起点。
     /// </summary>
-    private Seq BuildEnemyPlayCardSeq(ShadowverseFan.KernelV3.Ast.CardDef def)
+    private Seq BuildEnemyPlayCardSeq(ShadowverseFan.KernelV3.Ast.CardDef def, bool fromAllySide = false)
     {
         CardVisualWidget widget = null;
         Vector2 from = Vector2.Zero;
@@ -1773,8 +2881,17 @@ public partial class BattleScreenRoot : Control
             {
                 if (widget == null && _overlayLayer != null)
                 {
-                    from = EnemyHandAnchor();
-                    showPos = from + new Vector2(0f, 68f);
+                    if (fromAllySide)
+                    {
+                        var vp = GetEffectiveViewportSize();
+                        from = new Vector2(vp.X * 0.5f - 69f, vp.Y - 196f);
+                        showPos = from + new Vector2(0f, -84f);
+                    }
+                    else
+                    {
+                        from = EnemyHandAnchor();
+                        showPos = from + new Vector2(0f, 68f);
+                    }
 
                     widget = new CardVisualWidget();
                     widget.Setup(def, _ctrl.Store.CardPrinter, showCopyPips: false);
@@ -1789,18 +2906,130 @@ public partial class BattleScreenRoot : Control
                 widget.Scale = Vector2.One * (0.85f + 0.15f * v);
                 widget.Modulate = new Color(1, 1, 1, v);
             }))
-            // 停留时长：敌方出牌的卡面亮多久再淡出。
-            .Wait(0.75f)
-            .Then(new Anim(0.26f, Ease.InCubic, v =>
+            // 停留时长：出牌卡面亮多久再淡出。
+            .Wait(0.70f)
+            .Then(new Anim(0.24f, Ease.InCubic, v =>
             {
                 if (widget == null || !IsInstanceValid(widget)) return;
-                widget.Position = showPos.Lerp(showPos + new Vector2(0f, -28f), v);
+                float exitDy = fromAllySide ? -24f : -28f;
+                widget.Position = showPos.Lerp(showPos + new Vector2(0f, exitDy), v);
                 widget.Modulate = new Color(1, 1, 1, 1f - v);
             }, () =>
             {
                 if (widget != null && IsInstanceValid(widget)) widget.QueueFree();
             }));
     }
+    /// <summary>爆牌动画：我方（或上帝视角）展示具体卡面，敌方实战严守战争迷雾只展示暗面卡背并燃成火星烧毁。</summary>
+    private Seq BuildCardBurnedSeq(ShadowverseFan.KernelV3.Ast.CardDef def, bool isMine, bool revealFace)
+    {
+        Control widget = null;
+        Label badge = null;
+        Vector2 from = Vector2.Zero;
+        Vector2 showPos = Vector2.Zero;
+        bool burnBurstFired = false;
+
+        return new Seq()
+            .Then(new Anim(0.24f, Ease.OutCubic, v =>
+            {
+                if (widget == null && _overlayLayer != null)
+                {
+                    var vp = GetEffectiveViewportSize();
+                    float cardW = 132f, cardH = 176f;
+                    from = isMine
+                        ? new Vector2(vp.X - 40f, vp.Y - cardH - 72f)
+                        : new Vector2(vp.X - 40f, 72f);
+                    showPos = isMine
+                        ? new Vector2(vp.X - cardW - 140f, vp.Y - cardH - 130f)
+                        : new Vector2(vp.X - cardW - 140f, 118f);
+
+                    if (revealFace && def != null)
+                    {
+                        var cv = new CardVisualWidget();
+                        cv.Setup(def, _ctrl.Store.CardPrinter, showCopyPips: false);
+                        cv.SetCardSize(cardW, cardH);
+                        widget = cv;
+                    }
+                    else
+                    {
+                        // 敌方爆牌：仅展示暗面卡背，不公开任何卡图/卡名/费用信息
+                        var back = new Panel
+                        {
+                            CustomMinimumSize = new Vector2(cardW, cardH),
+                            Size = new Vector2(cardW, cardH),
+                        };
+                        var sb = new StyleBoxFlat
+                        {
+                            BgColor = new Color("4A1D24"),
+                            BorderColor = new Color("D4AF37"),
+                            BorderWidthLeft = 3,
+                            BorderWidthRight = 3,
+                            BorderWidthTop = 3,
+                            BorderWidthBottom = 3,
+                            CornerRadiusTopLeft = 8,
+                            CornerRadiusTopRight = 8,
+                            CornerRadiusBottomLeft = 8,
+                            CornerRadiusBottomRight = 8,
+                        };
+                        back.AddThemeStyleboxOverride("panel", sb);
+                        var emblem = new Label
+                        {
+                            Text = "◆",
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                            VerticalAlignment = VerticalAlignment.Center,
+                            Size = new Vector2(cardW, cardH),
+                            MouseFilter = MouseFilterEnum.Ignore,
+                        };
+                        emblem.AddThemeFontSizeOverride("font_size", 42);
+                        emblem.AddThemeColorOverride("font_color", new Color("FDE68A", 0.78f));
+                        back.AddChild(emblem);
+                        widget = back;
+                    }
+                    widget.MouseFilter = MouseFilterEnum.Ignore;
+                    widget.Position = from;
+                    widget.ZIndex = 66;
+                    _overlayLayer.AddChild(widget);
+
+                    badge = new Label
+                    {
+                        Text = isMine ? "我方爆牌！" : "敌方爆牌！",
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        Size = new Vector2(cardW + 24f, 26f),
+                        Position = new Vector2(-12f, -30f),
+                        MouseFilter = MouseFilterEnum.Ignore,
+                    };
+                    badge.AddThemeFontSizeOverride("font_size", 16);
+                    badge.AddThemeColorOverride("font_color", new Color("FCA5A5"));
+                    badge.AddThemeColorOverride("font_outline_color", new Color("450A0A"));
+                    badge.AddThemeConstantOverride("outline_size", 4);
+                    widget.AddChild(badge);
+                }
+                if (widget == null || !IsInstanceValid(widget)) return;
+                widget.Position = from.Lerp(showPos, v);
+                widget.Scale = Vector2.One * (0.80f + 0.22f * v);
+                widget.Modulate = new Color(1f, 1f, 1f, v);
+            }))
+            .Wait(0.42f)
+            .Then(new Anim(0.32f, Ease.InCubic, v =>
+            {
+                if (widget == null || !IsInstanceValid(widget)) return;
+                if (!burnBurstFired)
+                {
+                    burnBurstFired = true;
+                    Vector2 center = showPos + new Vector2(66f, 88f);
+                    SpawnBurst(center, 22, 145f, new Color("F97316"), 0.55f, -55f, 3.2f);
+                    SpawnBurst(center, 14, 110f, new Color("EF4444"), 0.48f, -40f, 2.6f);
+                    _rightCol?.QueueRedraw();
+                }
+                widget.Position = showPos + new Vector2(0f, -18f * v);
+                widget.Scale = Vector2.One * (1.02f - 0.22f * v);
+                // 炽红灼烧渐变 + 灰烬消散
+                widget.Modulate = new Color(1.0f, 1.0f - 0.65f * v, 1.0f - 0.85f * v, 1f - v);
+            }, () =>
+            {
+                if (widget != null && IsInstanceValid(widget)) widget.QueueFree();
+            }));
+    }
+
     private Anim CreateDrawFlyIn()
     {
         if (_overlayLayer == null)
@@ -2006,15 +3235,19 @@ public partial class BattleScreenRoot : Control
 
         _field.IsDraggingAttack = false;
         _field.QueueRedraw();
-        _anims.ClearAiming();
 
-        if (_attacker == null) return;
+        if (_attacker == null)
+        {
+            _anims.ReleaseAimingSmooth();
+            return;
+        }
 
         // 只有在阻塞状态（IsInputBlocked）下才拒绝攻击；
         // 普通非阻塞动画播放期间完全允许发起攻击，攻击动画会自动排进 _seq 尾部！
         if (IsInputBlocked)
         {
             _attacker = null;
+            _anims.ReleaseAimingSmooth();
             RebuildBoards();
             return;
         }
@@ -2024,14 +3257,24 @@ public partial class BattleScreenRoot : Control
 
         var legal = _ctrl.LegalAttackTargets(atk);
 
-        var foeLeader = _ctrl.Leader(1);
+        var foeLeader = _ctrl.Leader(1 - _ctrl.MyPlayerId);
         if (foeLeader != null && legal.Contains(foeLeader.EntityId)
             && _foeLeader.GetGlobalRect().HasPoint(screenPos))
         {
             _lastHitBySuperEvolved = atk.IsSuperEvolved;
-            if (IsRemote) { RemoteAttack(atk.EntityId, foeLeader.EntityId); return; }
-            _ctrl.TryAttack(atk, foeLeader, out _);
-            Rebuild();
+            if (IsRemote)
+            {
+                _anims.HoldAimingPeak(atk.EntityId);
+                RemoteAttack(atk.EntityId, foeLeader.EntityId);
+                return;
+            }
+            if (_ctrl.TryAttack(atk, foeLeader, out _))
+            {
+                _anims.HoldAimingPeak(atk.EntityId);
+                Rebuild();
+                return;
+            }
+            _anims.ReleaseAimingSmooth();
             return;
         }
 
@@ -2042,23 +3285,55 @@ public partial class BattleScreenRoot : Control
             if (!legal.Contains(w.Entity.EntityId)) continue;
 
             _lastHitBySuperEvolved = atk.IsSuperEvolved;
-            if (IsRemote) { RemoteAttack(atk.EntityId, w.Entity.EntityId); return; }
-            _ctrl.TryAttack(atk, w.Entity, out _);
-            Rebuild();
+            if (IsRemote)
+            {
+                _anims.HoldAimingPeak(atk.EntityId);
+                RemoteAttack(atk.EntityId, w.Entity.EntityId);
+                return;
+            }
+            if (_ctrl.TryAttack(atk, w.Entity, out _))
+            {
+                _anims.HoldAimingPeak(atk.EntityId);
+                Rebuild();
+                return;
+            }
+            _anims.ReleaseAimingSmooth();
             return;
         }
+
+        // 未命中任何合法目标：平滑从浮空态落回原位
+        _anims.ReleaseAimingSmooth();
     }
 
     /// <summary>手牌控件池。数量只跟手牌张数走，不随布局变化重建。</summary>
     private readonly List<CardVisualWidget> _handWidgets = new();
     private Control _handTray;
 
+    private bool IsCrestEvent(VmEvent ev)
+    {
+        if (ev.Subject == null) return false;
+        var snap = ev.Subject.Value.Snapshot;
+        if (snap != null && snap.Zone == ZoneRef.CrestArea) return true;
+        long eid = ev.Subject.Value.EntityId;
+        if (eid >= 0 && _ctrl != null)
+        {
+            if (_ctrl.Crests(0).Any(c => c.EntityId == eid) || _ctrl.Crests(1).Any(c => c.EntityId == eid))
+                return true;
+        }
+        return false;
+    }
+
     private void RebuildHand()
     {
         if (_handLayer == null || _ctrl == null) return;
 
-        var hand = _ctrl.Hand(0);
+        var hand = _ctrl.Hand(_ctrl.MyPlayerId)
+            .Where(c => !_pendingDrawIds.Contains(c.EntityId))
+            .ToList();
         int n = hand.Count;
+
+        // 先清理已被 QueueFree 的失效控件（防止再战一局重建场景树后残留僵尸引用，导致手牌少画/补抽的牌看不见）
+        _handWidgets.RemoveAll(w => w == null || !IsInstanceValid(w));
 
         // 多退少补：只在手牌张数变化时增删控件。
         // 原来无条件 foreach QueueFree 再 new，展开/收起过渡的 0.15 秒里
@@ -2139,7 +3414,9 @@ public partial class BattleScreenRoot : Control
     {
         if (_handLayer == null || _ctrl == null) return;
 
-        var hand = _ctrl.Hand(0);
+        var hand = _ctrl.Hand(_ctrl.MyPlayerId)
+            .Where(c => !_pendingDrawIds.Contains(c.EntityId))
+            .ToList();
         int n = hand.Count;
 
         var vp = GetEffectiveViewportSize();
@@ -2185,14 +3462,64 @@ public partial class BattleScreenRoot : Control
 
         float stepX = n == 1 ? 0f : Mathf.Min(idealStep, (trayW - 20f - cardW) / (n - 1));
         float startX = trayLeft + 10f;
+        bool isExpandTransition = Mathf.Abs(_handAnim - (_handExpanded ? 1f : 0f)) > 0.002f;
 
+        var aliveHandIds = new HashSet<long>(n);
         for (int i = 0; i < n && i < _handWidgets.Count; i++)
         {
             var wd = _handWidgets[i];
             if (!IsInstanceValid(wd)) continue;
-            wd.Position = new Vector2(startX + i * stepX, trayTop + 7f);
+            long cid = hand[i].EntityId;
+            aliveHandIds.Add(cid);
+            var targetPos = new Vector2(startX + i * stepX, trayTop + 7f);
+            _handTargetPos[cid] = targetPos;
+            if (isExpandTransition)
+            {
+                _handVisualPos[cid] = targetPos;
+            }
+            else if (!_handVisualPos.ContainsKey(cid))
+            {
+                // 新落入手牌的卡片：从右侧微偏位置平滑滑入目标槽位
+                _handVisualPos[cid] = targetPos + new Vector2(28f, 12f);
+            }
+            wd.Position = _handVisualPos[cid];
             wd.SetCardSize(cardW, cardH);
-            _handHitRects.Add((new Rect2(wd.Position, new Vector2(cardW, cardH)), hand[i]));
+            _handHitRects.Add((new Rect2(targetPos, new Vector2(cardW, cardH)), hand[i]));
+        }
+        // 清理已离开手牌的旧坐标缓存
+        if (_handVisualPos.Count > aliveHandIds.Count)
+        {
+            foreach (var oldId in _handVisualPos.Keys.Where(id => !aliveHandIds.Contains(id)).ToList())
+            {
+                _handVisualPos.Remove(oldId);
+                _handTargetPos.Remove(oldId);
+            }
+        }
+    }
+
+    private void StepHandSmoothLayout(float dt)
+    {
+        if (_handTargetPos.Count == 0 || _handWidgets.Count == 0 || _handHitRects.Count == 0) return;
+        float blend = 1f - Mathf.Exp(-14f * dt);
+        int cnt = Math.Min(_handWidgets.Count, _handHitRects.Count);
+        for (int i = 0; i < cnt; i++)
+        {
+            var wd = _handWidgets[i];
+            if (!IsInstanceValid(wd) || _handHitRects[i].Card == null) continue;
+            long cid = _handHitRects[i].Card.EntityId;
+            if (!_handTargetPos.TryGetValue(cid, out var tgt)) continue;
+            Vector2 cur = _handVisualPos.TryGetValue(cid, out var prev) ? prev : tgt;
+            if (cur.DistanceSquaredTo(tgt) > 0.25f)
+            {
+                cur = cur.Lerp(tgt, blend);
+                _handVisualPos[cid] = cur;
+                wd.Position = cur;
+            }
+            else if (cur != tgt)
+            {
+                _handVisualPos[cid] = tgt;
+                wd.Position = tgt;
+            }
         }
     }
 
@@ -2633,6 +3960,7 @@ public partial class BattleScreenRoot : Control
 
     private void RestartMatch()
     {
+        var prevAiMode = _ctrl?.RequestedAiMode ?? OpponentAiMode.OmegaFast;
         Resized -= LayoutBattlefield;
         foreach (Node ch in GetChildren())
         {
@@ -2643,9 +3971,18 @@ public partial class BattleScreenRoot : Control
         _pending = null;
         _result = null;
         _infoModal = null;
+        _replayBar = null;
+        _godHandLayer = null;
+        _handTray = null;
+        _handWidgets.Clear();
+        _handHitRects.Clear();
         _attacker = null;
         _pressedCard = null;
+        _draggingCard = null;
+        _draggingPlay = false;
+        _dragGhost = null;
         _handExpanded = false;
+        _handAnim = 0f;
         _aiTimer = 0;
         _lastEventIdx = 0;
         _unitCenters.Clear();
@@ -2654,11 +3991,19 @@ public partial class BattleScreenRoot : Control
         _pendingLifeDelta.Clear();
         _pendingAtkDelta.Clear();
         _pendingEvolveVisual.Clear();
+        _pendingEnterIds.Clear();
+        _pendingDrawIds.Clear();
+        _pendingBarrierVisual.Clear();
+        _handVisualPos.Clear();
+        _handTargetPos.Clear();
+        _aiThinkTask = null;
+        _aiThinkElapsed = 0;
         _dyingProxies.Clear();
+        _hiddenAttackingIds.Clear();
         _anims.ClearAll();
         _seq.Clear();
 
-        Boot(_store, _myDeck, _foeDeck, firstPlayer: System.Random.Shared.Next(2));
+        Boot(_store, _myDeck, _foeDeck, firstPlayer: System.Random.Shared.Next(2), aiMode: prevAiMode);
     }
 
     /// <summary>
@@ -2682,6 +4027,7 @@ public partial class BattleScreenRoot : Control
     public void SpawnBadgeDemo()
     {
         if (_ctrl == null) return;
+        if (_ctrl.IsReplayMode) return;
         var pool = _ctrl.Store.GetPoolView("二代");
         var cards = pool.EnumerateCollectibleCards().ToList();
 
@@ -2760,7 +4106,7 @@ public partial class BattleScreenRoot : Control
         {
             _foeLeader.Position = new Vector2(
                 arena.X - LeaderHalfW, -LeaderMedallionWidget.DomeTopY);
-            var ldr1 = _ctrl?.Leader(1);
+            var ldr1 = _ctrl?.Leader(1 - _ctrl.MyPlayerId);
             if (ldr1 != null)
                 _unitCenters[ldr1.EntityId] = _foeLeader.Position + new Vector2(LeaderHalfW, 58f);
         }
@@ -2771,10 +4117,19 @@ public partial class BattleScreenRoot : Control
             _allyLeader.Position = new Vector2(
                 arena.X - LeaderHalfW,
                 vp.Y - LeaderMedallionWidget.FlatEdgeY);
-            var ldr0 = _ctrl?.Leader(0);
+            var ldr0 = _ctrl?.Leader(_ctrl.MyPlayerId);
             if (ldr0 != null)
                 _unitCenters[ldr0.EntityId] = _allyLeader.Position + new Vector2(LeaderHalfW, 54f);
         }
+
+        if (_replayBar != null && IsInstanceValid(_replayBar))
+        {
+            float barW = Mathf.Min(940f, vp.X - 24f);
+            _replayBar.Size = new Vector2(barW, 74f);
+            _replayBar.Position = new Vector2(Mathf.Max(12f, (vp.X - barW) * 0.5f), 6f);
+        }
+        if (_directorBar != null && IsInstanceValid(_directorBar))
+            _directorBar.LayoutAt(vp);
 
         // 右侧指令栏：距窗口底部恒定（720 - 115 = 605）。
         //

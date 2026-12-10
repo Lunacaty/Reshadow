@@ -743,7 +743,7 @@ public sealed partial class MatchRunner
     /// 有挂起选择时返回空列表：必须先消解选择，才谈得上「下一步能做什么」。
     /// 这是后端能自己跑完整对局的前提 —— 没有它，Bot 无处下手。
     /// </summary>
-    public List<PlayerAction> GetLegalActions()
+    public List<PlayerAction> GetLegalActions(bool includeExtraPpCancellation = false)
     {
         var list = new List<PlayerAction>();
         if (Phase != MatchPhase.Playing) return list;
@@ -800,8 +800,8 @@ public sealed partial class MatchRunner
                 list.Add(new PlayerAction { Kind = PlayerActionKind.SuperEvolve, Subject = e });
         }
 
-        // 5. 额外能量点
-        if (_turns.CanUseExtraPp(p))
+        // AI 可以延后激活。回放包含手动撤销，避免把可逆的开关循环加入搜索树。
+        if (_turns.CanUseExtraPp(p) || (includeExtraPpCancellation && _turns.CanCancelExtraPp(p)))
             list.Add(new PlayerAction { Kind = PlayerActionKind.UseExtraPp });
 
         // 6. 攻击

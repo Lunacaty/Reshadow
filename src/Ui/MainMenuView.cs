@@ -19,6 +19,8 @@ public partial class MainMenuView : Control
 {
     public event Action OnStartBattle;
     public event Action OnLanBattle;
+    public event Action OnReplayCenter;
+    public event Action OnDirectorStudio;
     public event Action OnDeckManagement;
     public event Action OnDiyWorkshop;
     public event Action OnPackManager;
@@ -105,7 +107,7 @@ public partial class MainMenuView : Control
         col.SetAnchorsPreset(LayoutPreset.TopLeft);
         col.Size = new Vector2(320, 0);
 
-        col.AddThemeConstantOverride("separation", 10);
+        col.AddThemeConstantOverride("separation", 8);
 
         // 不再写死 (480,300)：那个坐标是按 1280x720 算的。
         //
@@ -131,6 +133,8 @@ public partial class MainMenuView : Control
 
         col.AddChild(MakeButton("⚔  开 始 对 战", true, SvWbTheme.AccentGold, () => OnStartBattle?.Invoke()));
         col.AddChild(MakeButton("🌐  局 域 网 联 机", false, SvWbTheme.AccentCyan, () => OnLanBattle?.Invoke()));
+        col.AddChild(MakeButton("🎬  对 局 回 放", false, SvWbTheme.AccentGold, () => OnReplayCenter?.Invoke()));
+        col.AddChild(MakeButton("🎥  导 演 编 排", false, SvWbTheme.AccentCyan, () => OnDirectorStudio?.Invoke()));
         col.AddChild(MakeButton("🃏  牌 组 管 理", false, null, () => OnDeckManagement?.Invoke()));
         col.AddChild(MakeButton("🛠  DIY 造卡工坊", false, SvWbTheme.AccentPurple, () => OnDiyWorkshop?.Invoke()));
         col.AddChild(MakeButton("⚙  卡包 / 卡池管理", false, null, () => OnPackManager?.Invoke()));
@@ -150,7 +154,7 @@ public partial class MainMenuView : Control
         var b = new Button
         {
             Text = text,
-            CustomMinimumSize = new Vector2(320, 44),
+            CustomMinimumSize = new Vector2(320, 40),
         };
         b.AddThemeFontSizeOverride("font_size", 18);
         SvWbTheme.StyleButton(b, primary, accent);

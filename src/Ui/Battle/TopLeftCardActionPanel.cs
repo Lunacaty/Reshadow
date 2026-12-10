@@ -1,5 +1,8 @@
 using System;
+using System.Collections;
+using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using Godot;
 using ShadowverseFan.KernelV3.Ast;
 using ShadowverseFan.KernelV3.Core;
@@ -164,67 +167,9 @@ public partial class TopLeftCardActionPanel : Control
     {
         if (entity?.Def == null || _ctrl == null) { HidePanel(); return; }
         _bound = entity;
+        UpdateEntityHeaderAndText(entity);
+
         var def = entity.Def;
-
-        string silPart = entity.IsSilenced ? " 【沉默】" : "";
-        _nameLbl.Text = DeckEditorViewModel.DisplayName(def)
-            + (entity.IsSuperEvolved ? " 【超进化】" : entity.IsEvolved ? " 【进化】" : "")
-            + silPart;
-
-        int currentCost = _ctrl.State.EffectiveCost(entity);
-        string stat = def.Kind == CardKind.Follower
-            ? $"费用 {currentCost}  |  ⚔ {entity.Attack}  |  【盾】{entity.Life}/{entity.MaxLife}"
-            : $"费用 {currentCost}  |  {def.Kind}";
-
-        // 兵种显示**运行时实体**的完整列表，不是卡面印刷的那一个。
-        // 被亡者召还的随从同时拥有原兵种与「亡者」，只看 def.Traits 会完全漏掉。
-        string traitPart = "";
-        try
-        {
-            var traitList = (entity.Traits != null && entity.Traits.Count > 0
-                                ? entity.Traits.AsEnumerable()
-                                : (def.Traits ?? Array.Empty<SymbolId<TraitTag>>()).AsEnumerable())
-                            .Where(t => t.IsValid && !string.IsNullOrWhiteSpace(t.Name))
-                            .Select(t =>
-                            {
-                                try { return _ctrl.Store.CardPrinter.TraitZh(t.Name) ?? t.Name; }
-                                catch { return t.Name; }
-                            })
-                            .Distinct()
-                            .ToList();
-            if (traitList.Count > 0) traitPart = "·" + string.Join("·", traitList);
-        }
-        catch { }
-
-        var dynamicStats = new System.Collections.Generic.List<string>();
-        foreach (var kv in entity.Counters)
-        {
-            if (!kv.Key.IsValid || kv.Value <= 0) continue;
-            string cName = kv.Key.Name;
-            string zh = cName switch
-            {
-                "spellboost" => $"⚡魔力增幅: {kv.Value}",
-                "skybound_gauge" => $"⚔奥义槽: {kv.Value}",
-                "union_burst_gauge" => $"连结爆发提前 {kv.Value} 回合",
-                "fuse_count" => $"◆融合数: {kv.Value}",
-                // 179 号文档 D4：漏了这两项，玩家看不到已融合的**种类数**与总费，
-                // 而融合变身表正是按总费决定变出哪一档。
-                "fuse_kinds" => $"◆融合种类: {kv.Value}",
-                "fuse_cost" => $"◆融合总费: {kv.Value}",
-                "countdown" => $"⏳倒计时: {kv.Value}",
-                "earth_sigil" => $"🪨土之印: {kv.Value}",
-                "clues" => $"🔍线索: {kv.Value}",
-                _ => $"{cName}: {kv.Value}"
-            };
-            dynamicStats.Add(zh);
-        }
-        string dynPart = dynamicStats.Count > 0 ? "  |  " + string.Join("  ", dynamicStats) : "";
-        _metaLbl.Text = $"【{SvWbTheme.ClanDisplayZh(def.Clan.IsValid ? def.Clan.Name : null)}{traitPart}】 {stat}{dynPart}";
-
-        // 必须走 FormatFullCardText：只打本体的话，玩家点开带纹章 / 信仰 /
-        // 激奏 / 结晶的卡完全看不到那些子卡的效果（179 号文档 D4）。
-        _effectRich.Text = SvWbTheme.FormatFullCardText(def, _ctrl.Store.CardPrinter);
-
         // 主窗背景换成这张卡的立绘中心填充。
         if (_mainCardBox != null)
         {
@@ -278,7 +223,13 @@ public partial class TopLeftCardActionPanel : Control
         {
             var b = new Button { Text = $"⚡ 启动 ({cost}费)" };
             SvWbTheme.StyleButton(b, isPrimary: true, customAccent: SvWbTheme.AccentCyan);
-            b.Pressed += () => { if (Blocked) return; if (_ctrl.TryEngage(entity)) DeferRefresh(entity); };
+            b.Pressed += () =>
+            {
+                if (Blocked) return;
+                var target = entity;
+                HidePanel();
+                if (_ctrl.TryEngage(target)) OnEntityChanged?.Invoke(target);
+            };
             _actionRow.AddChild(b);
         }
         if (entity.Zone == ZoneRef.Hand && _ctrl.CanStartFuse(entity))
@@ -311,6 +262,248 @@ public partial class TopLeftCardActionPanel : Control
         // 历史区随实体切换重建；二级弹窗在 RebuildHistory 里先收起。
         RebuildHistory(entity);
         OnSelectionChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// 局内状态变化时由 BattleScreenRoot.Rebuild 调用：
+    /// 实时刷新当前展开卡牌的数值、状态与开头【当前计数】段落，不打断二级弹窗。
+    /// </summary>
+    public void RefreshLiveView()
+    {
+        if (!Visible || _bound == null || _bound.Def == null || _ctrl?.State == null) return;
+        UpdateEntityHeaderAndText(_bound);
+    }
+
+    private void UpdateEntityHeaderAndText(RuntimeEntity entity)
+    {
+        var def = entity.Def;
+        string silPart = entity.IsSilenced ? " 【沉默】" : "";
+        _nameLbl.Text = DeckEditorViewModel.DisplayName(def)
+            + (entity.IsSuperEvolved ? " 【超进化】" : entity.IsEvolved ? " 【进化】" : "")
+            + silPart;
+
+        int currentCost = _ctrl.State.EffectiveCost(entity);
+        string stat = def.Kind == CardKind.Follower
+            ? $"费用 {currentCost}  |  ⚔ {entity.Attack}  |  【盾】{entity.Life}/{entity.MaxLife}"
+            : $"费用 {currentCost}  |  {def.Kind}";
+
+        // 兵种显示**运行时实体**的完整列表，不是卡面印刷的那一个。
+        // 被亡者召还的随从同时拥有原兵种与「亡者」，只看 def.Traits 会完全漏掉。
+        string traitPart = "";
+        try
+        {
+            var traitList = (entity.Traits != null && entity.Traits.Count > 0
+                                ? entity.Traits.AsEnumerable()
+                                : (def.Traits ?? Array.Empty<SymbolId<TraitTag>>()).AsEnumerable())
+                            .Where(t => t.IsValid && !string.IsNullOrWhiteSpace(t.Name))
+                            .Select(t =>
+                            {
+                                try { return _ctrl.Store.CardPrinter.TraitZh(t.Name) ?? t.Name; }
+                                catch { return t.Name; }
+                            })
+                            .Distinct()
+                            .ToList();
+            if (traitList.Count > 0) traitPart = "·" + string.Join("·", traitList);
+        }
+        catch { }
+
+        var dynamicStats = new List<string>();
+        foreach (var kv in entity.Counters)
+        {
+            if (!kv.Key.IsValid || kv.Value <= 0) continue;
+            string cName = kv.Key.Name;
+            string zh = cName switch
+            {
+                "spellboost" => $"⚡魔力增幅: {kv.Value}",
+                "skybound_gauge" => $"⚔奥义槽: {kv.Value}",
+                "union_burst_gauge" => $"连结爆发提前 {kv.Value} 回合",
+                "fuse_count" => $"◆融合数: {kv.Value}",
+                // 179 号文档 D4：漏了这两项，玩家看不到已融合的**种类数**与总费，
+                // 而融合变身表正是按总费决定变出哪一档。
+                "fuse_kinds" => $"◆融合种类: {kv.Value}",
+                "fuse_cost" => $"◆融合总费: {kv.Value}",
+                "countdown" => $"⏳倒计时: {kv.Value}",
+                "earth_sigil" => $"🪨土之印: {kv.Value}",
+                "clues" => $"🔍线索: {kv.Value}",
+                _ => $"{cName}: {kv.Value}"
+            };
+            dynamicStats.Add(zh);
+        }
+        string dynPart = dynamicStats.Count > 0 ? "  |  " + string.Join("  ", dynamicStats) : "";
+        _metaLbl.Text = $"【{SvWbTheme.ClanDisplayZh(def.Clan.IsValid ? def.Clan.Name : null)}{traitPart}】 {stat}{dynPart}";
+
+        // 必须走 FormatFullCardText：只打本体的话，玩家点开带纹章 / 信仰 /
+        // 激奏 / 结晶的卡完全看不到那些子卡的效果（179 号文档 D4）。
+        string counterHeader = BuildLiveCounterHeader(entity);
+        string bodyText = SvWbTheme.FormatFullCardText(def, _ctrl.Store.CardPrinter);
+        _effectRich.Text = string.IsNullOrEmpty(counterHeader)
+            ? bodyText
+            : counterHeader + "\n\n" + bodyText;
+    }
+
+    private static readonly HashSet<string> _transientScratchCounters = new(StringComparer.Ordinal)
+    {
+        "pp_at_play",
+        "cards_destroyed_by_ability",
+        "cards_banished_by_ability",
+        "cards_discarded_by_ability",
+        "last_moved_count",
+        "last_healed_amount",
+        "cards_burned_by_draw",
+        "mode_count",
+        "enemy_leader",
+        "s_max_defense",
+        "followers_locked",
+    };
+
+    private static readonly HashSet<string> _entityOnlyCounters = new(StringComparer.Ordinal)
+    {
+        "spellboost",
+        "countdown",
+        "fuse_count",
+        "fuse_cost",
+        "fuse_kinds",
+        "X",
+        "Y",
+        "Z",
+    };
+
+    private string BuildLiveCounterHeader(RuntimeEntity entity)
+    {
+        var state = _ctrl?.State;
+        if (entity?.Def == null || state == null) return "";
+
+        var refs = new List<(SymbolId<CounterTag> Counter, ZoneScope Scope)>();
+        var seen = new HashSet<(string Name, ZoneScope Scope)>();
+
+        void AddRef(SymbolId<CounterTag> rawCounter, ZoneScope scope)
+        {
+            if (!rawCounter.IsValid || string.IsNullOrWhiteSpace(rawCounter.Name)) return;
+            string canonicalName = rawCounter.Name == "match_play" ? "rally" : rawCounter.Name;
+            if (_transientScratchCounters.Contains(canonicalName)) return;
+            var key = (canonicalName, scope);
+            if (!seen.Add(key)) return;
+            var sym = canonicalName == rawCounter.Name ? rawCounter : state.Schema.Counter(canonicalName);
+            refs.Add((sym, scope));
+        }
+
+        // 先收实体上已挂的计数器，再递归扫描卡面 AST（含纹章/信仰/激奏/结晶/增效）
+        foreach (var kv in entity.Counters)
+            AddRef(kv.Key, ZoneScope.Self);
+
+        var visited = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        CollectReferencedCounters(entity.Def, visited, AddRef);
+
+        if (refs.Count == 0) return "";
+
+        var printer = _ctrl.Store?.CardPrinter;
+        var items = new List<string>(refs.Count);
+        foreach (var (counter, scope) in refs)
+        {
+            int val = ReadLiveCounterValue(state, entity, counter, scope);
+            string zh;
+            try { zh = printer?.CounterZh(counter.Name) ?? counter.Name; }
+            catch { zh = counter.Name; }
+            if (string.IsNullOrWhiteSpace(zh)) zh = counter.Name;
+            string prefix = scope == ZoneScope.Opponent ? "敌方" : "";
+            items.Add($"[color=#FDE047]{prefix}{zh}：{val}[/color]");
+        }
+
+        return "[color=#7DD3FC][b]【当前计数】[/b][/color] " + string.Join("  |  ", items);
+    }
+
+    private static int ReadLiveCounterValue(
+        ShadowverseFan.KernelV3.Battle.BattleState state,
+        RuntimeEntity entity,
+        SymbolId<CounterTag> counter,
+        ZoneScope scope)
+    {
+        int pid = scope == ZoneScope.Opponent ? 1 - entity.PlayerId : entity.PlayerId;
+        if (counter.Name is "skybound_gauge" or "union_burst_gauge")
+        {
+            int bonus = state.ReadEntityCounter(entity, counter);
+            return state.PlayerTurnNumber(entity.PlayerId) + bonus;
+        }
+        if (scope == ZoneScope.Opponent)
+            return state.ReadCounter(pid, counter);
+        if (entity.Counters.TryGetValue(counter, out int entityVal))
+            return entityVal;
+        if (_entityOnlyCounters.Contains(counter.Name))
+            return 0;
+        return state.ReadCounter(pid, counter);
+    }
+
+    private static void CollectReferencedCounters(
+        object obj,
+        HashSet<object> visited,
+        Action<SymbolId<CounterTag>, ZoneScope> addRef)
+    {
+        if (obj == null) return;
+        var t = obj.GetType();
+        if (t.IsPrimitive || t.IsEnum || t == typeof(string) || t == typeof(decimal)) return;
+        if (!t.IsValueType && !visited.Add(obj)) return;
+
+        if (obj is CardDef def)
+        {
+            if (def.InnateCounters != null)
+            {
+                foreach (var kv in def.InnateCounters)
+                    addRef(kv.Key, ZoneScope.Self);
+            }
+            CollectReferencedCounters(def.Abilities, visited, addRef);
+            CollectReferencedCounters(def.PlayVariants, visited, addRef);
+            CollectReferencedCounters(def.CrestDef, visited, addRef);
+            CollectReferencedCounters(def.FaithDef, visited, addRef);
+            CollectReferencedCounters(def.AccelerateDefs, visited, addRef);
+            CollectReferencedCounters(def.CrystallizeDef, visited, addRef);
+            return;
+        }
+
+        if (obj is NumExpr ne)
+        {
+            if (ne.Op is NumOp.Counter or NumOp.SplitOf && ne.Counter.IsValid)
+            {
+                var scope = (ne.Of != null && ne.Of.SourceKind != TargetSourceKind.Slot && ne.Of.Owner == ZoneScope.Opponent)
+                    ? ZoneScope.Opponent
+                    : ZoneScope.Self;
+                addRef(ne.Counter, scope);
+            }
+        }
+        else if (obj is ModifyCounterNode mc)
+        {
+            if (mc.Counter.IsValid)
+            {
+                var scope = (mc.Target != null && mc.Target.SourceKind != TargetSourceKind.Slot && mc.Target.Owner == ZoneScope.Opponent)
+                    ? ZoneScope.Opponent
+                    : ZoneScope.Self;
+                addRef(mc.Counter, scope);
+            }
+        }
+        else if (obj is GrantCounterAbilityNode gc)
+        {
+            if (gc.Counter.IsValid)
+                addRef(gc.Counter, ZoneScope.Self);
+        }
+
+        if (obj is IEnumerable seq)
+        {
+            foreach (var item in seq)
+                CollectReferencedCounters(item, visited, addRef);
+            return;
+        }
+
+        if (t.Namespace != "ShadowverseFan.KernelV3.Ast") return;
+
+        foreach (var prop in t.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (!prop.CanRead || prop.GetIndexParameters().Length > 0) continue;
+            var pt = prop.PropertyType;
+            if (pt.IsPrimitive || pt.IsEnum || pt == typeof(string)) continue;
+            object val;
+            try { val = prop.GetValue(obj); }
+            catch { continue; }
+            if (val != null) CollectReferencedCounters(val, visited, addRef);
+        }
     }
 
     // ---------------------------------------------------------------- 历史溯源

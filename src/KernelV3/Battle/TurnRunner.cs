@@ -204,13 +204,8 @@ public sealed class TurnRunner
         // ── 第 2 步：触发回合开始 TurnStart 能力 ──
         EmitOrEnqueue(vm, new VmEvent { Kind = CoreEvent.TurnStart, PlayerId = playerId, Priority = 15 });
 
-        void PostTurnStartSteps()
+        void PostCountdownDrawStep()
         {
-            StepCrestArea(playerId, vm, ownTurn: true);
-            StepBoardCountdown(playerId, vm);
-            StepCrestArea(1 - playerId, vm, ownTurn: false);
-            vm?.StepUntilBlocked();
-
             int drawCount = rules.TurnStartDrawCount(_state.PlayerTurnNumber(playerId), playerId, _state.FirstPlayer);
             if (drawCount > 0)
             {
@@ -218,6 +213,19 @@ public sealed class TurnRunner
                 vm?.StepUntilBlocked();
             }
             _state.ProcessStateBasedActions();
+        }
+
+        void PostTurnStartSteps()
+        {
+            StepCrestArea(playerId, vm, ownTurn: true);
+            StepBoardCountdown(playerId, vm);
+            StepCrestArea(1 - playerId, vm, ownTurn: false);
+            if (vm != null)
+            {
+                vm.EnqueueContinuation(() => { PostCountdownDrawStep(); vm.StepUntilBlocked(); });
+                vm.StepUntilBlocked();
+            }
+            else PostCountdownDrawStep();
         }
 
         if (vm != null)
@@ -669,11 +677,13 @@ public sealed class TurnRunner
         }
         else
         {
-            // 法术：魔力增幅（效果生效前）→ 结算效果 → 进墓场 → shadow +1。
+            // 法术：先离开手牌（暂驻 ZoneRef.None）→ 魔力增幅（效果生效前）→ 结算效果 → 进墓场 → shadow +1。
             //
-            // 魔力增幅必须在**效果生效前**发动，所以排在 OnPlay 之前。
+            // 必须先移出手牌再结算效果：否则手牌=8 时打出“抽2/加2张牌”的法术，
+            // 结算期间手牌仍算作 8 张，抽/加的第 2 张牌会误判满手（9 张上限）而爆牌。
             // 效果若含 Select 或选模式，VM 会挂起等玩家输入；进墓地与 shadow 仍排在
             // 效果彻底结算完之后，避免「玩家还没选，法术已经进墓地」。
+            _state.MoveEntity(card, ZoneRef.None, playerId);
             BumpSpellboost(playerId, card, vm);
 
             EmitOrEnqueue(vm, new VmEvent
@@ -847,11 +857,12 @@ public sealed class TurnRunner
 
         if (isAccelerate)
         {
-            var playedForm = EntityRef.From(card);
-            // 激奏：魔力增幅（效果生效前）→ 按法术结算 → 进墓地 → shadow +1 → 还原。
-            // 与普通法术同理：增幅排在 OnPlay 之前；效果挂了起等选择时，
+            // 激奏：先离开手牌（暂驻 ZoneRef.None）→ 魔力增幅（效果生效前）→ 按法术结算 → 进墓地 → shadow +1 → 还原。
+            // 与普通法术同理：先离手避免手牌上限误判爆牌；增幅排在 OnPlay 之前；效果挂起等选择时，
             // 卡不该提前进墓地，也不该提前把 Def 还原成本体随从 ——
             // 那会让后续的「这张卡是什么」读错。
+            _state.MoveEntity(card, ZoneRef.None, playerId);
+            var playedForm = EntityRef.From(card);
             BumpSpellboost(playerId, card, vm);
 
             EmitOrEnqueue(vm, new VmEvent
@@ -1530,31 +1541,41 @@ public sealed class TurnRunner
     // ---------- 后手额外能量点 ----------
 
     /// <summary>
-    /// 后手玩家「激活」额外能量点：只写独立槽位 BonusPp，不改 pp / max_pp。
-    /// 一局两次，第 1~5 回合一次、第 6 回合起一次，每回合最多激活一次。
-    /// 是否算用掉，取决于扣费那一刻有没有真正借用到这个槽位。
+    /// 后手额外能量点使用独立槽位 BonusPp。只有实际扣掉这个槽位才消耗阶段次数。
     /// </summary>
-    /// <summary>现在能不能按额外能量点。纯查询，与 UseExtraPp 的前置判定对齐。</summary>
     public bool CanUseExtraPp(int playerId)
     {
-        if (!_state.Rules.EnableExtraPpForSecondPlayer) return false;
-        if (playerId == _state.FirstPlayer) return false;      // 只有后手有（先手由本局决定）
-        if (playerId != _state.ActivePlayer) return false;      // 只能在自己回合
+        if (!CanToggleExtraPpOnTurn(playerId)) return false;
         var pl = _state.Players[playerId];
         if (pl.UsedExtraPpThisTurn) return false;
         bool earlyTurn = _state.PlayerTurnNumber(playerId) <= _state.Rules.ExtraPpEarlyPhaseLastTurn;
         return earlyTurn ? !pl.UsedEarlyExtraPp : !pl.UsedLateExtraPp;
     }
 
+    private bool CanToggleExtraPpOnTurn(int playerId)
+        => _state.Rules.EnableExtraPpForSecondPlayer
+           && playerId != _state.FirstPlayer
+           && playerId == _state.ActivePlayer;
+
+    public bool CanCancelExtraPp(int playerId)
+        => CanToggleExtraPpOnTurn(playerId)
+           && _state.Players[playerId].UsedExtraPpThisTurn
+           && _state.Players[playerId].BonusPp > 0;
+
     public bool UseExtraPp(int playerId)
     {
-        // 直接复用 CanUseExtraPp：两份判定各写一遍必然漂移 ——
-        // 早先 CanUseExtraPp 读了规则，UseExtraPp 却写死 5 且不检查开关，
-        // 于是关掉 EnableExtraPpForSecondPlayer 后仍能直接调用加成。
+        if (CanCancelExtraPp(playerId))
+        {
+            var active = _state.Players[playerId];
+            active.BonusPp = 0;
+            active.UsedExtraPpThisTurn = false;
+            return true;
+        }
+
         if (!CanUseExtraPp(playerId)) return false;
         var p = _state.Players[playerId];
-        // 这里只记「本回合已激活」，绝不记 Early/Late 已消耗。
-        // Early/Late 的消耗发生在 SpendPp 真正借用槽位的那一刻。
+        // SV:WB 官方规则：这里只记「本回合已激活」，绝不记 Early/Late 已消耗。
+        // 未花到 BonusPp 时回合结束返还次数；Early/Late 的消耗发生在 SpendPp 真正借用槽位的那一刻。
         p.UsedExtraPpThisTurn = true;
         p.BonusPp = 1;
         return true;

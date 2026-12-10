@@ -92,6 +92,10 @@ public partial class BattleVfxDirector : Control
     public void PlayHeal(Vector2 targetCenter, int amount)
         => Push("heal", targetCenter, new Color("10B981"), 0.75f, $"+{amount}");
 
+    /// <summary>回合开始/结束横幅：暗金半透明光带从屏幕中央划过。</summary>
+    public void PlayTurnBanner(string title, string subtitle, Color accent, float duration = 0.76f)
+        => Push("turn_banner", Vector2.Zero, accent, duration, $"{title}\n{subtitle}");
+
     /// <summary>赋予屏障：青蓝蜂巢护盾展开 + 扩散光环。</summary>
     public void PlayBarrierGrant(Vector2 targetCenter)
     {
@@ -584,6 +588,69 @@ public partial class BattleVfxDirector : Control
                                    HorizontalAlignment.Left, -1, 26, new Color(0.12f, 0.04f, 0.28f, textA));
                         DrawString(font, textPos, fx.Text,
                                    HorizontalAlignment.Left, -1, 26, new Color(1f, 0.95f, 0.72f, textA));
+                    }
+                    break;
+                }
+
+                case "turn_banner":
+                {
+                    Vector2 sz = Size;
+                    if (sz.X <= 0 || sz.Y <= 0) break;
+                    // 0..0.22 滑入, 0.22..0.76 稳定展示, 0.76..1.0 滑出淡隐
+                    float banAlpha;
+                    float slideX;
+                    if (t < 0.22f)
+                    {
+                        float k = t / 0.22f;
+                        float e = 1f - MathF.Pow(1f - k, 3f);
+                        banAlpha = e;
+                        slideX = Mathf.Lerp(-sz.X * 0.28f, 0f, e);
+                    }
+                    else if (t < 0.76f)
+                    {
+                        banAlpha = 1f;
+                        slideX = Mathf.Lerp(0f, 10f, (t - 0.22f) / 0.54f);
+                    }
+                    else
+                    {
+                        float k = (t - 0.76f) / 0.24f;
+                        float e = k * k;
+                        banAlpha = 1f - e;
+                        slideX = Mathf.Lerp(10f, sz.X * 0.28f, e);
+                    }
+
+                    float cy = sz.Y * 0.48f;
+                    float bandH = 74f;
+                    float bandTop = cy - bandH * 0.5f;
+
+                    // 暗曜石底带 + 左右渐隐层次
+                    DrawRect(new Rect2(0f, bandTop, sz.X, bandH),
+                             new Color(0.04f, 0.06f, 0.11f, 0.80f * banAlpha));
+                    DrawRect(new Rect2(sz.X * 0.12f, bandTop + 4f, sz.X * 0.76f, bandH - 8f),
+                             new Color(fx.PrimaryColor.R, fx.PrimaryColor.G, fx.PrimaryColor.B, 0.12f * banAlpha));
+
+                    // 上下鎏金/流光细线
+                    var lineCol = new Color(fx.PrimaryColor.R, fx.PrimaryColor.G, fx.PrimaryColor.B, 0.92f * banAlpha);
+                    DrawLine(new Vector2(0f, bandTop), new Vector2(sz.X, bandTop), lineCol, 2.2f);
+                    DrawLine(new Vector2(0f, bandTop + bandH), new Vector2(sz.X, bandTop + bandH), lineCol, 2.2f);
+
+                    // 中央菱形星徽装饰
+                    float cx = sz.X * 0.5f + slideX;
+                    var parts = (fx.Text ?? "").Split('\n');
+                    string mainTxt = parts.Length > 0 ? parts[0] : "";
+                    string subTxt = parts.Length > 1 ? parts[1] : "";
+
+                    DrawString(font, new Vector2(cx - 260f, cy - 2f), mainTxt,
+                               HorizontalAlignment.Center, 520f, 28,
+                               new Color(0.02f, 0.02f, 0.05f, 0.85f * banAlpha));
+                    DrawString(font, new Vector2(cx - 262f, cy - 4f), mainTxt,
+                               HorizontalAlignment.Center, 520f, 28,
+                               new Color(1f, 0.96f, 0.82f, banAlpha));
+                    if (!string.IsNullOrEmpty(subTxt))
+                    {
+                        DrawString(font, new Vector2(cx - 260f, cy + 24f), subTxt,
+                                   HorizontalAlignment.Center, 520f, 15,
+                                   new Color(fx.PrimaryColor.R, fx.PrimaryColor.G, fx.PrimaryColor.B, 0.95f * banAlpha));
                     }
                     break;
                 }

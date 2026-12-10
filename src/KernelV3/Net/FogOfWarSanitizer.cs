@@ -89,7 +89,7 @@ public static class FogOfWarSanitizer
             bool subjRevealed = ev.Subject != null
                 && state.GetLive(ev.Subject.Value.EntityId, ev.Subject.Value.EntrySerial)?.IsRevealed == true;
             // 对手抽牌、洗回牌库、魔力增幅或融合未公开手牌素材/基座时，脱敏抹去具体卡号与暗牌 EntityId，严防通过增量事件抓包透视暗牌身份或天启牌库混洗来源。
-            bool hideSubj = ev.Kind is CoreEvent.OnDraw or CoreEvent.OnDeckToHand or CoreEvent.OnAddToHand or CoreEvent.OnAddToDeck
+            bool hideSubj = ev.Kind is CoreEvent.OnDraw or CoreEvent.OnCardBurned or CoreEvent.OnDeckToHand or CoreEvent.OnAddToHand or CoreEvent.OnAddToDeck
                                 or CoreEvent.OnFuse or CoreEvent.OnFusedMaterial or CoreEvent.OnSpellboost
                             && ev.PlayerId >= 0
                             && ev.PlayerId != viewerPlayerId

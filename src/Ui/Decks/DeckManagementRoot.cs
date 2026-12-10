@@ -23,7 +23,7 @@ public partial class DeckManagementRoot : Control
 
     public override void _Ready()
     {
-        SetAnchorsPreset(LayoutPreset.FullRect);
+        SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
 
         // 189 号文档 问题 3：全游戏 Label 自动渐变。
         // 在应用根节点装一次，覆盖所有界面（含以后新增的），
@@ -63,6 +63,8 @@ public partial class DeckManagementRoot : Control
 
         menu.OnStartBattle    += () => ShowBattleSelect();
         menu.OnLanBattle      += ShowLanLobby;
+        menu.OnReplayCenter   += ShowReplayCenter;
+        menu.OnDirectorStudio += ShowDirectorSelect;
         // 本机双开第二实例：直接开大厅并自动 127.0.0.1 加入，绕开 VPN fake-ip 广播。
         menu.OnAutoJoinLocal  += poolId =>
         {
@@ -187,6 +189,32 @@ public partial class DeckManagementRoot : Control
         ShowMainMenu();
     }
 
+    /// <summary>对局回放与接管中心。</summary>
+    private void ShowReplayCenter()
+    {
+        var view = new Decks.ReplayListView();
+        Swap(view);
+        view.Boot(_store);
+        view.OnBack += ShowMainMenu;
+        view.OnOpenReplay += replay => StartReplayBattle(replay);
+    }
+
+    private void StartReplayBattle(ShadowverseFan.KernelV3.Battle.BattleReplayFile replay)
+    {
+        var view = new Battle.BattleScreenRoot();
+        Swap(view);
+        try
+        {
+            view.BootReplay(_store, replay);
+            view.OnExitToDecks += ShowReplayCenter;
+        }
+        catch (Exception ex)
+        {
+            GD.PrintErr("[Replay] 启动回放失败：" + ex);
+            ShowReplayCenter();
+        }
+    }
+
     /// <summary>卡片一览 / 图鉴：浏览全量卡池并切换原画⇄异画。</summary>
     private void ShowCardGallery()
     {
@@ -209,6 +237,24 @@ public partial class DeckManagementRoot : Control
         {
             dlg.QueueFree();
             StartBattle(my, foe, firstPlayer, aiMode);
+        };
+    }
+
+    private void ShowDirectorSelect()
+    {
+        var dlg = new BattleSelectDialog();
+        AddChild(dlg);
+        dlg.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+        dlg.Boot(_store, null);
+
+        dlg.OnCancelled += () => dlg.QueueFree();
+        dlg.OnStart += (my, foe, firstPlayer, _) =>
+        {
+            dlg.QueueFree();
+            var view = new Battle.BattleScreenRoot();
+            Swap(view);
+            view.BootDirector(_store, my, foe, firstPlayer);
+            view.OnExitToDecks += ShowMainMenu;
         };
     }
 

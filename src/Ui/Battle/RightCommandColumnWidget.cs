@@ -126,7 +126,8 @@ public partial class RightCommandColumnWidget : Control
     /// </summary>
     private void DrawExtraPpBox(Rect2 r, int playerId, Font font)
     {
-        bool avail = _ctrl.IsExtraPpAvailableInPhase(playerId);
+        bool activated = _ctrl.State.Players[playerId].BonusPp > 0;
+        bool avail = activated || _ctrl.IsExtraPpAvailableInPhase(playerId);
         Color gold = new Color("F59E0B");
         Color goldLight = new Color("FDE047");
         Color gray = new Color("475569");
@@ -145,7 +146,7 @@ public partial class RightCommandColumnWidget : Control
                                : (new Color("94A3B8"), new Color("64748B"));
             SvWbTheme.DrawGradientString(this, font,
                 new Vector2(r.Position.X + 32f, r.Position.Y + r.Size.Y * 0.5f + 5f),
-                "能量点 +1", 15, exPair.Item1, exPair.Item2);
+                activated ? "能量点已启用" : "能量点 +1", 15, exPair.Item1, exPair.Item2);
         }
     }
 

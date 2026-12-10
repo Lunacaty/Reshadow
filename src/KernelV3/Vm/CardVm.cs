@@ -869,13 +869,14 @@ public sealed partial class CardVm
         AddZone(ZoneRef.Banished, curP);
         AddZone(ZoneRef.Banished, othP);
 
-        // 到期的纹章停在 ZoneRef.None（离场但不进任何区域）。
-        // 它们也在这条事件上监听自己的谢幕曲，必须进候选池；
-        // MatchesTrigger 的 graveSelf 会按 EntityId + EntrySerial 精确限定范围。
+        // 到期的纹章停在 ZoneRef.None（离场但不进任何区域）；
+        // 正在结算的法术/激奏卡也先离开手牌暂驻 ZoneRef.None（结算完再进墓地），
+        // 避免手牌数多算 1 张导致抽牌/加手牌提前爆牌。
+        // 它们都在对应事件上监听自身能力，必须进候选池。
         if (ev.Subject != null)
         {
             var subj = _world.GetLive(ev.Subject.Value.EntityId, ev.Subject.Value.EntrySerial);
-            if (subj != null && ((subj.Zone == ZoneRef.None && subj.Def?.Kind == CardKind.Crest)
+            if (subj != null && ((subj.Zone == ZoneRef.None && (subj.Def?.Kind == CardKind.Crest || ev.Kind == CoreEvent.OnPlay))
                     || (ev.Kind == CoreEvent.OnFusedMaterial && subj.Zone == ZoneRef.FuseMaterial))
                 && !candidates.Contains(subj))
                 candidates.Add(subj);
@@ -1182,10 +1183,8 @@ public sealed partial class CardVm
         bool fusedMaterialSelf = ev.Kind == CoreEvent.OnFusedMaterial && owner.Zone == ZoneRef.FuseMaterial
             && ev.Subject is { } material && material.EntityId == owner.EntityId && material.EntrySerial == owner.EntrySerial;
         if (owner.Zone != need && !graveSelf && !fusedMaterialSelf
-            && !(need == ZoneRef.Board && ActsAsOnField(ev, owner)))
+            && !((need == ZoneRef.Board || (need == ZoneRef.Hand && ev.Kind == CoreEvent.OnPlay)) && ActsAsOnField(ev, owner)))
         {
-            if (ev.Kind == CoreEvent.OnDestroy && (_world is not Battle.BattleState battle || battle.CaptureBattleLogs))
-                Console.WriteLine("[DEBUG MATCH] rejected zone: need=" + need + " owner.Zone=" + owner.Zone + " graveSelf=" + graveSelf);
             return false;
         }
 

@@ -349,10 +349,22 @@ public sealed class ChineseCardPrinter
         if (ab.Costs != null && ab.Costs.Count > 0)
             sb.Append(CostsText(ab.Costs));
 
-        if (!IsTrue(cond))
-            sb.Append("若").Append(PrintBool(cond)).Append('，');
+        string condText = !IsTrue(cond) ? PrintBool(cond) : null;
+        if (!string.IsNullOrEmpty(condText))
+            sb.Append("若").Append(condText).Append('，');
 
-        var body = PrintNodes(ab.Body);
+        // 防止「evolve if not is SuperEvolved: if not is SuperEvolved: ...」把同一条件印两遍
+        IReadOnlyList<EffectNode> bodyNodes = ab.Body;
+        if (!string.IsNullOrEmpty(condText)
+            && bodyNodes is { Count: 1 }
+            && bodyNodes[0] is ConditionalNode outerIf
+            && (outerIf.Else == null || outerIf.Else.Count == 0)
+            && string.Equals(PrintBool(outerIf.Condition), condText, StringComparison.Ordinal))
+        {
+            bodyNodes = outerIf.Then;
+        }
+
+        var body = PrintNodes(bodyNodes);
         int cap = ab.Trigger?.MaxTriggersPerTurn ?? 0;
         string capTxt = cap > 0
             ? (cap == 1 ? "（1回合中限1次）" : "（1回合中可触发" + cap + "次）")

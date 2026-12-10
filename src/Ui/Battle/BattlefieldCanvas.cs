@@ -129,9 +129,9 @@ public partial class BattlefieldCanvas : Control
         DrawCrestCluster(1, GetEnemyCrestCenters(sz), font);
         DrawCrestCluster(0, GetAllyCrestCenters(sz), font);
 
-        // 敌方信息栏固定右上角；我方信息栏固定在距窗口底部 54px 处
+        // 敌方信息栏固定右上角；我方信息栏固定在距窗口底部 54px 处，两侧均显示 手牌 / 牌库 / 墓场
         DrawZoneCounterBar(1, new Rect2(sz.X - 238f, 18f, 218f, 34f), true, font);
-        DrawZoneCounterBar(0, new Rect2(68f, sz.Y - 54f, 206f, 34f), false, font);
+        DrawZoneCounterBar(0, new Rect2(68f, sz.Y - 54f, 218f, 34f), true, font);
 
         DrawEnemyHandBacks(Controller.Hand(1).Count, new Vector2(265f, 4f), font);
 
