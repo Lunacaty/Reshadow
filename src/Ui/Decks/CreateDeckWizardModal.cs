@@ -4,6 +4,7 @@ using System.Linq;
 using Godot;
 using ShadowverseFan.KernelV3.Packs;
 using ShadowverseFan.Ui.Bridge;
+using ShadowverseFan.Ui.Live2D;
 using ShadowverseFan.Ui.Theme;
 
 namespace ShadowverseFan.Ui.Decks;
@@ -24,6 +25,7 @@ public partial class CreateDeckWizardModal : Control
     private string _poolId;
     // 默认不预选职业：列表里已经没有「中立」，预选它会让界面出现一个选不中的高亮。
     private string _clan = "";
+    private string _leaderCharacterId = "";
 
     private VBoxContainer _body;
     private Label _stepLabel;
@@ -307,7 +309,7 @@ public partial class CreateDeckWizardModal : Control
 
     private void RenderNameStep()
     {
-        _stepLabel.Text = "Step 3 / 3  确认牌组名称";
+        _stepLabel.Text = "Step 3 / 3  确认牌组名称与主战角色";
         _nextBtn.Text = "确认并进入构筑 →";
 
         _nameEdit = new LineEdit
@@ -317,6 +319,68 @@ public partial class CreateDeckWizardModal : Control
         };
         _nameEdit.AddThemeFontSizeOverride("font_size", 15);
         _body.AddChild(_nameEdit);
+
+        var lTitle = new Label { Text = "选择主战角色（全职业自由任选，不与职业绑定）：" };
+        lTitle.AddThemeFontSizeOverride("font_size", 13);
+        lTitle.AddThemeColorOverride("font_color", SvWbTheme.AccentGold);
+        _body.AddChild(lTitle);
+
+        var grid = new GridContainer { Columns = 5, SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        grid.AddThemeConstantOverride("h_separation", 8);
+        grid.AddThemeConstantOverride("v_separation", 8);
+        _body.AddChild(grid);
+
+        foreach (var def in LeaderPortraitRegistry.BuiltInOriginals)
+        {
+            bool sel = string.Equals(_leaderCharacterId, def.Id, StringComparison.OrdinalIgnoreCase);
+            bool hasL2d = def.HasLive2DModel && !string.IsNullOrEmpty(LeaderPortraitRegistry.ResolveLive2DModelPath(def.Id));
+            string label = hasL2d ? $"{def.DisplayNameZh} [Live2D]" : def.DisplayNameZh;
+            var btn = new Button
+            {
+                Text = label,
+                CustomMinimumSize = new Vector2(140, 40),
+                SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            };
+            SvWbTheme.StyleButton(btn, isPrimary: sel, customAccent: sel ? SvWbTheme.AccentGold : null);
+            string capId = def.Id;
+            btn.Pressed += () => { _leaderCharacterId = capId; RenderStep(); };
+            grid.AddChild(btn);
+        }
+
+        if (LeaderPortraitRegistry.SpineLeaderCount > 0)
+        {
+            var curDef = LeaderPortraitRegistry.Find(_leaderCharacterId);
+            bool isSpineSel = curDef is { HasSpineModel: true };
+            var spineBtn = new Button
+            {
+                Text = isSpineSel
+                    ? $"Spine: {curDef.DisplayNameZh}"
+                    : $"更多 Spine 主战 ({LeaderPortraitRegistry.SpineLeaderCount})...",
+                CustomMinimumSize = new Vector2(140, 40),
+                SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            };
+            SvWbTheme.StyleButton(spineBtn, isPrimary: isSpineSel, customAccent: new Color("38BDF8"));
+            spineBtn.Pressed += () =>
+            {
+                var modal = new LeaderPickerModal();
+                modal.Setup(_leaderCharacterId, "选择主战角色（含全部 Spine 主战）");
+                modal.OnConfirmed += chosenId => { _leaderCharacterId = chosenId; RenderStep(); };
+                AddChild(modal);
+            };
+            grid.AddChild(spineBtn);
+        }
+
+        var noneBtn = new Button
+        {
+            Text = "默认职业纹章",
+            CustomMinimumSize = new Vector2(140, 40),
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+        };
+        bool noneSel = string.IsNullOrEmpty(_leaderCharacterId);
+        SvWbTheme.StyleButton(noneBtn, isPrimary: noneSel, customAccent: noneSel ? SvWbTheme.AccentCyan : null);
+        noneBtn.Pressed += () => { _leaderCharacterId = ""; RenderStep(); };
+        grid.AddChild(noneBtn);
+
         _nextBtn.Disabled = false;
     }
 
@@ -328,7 +392,7 @@ public partial class CreateDeckWizardModal : Control
             ? _nameEdit.Text.Trim()
             : $"新建{SvWbTheme.ClanDisplayZh(_clan)}牌组";
 
-        var deck = _store.CreateDeck(_poolId, _clan, name);
+        var deck = _store.CreateDeck(_poolId, _clan, name, _leaderCharacterId);
         OnCreated?.Invoke(deck);
         QueueFree();
     }

@@ -185,6 +185,57 @@ public static class ConditionCompiler
 
         // ---- 扩展条件语法（官方卡面与渲染器都会产出这些写法）----
 
+        // "your leader has taken damage this turn" -> ctr:leader_damaged_this_turn >= 1
+        if (c.MatchPhrase("your", "leader", "has", "taken", "damage", "this", "turn"))
+        {
+            return new CompareExpr
+            {
+                Left = NumExpr.Ctr(lex.Counter("leader_damaged_this_turn")),
+                Op = CompareOp.Ge,
+                Right = NumExpr.Const(1),
+            };
+        }
+
+        // "there are at least N total <Clan> cards in your hand and deck"
+        if (c.MatchPhrase("there", "are", "at", "least"))
+        {
+            int svTot = c.Position;
+            if (c.Current.Kind == TokKind.Number)
+            {
+                int needN = c.Current.Value; c.Advance();
+                if (c.MatchWord("total") && c.Current.Kind == TokKind.Clan)
+                {
+                    var clanSym = lex.Clan(c.Current.Text);
+                    c.Advance();
+                    c.TryMatchAnyWord("cards", "card");
+                    if (c.MatchPhrase("in", "your", "hand", "and", "deck"))
+                    {
+                        var pred = new HasClanExpr { Clan = clanSym };
+                        var tHand = new TargetSpec { SourceKind = TargetSourceKind.Zone, Owner = ZoneScope.Self, Zone = ZoneRef.Hand, Mode = SelectMode.All, Where = pred };
+                        var tDeck = new TargetSpec { SourceKind = TargetSourceKind.Zone, Owner = ZoneScope.Self, Zone = ZoneRef.Deck, Mode = SelectMode.All, Where = pred };
+                        return new CompareExpr
+                        {
+                            Left = NumExpr.Add(NumExpr.CountOf(tHand), NumExpr.CountOf(tDeck)),
+                            Op = CompareOp.Ge,
+                            Right = NumExpr.Const(needN),
+                        };
+                    }
+                }
+            }
+            c.Seek(svTot - 4);
+        }
+
+        // "it's lower" / "it is lower" (接续 "If your leader's defense is higher than the enemy leader's defense")
+        if (c.MatchPhrase("it's", "lower") || c.MatchPhrase("it", "is", "lower"))
+        {
+            return new CompareExpr
+            {
+                Left = NumExpr.Prop(StatKey.Life, TargetSpec.SelfLeader),
+                Op = CompareOp.Lt,
+                Right = NumExpr.Prop(StatKey.Life, TargetSpec.OpponentLeader),
+            };
+        }
+
         // "if X is at least 5" / "if X is 5" — 变量 X / Y / Z
         if (c.Current.IsAnyWord("x", "y", "z"))
         {

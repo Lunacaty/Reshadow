@@ -1831,6 +1831,29 @@ public sealed partial class BattleState : IVmWorld
         return true;
     }
 
+    // For offline replay only. A companion world can replace one genuine
+    // chance outcome while replaying the exact earlier public/private views.
+    // No card identity, menu, event or caller-selected permutation is exposed.
+    private int _offlineDeckChanceCount = -1;
+    private int _offlineDeckChanceTarget;
+    private int _offlineDeckChanceSeed;
+    internal int OfflineDeckChanceCount => _offlineDeckChanceCount;
+    internal void EnableOfflineDeckChance(int boundary,int seed)
+    {
+        if (_offlineDeckChanceCount != -1 || boundary < 0 || (boundary == 0) != (seed == 0))
+            throw new ArgumentException("Invalid offline deck chance request.");
+        _offlineDeckChanceCount=0;
+        _offlineDeckChanceTarget=boundary;
+        _offlineDeckChanceSeed=seed;
+    }
+
+    private void ApplyOfflineDeckChance(List<RuntimeEntity> deck)
+    {
+        if (_offlineDeckChanceCount < 0 || deck.Count < 2) return;
+        if (++_offlineDeckChanceCount == _offlineDeckChanceTarget)
+            ShuffleZoneInPlace(deck, new Random(_offlineDeckChanceSeed));
+    }
+
     /// <summary>
     /// 洗某玩家的一个区域（Fisher-Yates，用世界随机源）。
     /// 与 MatchRunner.ShuffleDeck 同一算法；洗牌点不止开局与换牌，所以放在这里。
@@ -1844,8 +1867,12 @@ public sealed partial class BattleState : IVmWorld
             int j = Rng.Next(i + 1);
             (list[i], list[j]) = (list[j], list[i]);
         }
-        if (TurnNumber > 0 && zone == ZoneRef.Deck)
-            EmitEvent(new VmEvent { Kind = CoreEvent.OnDeckShuffled, PlayerId = playerId, Amount = list.Count });
+        if (zone == ZoneRef.Deck)
+        {
+            ApplyOfflineDeckChance(list);
+            if (TurnNumber > 0)
+                EmitEvent(new VmEvent { Kind = CoreEvent.OnDeckShuffled, PlayerId = playerId, Amount = list.Count });
+        }
     }
 
     /// <summary>
@@ -2633,7 +2660,7 @@ public sealed partial class BattleState : IVmWorld
         // 早先只在 CombatResolver 里、StepUntilBlocked 返回**之后**才判断，
         // 而 StepUntilBlocked 内部就会把 OnDestroy 跑完 ——
         // 谢幕曲先奶回来，1 点斩杀永远逃掉（179 号文档 P0-4）。
-        SettleSuperEvolveOverflowOnDestroy(e);
+        bool knockedByOverflow = SettleSuperEvolveOverflowOnDestroy(e);
 
         EmitEvent(new VmEvent { Kind = CoreEvent.OnLeaveField, Subject = WithNewSerial(boardRef), PlayerId = owner });
         EmitEvent(new VmEvent
@@ -2643,7 +2670,7 @@ public sealed partial class BattleState : IVmWorld
             Object = effectSource,
             SecondaryAmount = fromFanfare ? 1 : 0,
             PlayerId = owner,
-            KnockedBackBySuperEvolve = bySuperEvolved,
+            KnockedBackBySuperEvolve = knockedByOverflow,
         });
         ReleasePilot(TakePilot(e));
     }
@@ -2655,29 +2682,29 @@ public sealed partial class BattleState : IVmWorld
     /// 每场交战只结算一次：结算后清空 CurrentCombatDefender，
     /// 后续的 CombatResolver 判据（defender.Zone == Cemetery）自然不再重复扣。
     /// </summary>
-    private void SettleSuperEvolveOverflowOnDestroy(RuntimeEntity dead)
+    private bool SettleSuperEvolveOverflowOnDestroy(RuntimeEntity dead)
     {
-        if (dead == null) return;
+        if (dead == null) return false;
         var attacker = CurrentCombatAttacker;
         var defender = CurrentCombatDefender;
-        if (attacker == null || defender == null) return;
-        if (defender.EntityId != dead.EntityId) return;
+        if (attacker == null || defender == null) return false;
+        if (defender.EntityId != dead.EntityId) return false;
         // 只在「随从打随从」时飞脸；打主战者没有溢出。
         // 注意：此处 dead 已被 PlaceInZone 搬到墓地，不能再用 defender.Zone 判断 ——
         // 用卡种判断「它原本是不是随从」。
-        if (dead.Def?.Kind == CardKind.Leader) return;
+        if (dead.Def?.Kind == CardKind.Leader) return false;
 
         // 先清上下文，防止溢出伤害本身再次触发破坏时递归重入。
         CurrentCombatDefender = null;
 
-        if (!attacker.IsSuperEvolved) return;
-        if (attacker.Zone != ZoneRef.Board) return;
+        if (!attacker.IsSuperEvolved) return false;
+        if (attacker.Zone != ZoneRef.Board) return false;
         int dmg = Rules.SuperEvolveOverflowDamage;
-        if (dmg <= 0) return;
+        if (dmg <= 0) return false;
 
         var foeLeader = Players[defender.PlayerId].Leader;
-        if (foeLeader == null || foeLeader.Life <= 0) return;
-        if (Players[defender.PlayerId].LostByLifeOut) return;
+        if (foeLeader == null || foeLeader.Life <= 0) return false;
+        if (Players[defender.PlayerId].LostByLifeOut) return false;
 
         // 必须走统一伤害管线（屏障 / 减伤 / 上限 / OnDamaged / Wrath / 累计）。
         // 早先这里裸写 Life -= dmg，等于无视主战者的屏障与减伤护盾
@@ -2699,9 +2726,13 @@ public sealed partial class BattleState : IVmWorld
                 Subject = EntityRef.From(foeLeader),
                 Amount = dmg,
                 PlayerId = defender.PlayerId,
+                VisualAbilityDamage = true,
                 KnockedBackBySuperEvolve = true,
             });
         }
+        // Presentation receipt for this specific destroyed defender. The
+        // native damage pipeline and its order above are unchanged.
+        return true;
     }
 
     /// <summary>
@@ -3080,7 +3111,7 @@ public sealed partial class BattleState : IVmWorld
         // 生命归零这条路径同样要在谢幕曲入列**之前**结算超进化溢出
         // （76-c 3.2 第 10 步）。实测：防守方 5 血被 -10 打到 -5，
         // 若不在这里结算，谢幕曲先把它自己主战者奶回来，1 点斩杀就逃走了。
-        SettleSuperEvolveOverflowOnDestroy(e);
+        bool knockedByOverflow = SettleSuperEvolveOverflowOnDestroy(e);
 
         // 与 DestroyEntity 完全同构：快照取旧的（Zone 停在 Board），
         // 身份取自增后的 serial —— 触发扫描靠 (EntityId, EntrySerial) 锁身份，
@@ -3098,10 +3129,9 @@ public sealed partial class BattleState : IVmWorld
             Kind = CoreEvent.OnDestroy,
             Subject = WithNewSerial(boardRef),
             PlayerId = owner,
-            // 生命归零这条路径同样要带超击飞标记。
-            // 超进化随从把敌方随从打到 <=0 时走的就是
-            // ProcessStateBasedActions(bySuperEvolved) -> DestroyByState。
-            KnockedBackBySuperEvolve = bySuperEvolved,
+            // Only the selected defender whose real overflow was settled is
+            // a knockback presentation, never every casualty of the SBA wave.
+            KnockedBackBySuperEvolve = knockedByOverflow,
         });
         ReleasePilot(TakePilot(e));
     }
@@ -3260,6 +3290,14 @@ public sealed partial class BattleState : IVmWorld
             if (cardIds != null)
                 p.ReplacedDeckBaseCardIds.AddRange(cardIds.OrderBy(x => x));
             foreach (var id in cardIds ?? Array.Empty<int>()) CreateEntity(id, ZoneRef.Deck, playerId);
+            // A named deck defines membership, not draw order. Shuffle the completed
+            // replacement once, inside the batch. This is not a second card effect:
+            // preserve OnDeckReplaced, without emitting an extra OnDeckShuffled.
+            if (!string.IsNullOrWhiteSpace(deckName))
+            {
+                ShuffleZoneInPlace(p.Deck, Rng);
+                ApplyOfflineDeckChance(p.Deck);
+            }
         }
         finally
         {

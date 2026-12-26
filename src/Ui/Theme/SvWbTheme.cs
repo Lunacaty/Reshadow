@@ -15,16 +15,16 @@ namespace ShadowverseFan.Ui.Theme;
 public static class SvWbTheme
 {
     // ---- 核心背景与面板色 ----
-    public static readonly Color BgAbyss      = new("090D16");
-    public static readonly Color BgPanel      = new(0.07f, 0.09f, 0.15f, 0.94f);
-    public static readonly Color BgSurface    = new("1A2234");
-    public static readonly Color BgHover      = new("243048");
-    public static readonly Color BgPressed    = new("0F172A");
+    public static readonly Color BgAbyss      = new("1D100F");
+    public static readonly Color BgPanel      = new("2B1A17F6");
+    public static readonly Color BgSurface    = new("442A21");
+    public static readonly Color BgHover      = new("70432B");
+    public static readonly Color BgPressed    = new("301813");
 
     // ---- 边框与强调色 ----
-    public static readonly Color BorderSubtle = new("2A3652");
-    public static readonly Color AccentCyan   = new("00E5FF");
-    public static readonly Color AccentGold   = new("F59E0B");
+    public static readonly Color BorderSubtle = new("976C42");
+    public static readonly Color AccentCyan   = new("97DBB6");
+    public static readonly Color AccentGold   = new("EFC076");
     public static readonly Color AccentPurple = new("C084FC");
 
     // ---- 语义状态色 ----
@@ -33,9 +33,9 @@ public static class SvWbTheme
     public static readonly Color StatusDanger = new("EF4444");
 
     // ---- 文本色 ----
-    public static readonly Color TextPrimary  = new("F8FAFC");
-    public static readonly Color TextSecondary= new("CBD5E1");
-    public static readonly Color TextMuted    = new("64748B");
+    public static readonly Color TextPrimary  = new("FFF5DD");
+    public static readonly Color TextSecondary= new("E8D4B6");
+    public static readonly Color TextMuted    = new("B79D86");
 
     /// <summary>获取八大职业的代表主题色。</summary>
     /// <summary>
@@ -116,49 +116,23 @@ public static class SvWbTheme
         };
     }
 
-    /// <summary>
-    /// 为 Button 挂载超凡世界风格的完整状态集。
-    ///
-    /// 三个不再犯的错误：
-    ///   1. 填充色不能按 accent 的分通道乘系数（旧写法 accent.R*0.22 等），
-    ///      那会把金色 F59E0B 压成污浊的橄榄褐 —— 既不亮也不像金。
-    ///      现在填充统一用深海军蓝，强调色只出现在**描边与辉光**上，
-    ///      整组按钮因此共享同一种材质感，靠边光区分主次。
-    ///   2. 必须覆盖 focus —— Godot 默认主题会给获得焦点的按钮画一圈
-    ///      系统蓝方框，这就是「一眼看上去还是默认样式」的主因。
-    ///   3. 按下态不能只加深，还要把描边换成金色，给一个明确的点击反馈。
-    /// </summary>
+    /// <summary>主操作用朱红珐琅色，次操作用胡桃木色，键盘焦点仅画外沿。</summary>
     public static void StyleButton(Button btn, bool isPrimary = false, Color? customAccent = null)
     {
         Color accent = customAccent ?? (isPrimary ? AccentGold : BorderSubtle);
-        bool lit = isPrimary || customAccent.HasValue;
-
-        // 深海军蓝底：比 BgSurface 更沉，让描边与文字浮起来
-        Color fill       = new("141C2E");
-        Color fillHover  = new("1E2A42");
-        Color fillPress  = new("0B1120");
-        Color fillDis    = new("0F1420");
-
-        Color border     = lit ? accent : new Color("2A3652");
-        Color borderHov  = lit ? Brighten(accent, 1.35f) : AccentCyan;
-        Color borderPrs  = AccentGold;
-
-        btn.AddThemeStyleboxOverride("normal",
-            ButtonBox(fill, border, lit ? 2 : 1, lit ? 6 : 0, lit ? accent : null));
-        btn.AddThemeStyleboxOverride("hover",
-            ButtonBox(fillHover, borderHov, 2, 12, borderHov));
-        btn.AddThemeStyleboxOverride("pressed",
-            ButtonBox(fillPress, borderPrs, 2, 2, null));
-        btn.AddThemeStyleboxOverride("disabled",
-            ButtonBox(fillDis, new Color("1B2436"), 1, 0, null));
-        // 关键：不覆盖会露出 Godot 默认的焦点蓝框
-        btn.AddThemeStyleboxOverride("focus",
-            ButtonBox(fillHover, borderHov, 2, 10, borderHov));
-
-        btn.AddThemeColorOverride("font_color", lit ? Brighten(accent, 1.9f) : TextPrimary);
+        var line = isPrimary ? accent.Lerp(AccentGold, .48f) : accent;
+        btn.AddThemeStyleboxOverride("normal", ButtonBox(isPrimary ? SunCourt.Wine : BgSurface, line, 1, 3, null));
+        btn.AddThemeStyleboxOverride("hover", ButtonBox(isPrimary ? new Color("AF3B2F") : BgHover,
+            accent.Lerp(SunCourt.Light, .64f), 1, 5, AccentGold));
+        btn.AddThemeStyleboxOverride("pressed", ButtonBox(BgPressed, AccentGold, 2, 0, null));
+        btn.AddThemeStyleboxOverride("disabled", ButtonBox(new Color("322622"), new Color("544035"), 1, 0, null));
+        var focus = ButtonBox(Colors.Transparent, SunCourt.Light, 1, 0, null);
+        focus.DrawCenter = false;
+        btn.AddThemeStyleboxOverride("focus", focus);
+        btn.AddThemeColorOverride("font_color", customAccent?.Lerp(SunCourt.Light, .62f) ?? TextPrimary);
         btn.AddThemeColorOverride("font_hover_color", Colors.White);
-        btn.AddThemeColorOverride("font_pressed_color", new Color("FDE68A"));
-        btn.AddThemeColorOverride("font_focus_color", Colors.White);
+        btn.AddThemeColorOverride("font_pressed_color", AccentGold);
+        btn.AddThemeColorOverride("font_focus_color", SunCourt.Light);
         btn.AddThemeColorOverride("font_disabled_color", TextMuted);
         btn.MouseDefaultCursorShape = Control.CursorShape.PointingHand;
     }
@@ -180,10 +154,10 @@ public static class SvWbTheme
         {
             BgColor = bg,
             BorderColor = border,
-            CornerRadiusTopLeft = 10,
-            CornerRadiusTopRight = 10,
-            CornerRadiusBottomLeft = 10,
-            CornerRadiusBottomRight = 10,
+            CornerRadiusTopLeft = 4,
+            CornerRadiusTopRight = 4,
+            CornerRadiusBottomLeft = 4,
+            CornerRadiusBottomRight = 4,
             BorderWidthLeft = borderWidth,
             BorderWidthRight = borderWidth,
             BorderWidthTop = borderWidth,
@@ -200,8 +174,8 @@ public static class SvWbTheme
 
             ContentMarginLeft = 18,
             ContentMarginRight = 18,
-            ContentMarginTop = 10,
-            ContentMarginBottom = 10,
+            ContentMarginTop = 7,
+            ContentMarginBottom = 7,
         };
     }
 
@@ -228,8 +202,8 @@ public static class SvWbTheme
 
         var panel = new StyleBoxFlat
         {
-            BgColor = new Color("131A29"),
-            BorderColor = new Color("2E3B57"),
+            BgColor = new Color("301F19"),
+            BorderColor = new Color("93663D"),
             CornerRadiusTopLeft = 8,
             CornerRadiusTopRight = 8,
             CornerRadiusBottomLeft = 8,
@@ -245,13 +219,13 @@ public static class SvWbTheme
         };
         var hover = new StyleBoxFlat
         {
-            BgColor = new Color("243048"),
+            BgColor = new Color("70432B"),
             CornerRadiusTopLeft = 6,
             CornerRadiusTopRight = 6,
             CornerRadiusBottomLeft = 6,
             CornerRadiusBottomRight = 6,
         };
-        var separator = new StyleBoxLine { Color = new Color("2E3B57"), Thickness = 1 };
+        var separator = new StyleBoxLine { Color = new Color("93663D"), Thickness = 1 };
 
         popup.AddThemeStyleboxOverride("panel", panel);
         popup.AddThemeStyleboxOverride("hover", hover);
@@ -286,7 +260,7 @@ public static class SvWbTheme
         if (bar == null) return;
 
         bar.AddThemeStyleboxOverride("scroll", new StyleBoxEmpty());
-        bar.AddThemeStyleboxOverride("grabber", ScrollGrabber("2E3B57"));
+        bar.AddThemeStyleboxOverride("grabber", ScrollGrabber("93663D"));
         bar.AddThemeStyleboxOverride("grabber_highlight", ScrollGrabber("4A5C82"));
         bar.AddThemeStyleboxOverride("grabber_pressed", ScrollGrabber(AccentGold.ToHtml(false)));
     }
@@ -300,40 +274,12 @@ public static class SvWbTheme
         CornerRadiusBottomRight = 4,
     };
 
-    /// <summary>
-    /// 把 ChineseCardPrinter 输出的纯文本转成带高亮的 BBCode。
-    ///
-    /// 顺序有讲究：【构筑规则】必须先替换 —— 否则它会被通用的
-    /// 【([^】]+)】规则先吃掉，变成普通的金色能力头。
-    /// </summary>
-    /// <summary>
-    /// 把本体与四类子卡（激奏 / 结晶 / 关联纹章 / 关联信仰）拼成一段完整富文本。
-    ///
-    /// 早先只有构筑台右键弹窗手动拼了子卡，战斗中的左上角详情面板、
-    /// 悬浮窗、卡片图鉴全都只调 PrintCard(本体) ——
-    /// 玩家摸到「入场曲：获得纹章：XXX」的卡，点开详情完全看不到那个纹章
-    /// 是什么效果（179 号文档 D4）。
-    /// </summary>
+    /// <summary>PrintCard 已包含激奏、结晶、关联纹章和信仰，整段只做一次富文本转换。</summary>
     public static string FormatFullCardText(
         KernelV3.Ast.CardDef def, KernelV3.Lang.ChineseCardPrinter printer)
     {
         if (def == null || printer == null) return "";
-        var sb = new System.Text.StringBuilder(FormatRichCardText(printer.PrintCard(def)));
-
-        void AppendSub(string tag, KernelV3.Ast.CardDef sub, bool showCost)
-        {
-            if (sub?.Abilities == null || sub.Abilities.Count == 0) return;
-            string head = showCost
-                ? "【" + tag + " (" + sub.BaseCost + "费)】"
-                : "【" + tag + "：" + (sub.NameChs ?? sub.Name) + "】";
-            sb.Append("\n[color=#38BDF8][b]").Append(head).Append("[/b][/color]\n")
-              .Append(FormatRichCardText(printer.PrintCard(sub)));
-        }
-        foreach (var tier in def.AccelerateDefs.OrderBy(a => a.BaseCost)) AppendSub("激奏", tier, true);
-        AppendSub("结晶", def.CrystallizeDef, true);
-        AppendSub("关联纹章", def.CrestDef, false);
-        AppendSub("关联信仰", def.FaithDef, false);
-        return sb.ToString();
+        return FormatRichCardText(printer.PrintCard(def));
     }
 
     /// <summary>
@@ -405,7 +351,7 @@ public static class SvWbTheme
             else if (m.Groups["comment"].Success)
             {
                 sb.Append(WrapSentenceGradient(m.Value.Replace("[", "[lb]"),
-                    new Color("94A3B8"), new Color("475569")));
+                    new Color("94A3B8"), new Color("987453")));
             }
             else
             {
@@ -442,7 +388,7 @@ public static class SvWbTheme
     /// 起点仍是明显的彩度色，与主色同属一个色系，过渡才有层次。
     /// </summary>
     public static readonly (Color Light, Color Main) GradGold    = (new Color("F7DEA1"), new Color("E3BD63"));
-    public static readonly (Color Light, Color Main) GradCyan    = (new Color("5EE8F7"), new Color("00E5FF"));
+    public static readonly (Color Light, Color Main) GradCyan    = (new Color("DCFEE6"), new Color("97DBB6"));
     public static readonly (Color Light, Color Main) GradPurple  = (new Color("D3AEF7"), new Color("C084FC"));
     public static readonly (Color Light, Color Main) GradGreen   = (new Color("84F7CD"), new Color("34D399"));
     public static readonly (Color Light, Color Main) GradCrimson = (new Color("F78699"), new Color("F43F5E"));
@@ -728,7 +674,7 @@ void fragment() {
     public static string FormatRichCardText(string plainZh)
     {
         if (string.IsNullOrEmpty(plainZh))
-            return WrapSentenceGradient("（白板无效果）", new Color("CBD5E1"), new Color("64748B"));
+            return WrapSentenceGradient("（白板无效果）", new Color("E8D4B6"), new Color("B79D86"));
 
         var lightKeyword = new Color("FFFBEB");
         var mainKeyword  = new Color("F59E0B");

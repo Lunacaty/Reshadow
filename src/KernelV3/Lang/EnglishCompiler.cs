@@ -154,7 +154,7 @@ public sealed class EnglishCompiler
         // 黑洞封堵（主卡级）：原文有实义词，却编译出 0 条能力且 0 报错，
         // 说明有整句被当成状态短语或空分支静默吞掉了。必须报出来。
         // 排除纯融合材料声明（「Fuse: ...」本身不产出能力，是合法情况）。
-        if (r.Errors.Count == 0 && r.Abilities.Count == 0 && !_sawFuseDecl
+        if (r.Errors.Count == 0 && r.Abilities.Count == 0 && r.InnateKeywords.Count == 0 && !_sawFuseDecl
             && !string.IsNullOrWhiteSpace(text))
         {
             string plain = text.Trim();
@@ -1053,6 +1053,33 @@ public sealed class EnglishCompiler
 
                 if (banKw != null)
                 {
+                    if (c.MatchWord("unless"))
+                    {
+                        var condToks = new List<Token>();
+                        while (!c.IsAtEnd && c.Current.Kind != TokKind.Period)
+                        {
+                            condToks.Add(c.Current);
+                            c.Advance();
+                        }
+                        if (!c.IsAtEnd) c.Advance();
+                        var cond = ConditionCompiler.Build(condToks, _lex);
+                        result.Add(new AbilityDef
+                        {
+                            Trigger = new TriggerSpec { Event = CoreEvent.PassiveAura },
+                            Condition = BoolExpr.Not(cond),
+                            Costs = Array.Empty<CostSpec>(),
+                            Body = new List<EffectNode>
+                            {
+                                new ModifyKeywordNode
+                                {
+                                    Target = TargetSpec.Self,
+                                    Op = KeywordOp.Grant,
+                                    Keyword = _lex.Keyword(banKw),
+                                },
+                            },
+                        });
+                        continue;
+                    }
                     AddInnate(banKw);
                     // 吞掉本句剩余部分，停在句号之后
                     while (!c.IsAtEnd && c.Current.Kind != TokKind.Period) c.Advance();
@@ -2496,6 +2523,14 @@ public sealed class EnglishCompiler
             }
             // 只写了 max defense 时就是生命上限本身
             _variableBindings[vn2] = NumExpr.Prop(StatKey.MaxLife, leader);
+            return;
+        }
+
+        // "X is this crest's count" / "X is this amulet's count"
+        if (sent.Count > 2 && sent[0].IsAnyWord("x", "y", "z")
+            && (joined.Contains("crest's count") || joined.Contains("amulet's count")))
+        {
+            _variableBindings[sent[0].Text.ToUpperInvariant()] = NumExpr.Ctr(_lex.Counter("countdown"));
             return;
         }
 

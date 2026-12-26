@@ -85,8 +85,8 @@ public partial class CardHoverTooltip : PanelContainer
                 {
                     if (!t.IsValid || string.IsNullOrWhiteSpace(t.Name)) continue;
                     string zh;
-                    try { zh = printer?.TraitZh(t.Name) ?? t.Name; }
-                    catch { zh = t.Name; }
+                    try { zh = TraitPresentation.Canonical(printer?.TraitZh(t.Name) ?? t.Name); }
+                    catch { zh = TraitPresentation.Canonical(t.Name); }
                     if (string.IsNullOrEmpty(zh)) continue;
                     if (!names.Contains(zh)) names.Add(zh);   // 去重：同一兵种只列一次
                 }

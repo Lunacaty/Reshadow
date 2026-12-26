@@ -20,6 +20,7 @@ public partial class MulliganOverlay : Control
     public event Action OnMulliganConfirmed;
 
     private BattleSessionController _ctrl;
+    public int PlayerId { get; private set; }
     private readonly HashSet<int> _selectedIds = new();
     private Control _cardsHost;
     private Button _confirmBtn;
@@ -28,29 +29,30 @@ public partial class MulliganOverlay : Control
     public void Setup(BattleSessionController ctrl)
     {
         _ctrl = ctrl;
+        PlayerId = ctrl.MyPlayerId;
         SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
         MouseFilter = MouseFilterEnum.Stop;
         ZIndex = 75;
 
-        var dim = new ColorRect { Color = new Color(0.03f, 0.05f, 0.10f, 0.78f) };
+        var dim = new ColorRect { Color = new Color("21110DAC") };
         dim.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
         AddChild(dim);
 
         // 横幅水平居中、贴上方；用 KeepCentered 带负偏移实现「不居中但跟随窗口」。
         var banner = new PanelContainer { Size = new Vector2(600, 74) };
         SvWbTheme.KeepCentered(this, banner, new Vector2(600, 74),
-            new Vector2(0f, -292f));
+            new Vector2(0f, ctrl.IsDirectorMode ? -222f : -292f));
         banner.AddThemeStyleboxOverride("panel", SvWbTheme.MakePanelBox(
-            new Color(0.07f, 0.10f, 0.18f, 0.95f), new Color("D4AF37"), 12, 2, 12));
+            SvWbTheme.BgPanel, new Color("D4AF37"), 12, 2, 12));
         AddChild(banner);
 
         var bv = new VBoxContainer { Alignment = BoxContainer.AlignmentMode.Center };
         banner.AddChild(bv);
 
-        string orderTag = _ctrl.IsSecondPlayer(_ctrl.MyPlayerId) ? "【后手】" : "【先手】";
+        string orderTag = _ctrl.IsSecondPlayer(PlayerId) ? "【后手】" : "【先手】";
         var title = new Label
         {
-            Text = orderTag + "  决定起手牌 / MULLIGAN",
+            Text = orderTag + (ctrl.IsDirectorMode ? "  选择起手牌" : "  决定起手牌 / MULLIGAN"),
             HorizontalAlignment = HorizontalAlignment.Center,
         };
         title.AddThemeFontSizeOverride("font_size", 20);
@@ -72,7 +74,6 @@ public partial class MulliganOverlay : Control
 
         _confirmBtn = new Button
         {
-            Text = "✔ 全部保留并开局",
             CustomMinimumSize = new Vector2(240, 52),
             Size = new Vector2(240, 52),
         };
@@ -92,11 +93,12 @@ public partial class MulliganOverlay : Control
         RebuildCards();
     }
 
-    private void RebuildCards()
+    public void RebuildCards()
     {
         foreach (var c in _cardsHost.GetChildren()) c.QueueFree();
 
-        var hand = _ctrl.Hand(_ctrl.MyPlayerId);
+        var hand = _ctrl.Hand(PlayerId);
+        _selectedIds.IntersectWith(hand.Select(e => e.EntityId));
         int n = hand.Count;
         const float cardW = 168f, cardH = 222f, gap = 24f;
         float totalW = n * cardW + Math.Max(0, n - 1) * gap;
@@ -135,7 +137,7 @@ public partial class MulliganOverlay : Control
                 MouseFilter = MouseFilterEnum.Ignore,
             };
             tag.AddThemeStyleboxOverride("panel", SvWbTheme.MakePanelBox(
-                marked ? new Color("B45309") : new Color(0.08f, 0.11f, 0.18f, 0.85f),
+                marked ? new Color("B45309") : SvWbTheme.BgSurface,
                 marked ? new Color("FDE047") : SvWbTheme.BorderSubtle, 6, 1, 2));
             var lbl = new Label
             {
@@ -148,9 +150,9 @@ public partial class MulliganOverlay : Control
             slot.AddChild(tag);
         }
 
-        _confirmBtn.Text = _selectedIds.Count == 0
-            ? "✔ 全部保留并开局"
-            : $"↻ 替换 {_selectedIds.Count} 张卡牌并开局";
+        string action = _selectedIds.Count == 0 ? "✔ 全部保留" : $"↻ 替换 {_selectedIds.Count} 张卡牌";
+        _confirmBtn.Text = action + (_ctrl.IsDirectorMode && !_ctrl.IsSecondPlayer(PlayerId)
+            ? "，轮到后手" : "并开局");
     }
 
     private void ToggleCard(int entityId)
@@ -163,13 +165,14 @@ public partial class MulliganOverlay : Control
 
     private void Confirm()
     {
-        if (_confirmed) return;
+        if (_confirmed || !_ctrl.IsInMulligan || PlayerId != _ctrl.MyPlayerId) return;
         _confirmed = true;
         if (_confirmBtn != null) _confirmBtn.Disabled = true;
 
-        var hand = _ctrl.Hand(_ctrl.MyPlayerId);
+        var hand = _ctrl.Hand(PlayerId);
         var returning = hand.Where(e => _selectedIds.Contains(e.EntityId)).ToList();
 
+        Hide();
         _ctrl.ConfirmPlayerMulligan(returning);
         OnMulliganConfirmed?.Invoke();
         QueueFree();

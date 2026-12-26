@@ -315,6 +315,27 @@ public sealed class CombatResolver
         bool attackerHasBane = Has(attacker, "bane");
         bool exchangedWithFollower = false;
         int attackDamage = 0;
+        int retaliation = defender.Zone == ZoneRef.Board ? CombatDamage(defender) : 0;
+        int retaliationDamage = 0;
+        EntityRef? visualAttacker = null, visualDefender = null;
+        // Presentation fences are log-only, never emitted to the VM and never
+        // read by combat resolution. Capture the same pre-exchange public refs
+        // before any damage/departure to keep exact visual participant IDs.
+        void VisualFence(string name,int first,int second)
+        {
+            if(visualAttacker==null||visualDefender==null)return;
+            _state.EventLog.Add(new VmEvent{Kind=CoreEvent.OnCounterChange,CounterName=name,
+                PlayerId=attacker.PlayerId,Subject=visualAttacker,Object=visualDefender,
+                Amount=first,SecondaryAmount=second});
+        }
+
+        // 仅供战斗画面在攻击时/交战时效果之后播放冲撞。跳过推演分支，不进入触发队列。
+        if (_state.CaptureBattleLogs && defender.Zone is ZoneRef.Leader or ZoneRef.Board)
+        {
+            visualAttacker=EntityRef.From(attacker);
+            visualDefender=EntityRef.From(defender);
+            VisualFence("combat_clash",atk,retaliation);
+        }
 
         // 7. 攻击方造成伤害
         if (defender.Zone == ZoneRef.Leader)
@@ -325,12 +346,13 @@ public sealed class CombatResolver
                                     Ast.DamageSourceMask.Combat, attacker);
             attackDamage = dealt;
             ApplyDrain(attacker, dealt, vm);
+            VisualFence("combat_exchange_end",attackDamage,retaliationDamage);
         }
         else if (defender.Zone == ZoneRef.Board)
         {
             exchangedWithFollower = true;
             // 双方在交换伤害前取值，避免本次受伤先降低了反击伤害。
-            int retaliation = CombatDamage(defender);
+            // The pre-exchange value above is reused unchanged by the actual rule.
             // 8. 被攻击方反击
             int dealtToDefender = ApplyDamage(defender, atk, attacker.PlayerId, vm,
                                                Ast.DamageSourceMask.Combat, attacker, out bool blockedByBarrier);
@@ -338,6 +360,8 @@ public sealed class CombatResolver
             ApplyDrain(attacker, dealtToDefender, vm);
             int dealtToAttacker = ApplyDamage(attacker, retaliation, defender.PlayerId, vm,
                                                Ast.DamageSourceMask.Combat, defender, out bool blockedAttackerByBarrier);
+            retaliationDamage=dealtToAttacker;
+            VisualFence("combat_exchange_end",attackDamage,retaliationDamage);
             // 【虹吸 Drain】只在「主动发动攻击造成伤害」时回血。
             // 被攻击方的反击不触发它自己的 Drain（官方定义）。
             // 之前这里也调了 ApplyDrain(defender, ...)，
@@ -351,6 +375,7 @@ public sealed class CombatResolver
         }
 
         _state.ProcessStateBasedActions(attacker != null && attacker.IsSuperEvolved);
+        VisualFence("combat_presentation_end",attackDamage,retaliationDamage);
 
         if (attackDamage > 0)
             EmitOrEnqueue(vm, new VmEvent { Kind = CoreEvent.OnAttackDamage,
@@ -542,6 +567,7 @@ public sealed class CombatResolver
             Subject = EntityRef.From(target),
             Amount = amount,
             SecondaryAmount = preCapAmount,
+            VisualAbilityDamage = source == DamageSourceMask.None ? null : (source & DamageSourceMask.Combat) == 0,
         });
         return amount;
     }

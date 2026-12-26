@@ -17,6 +17,8 @@ namespace ShadowverseFan.Ui.Battle;
 public sealed class Seq
 {
     private readonly List<Anim> _steps = new();
+    private readonly Dictionary<Anim, Func<bool>> _waits = new();
+    private readonly Dictionary<Anim, Func<bool>> _conditions = new();
 
     public bool IsBlocking { get; private set; }
     public bool IsEmpty => _steps.Count == 0;
@@ -41,6 +43,14 @@ public sealed class Seq
     /// 早先那样写会让等待跑在它前面的 Do() 之前，
     /// 于是「先干等一段，最后一帧才触发动作」。
     /// </summary>
+    // Gate is evaluated when this step reaches the front, not at enqueue.
+    // Used to restore a missing visual lift after a nested/interrupted attack.
+    public Seq ThenIf(Func<bool> condition,Anim anim)
+    {
+        if(anim!=null){_conditions.Add(anim,condition??throw new ArgumentNullException(nameof(condition)));_steps.Add(anim);}
+        return this;
+    }
+
     public Seq Wait(float seconds)
     {
         if (seconds > 0f)
@@ -49,6 +59,14 @@ public sealed class Seq
     }
 
     /// <summary>追加一个瞬时动作（Duration = 0，不占帧、不吞时间）。</summary>
+    public Seq WaitWhile(Func<bool> pending)
+    {
+        var marker = new Anim(0f, Ease.Linear, null);
+        _waits.Add(marker, pending ?? throw new ArgumentNullException(nameof(pending)));
+        _steps.Add(marker);
+        return this;
+    }
+
     public Seq Do(Action act)
     {
         bool fired = false;
@@ -72,6 +90,14 @@ public sealed class Seq
         while (_steps.Count > 0)
         {
             var a = _steps[0];
+            if(_conditions.Remove(a,out var gate) && !gate()){_steps.RemoveAt(0);continue;}
+            if (_waits.TryGetValue(a, out var pending))
+            {
+                if (pending()) { leftover = 0f; return true; }
+                _waits.Remove(a);
+                _steps.RemoveAt(0);
+                continue;
+            }
             if (a.Finished)
             {
                 _steps.RemoveAt(0);
@@ -110,7 +136,7 @@ public sealed class Seq
         return false;
     }
 
-    public void Clear() => _steps.Clear();
+    public void Clear() { _steps.Clear(); _waits.Clear(); _conditions.Clear(); }
 }
 
 /// <summary>

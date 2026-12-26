@@ -1422,6 +1422,8 @@ public sealed class ActionParser
         if (t.Kind == TokKind.Keyword) return true;
         if (t.Kind == TokKind.Quoted) return true;
         if (t.IsWord("crest")) return true;
+        // "the <Trait> trait"（如 "give them the Snowman trait"）
+        if (t.IsWord("the") && (cur.Peek(1).Kind == TokKind.Trait || cur.Peek(2).IsWord("trait"))) return true;
         // 词典未注册的关键词（Bane / Ward 等）也算授予项起点
         foreach (var kw in KnownKeywords) if (t.IsWord(kw)) return true;
         return false;
@@ -1551,6 +1553,26 @@ public sealed class ActionParser
             return outNodes;
         }
 
+        // E. 赋予兵种："the <Trait> trait"（如 "give them the Snowman trait"）
+        if (cur.Current.IsWord("the"))
+        {
+            int saveTr = cur.Position;
+            cur.Advance();
+            if (cur.Current.Kind == TokKind.Trait)
+            {
+                var trName = cur.Current.Text;
+                cur.Advance();
+                if (cur.MatchWord("trait"))
+                {
+                    var trSym = _lex.Trait(trName);
+                    foreach (var t in targets)
+                        outNodes.Add(new ChangeAffiliationNode { Target = t, Trait = trSym });
+                    return outNodes;
+                }
+            }
+            cur.Seek(saveTr);
+        }
+
         return null;
     }
 
@@ -1670,6 +1692,17 @@ public sealed class ActionParser
             cur.TryMatchAnyWord("copy", "copies");
             isCopy = true;
         }
+        else if (cur.Current.IsAnyWord("x", "y", "z") && cur.Peek().IsAnyWord("exact", "copy", "copies"))
+        {
+            var vn = cur.Current.Text.ToUpperInvariant();
+            copyCount = VariableResolver != null
+                ? VariableResolver(vn)
+                : NumExpr.Ctr(_lex.Counter(vn));
+            cur.Advance();
+            isExact = cur.TryMatchAnyWord("exact");
+            cur.TryMatchAnyWord("copy", "copies");
+            isCopy = true;
+        }
         else if (cur.MatchPhrase("a", "copy") || cur.MatchPhrase("a", "copies"))
             isCopy = true;
         else if (cur.Current.Kind == TokKind.Number)
@@ -1753,9 +1786,11 @@ public sealed class ActionParser
                 bool sawOr = false;
                 while (cur.Current.IsAnyWord("or", "and") || cur.Current.Kind == TokKind.Comma)
                 {
-                    if (cur.Current.IsWord("or")) sawOr = true;
+                    int svSep = cur.Position;
+                    bool isOr = cur.Current.IsWord("or");
                     cur.Advance();
-                    if (cur.Current.Kind != TokKind.CardName) break;
+                    if (cur.Current.Kind != TokKind.CardName) { cur.Seek(svSep); break; }
+                    if (isOr) sawOr = true;
                     nameToks.Add(cur.Current);
                     cur.Advance();
                 }
@@ -1765,7 +1800,7 @@ public sealed class ActionParser
                 // 「Add 10 copies of X to your deck」必须落到牌组，
                 // 原来这里只吞词不记录，永远落到默认的手牌。
                 bool atRnd = cur.MatchPhrase("at", "random");
-                var dest1 = ConsumeDestination(cur);
+                var dest1 = ConsumeDestination(cur, out bool toOpp1);
 
                 if ((sawOr || atRnd) && nameToks.Count > 1)
                 {
@@ -1777,7 +1812,7 @@ public sealed class ActionParser
                             CardId = nt.CardId,
                             CardName = nt.Text,
                             ToZone = dest1 ?? toZone,
-                            ToOwner = ZoneScope.Self,
+                            ToOwner = (isEnemyCopy || toOpp1) ? ZoneScope.Opponent : ZoneScope.Self,
                             Count = NumExpr.Const(1),
                         },
                     }).ToList();
@@ -1796,13 +1831,39 @@ public sealed class ActionParser
                     CardId = ct.CardId,
                     CardName = ct.Text,
                     ToZone = dest1 ?? toZone,
-                    ToOwner = isEnemyCopy ? ZoneScope.Opponent : ZoneScope.Self,
+                    ToOwner = (isEnemyCopy || toOpp1) ? ZoneScope.Opponent : ZoneScope.Self,
                     Count = copyCount,
                     // 卡名来源没有「当前状态」可继承（那张卡不一定在场上），
                     // 但标志仍要如实落下：让 "exact" 在 AST 里继续可见，
                     // 而不是又一次被悄悄吞掉。
                     IsExactCopy = isExact,
                 });
+                // 链式并列："Summon 2 copies of Wild Snowman and 2 copies of Snow Knight"
+                while (cur.Current.IsWord("and") && cur.Peek().Kind == TokKind.Number
+                       && cur.Peek(2).IsAnyWord("copy", "copies"))
+                {
+                    int svChain = cur.Position;
+                    cur.Advance(); // and
+                    int c2 = cur.Current.Value; cur.Advance();
+                    cur.Advance(); // copies
+                    cur.TryMatchWord("of");
+                    if (cur.Current.Kind == TokKind.CardName)
+                    {
+                        var ct2 = cur.Current; cur.Advance();
+                        var destChain = ConsumeDestination(cur, out bool toOppChain);
+                        nodes.Add(new SpawnCardNode
+                        {
+                            SourceKind = CardSourceKind.CardId,
+                            CardId = ct2.CardId,
+                            CardName = ct2.Text,
+                            ToZone = destChain ?? dest1 ?? toZone,
+                            ToOwner = (isEnemyCopy || toOppChain || toOpp1) ? ZoneScope.Opponent : ZoneScope.Self,
+                            Count = NumExpr.Const(c2),
+                            IsExactCopy = isExact,
+                        });
+                    }
+                    else { cur.Seek(svChain); break; }
+                }
                 return nodes;
             }
             var copySrc = _target.TryParse(cur)
@@ -1861,10 +1922,11 @@ public sealed class ActionParser
                 cur.TryMatchAnyWord("a", "an", "enemy");
             }
 
-            // 不带 copies of 的 "Add a X to your deck" 也走这里，
-            // 必须接住 ConsumeDestination 返回的真实区域。
+            // 不带 copies of 的 "Add a X to your deck" / "to your opponent's hand" 也走这里，
+            // 必须接住 ConsumeDestination 返回的真实区域与归属方。
             bool atRandom = cur.MatchPhrase("at", "random");
-            var dest2a = ConsumeDestination(cur) ?? toZone;
+            var dest2a = ConsumeDestination(cur, out bool toOpp2a) ?? toZone;
+            var owner2a = toOpp2a ? ZoneScope.Opponent : ZoneScope.Self;
 
             // 「summon A or B at random」：随机召唤其中之一，
             // 不是「A 和 B 都召唤」。
@@ -1878,7 +1940,7 @@ public sealed class ActionParser
                         CardId = ct.CardId,
                         CardName = ct.Text,
                         ToZone = dest2a,
-                        ToOwner = ZoneScope.Self,
+                        ToOwner = owner2a,
                         Count = NumExpr.Const(listCount),
                     },
                 }).ToList();
@@ -1899,7 +1961,7 @@ public sealed class ActionParser
                         CardId = ct.CardId,
                         CardName = ct.Text,
                         ToZone = dest2a,
-                        ToOwner = ZoneScope.Self,
+                        ToOwner = owner2a,
                         Count = NumExpr.Const(listCount),
                     });
             }
@@ -2871,15 +2933,16 @@ public sealed class ActionParser
             cur.Seek(sp);
         }
 
-        // "set their costs to 0"
+        // "set their costs to 0 [until the end of the turn]"
         if (cur.Current.IsAnyWord("their", "its") && cur.Peek().IsAnyWord("costs", "cost"))
         {
             cur.Advance(); cur.Advance();
             cur.TryMatchAnyWord("to");
             var cv = ParseNumExpr(cur);
+            var setDur = ConsumeDuration(cur);
             return new List<EffectNode>
             {
-                new ModifyCostNode { Target = _target.ResolvePronounTarget(), Op = CostModOp.Set, Value = cv },
+                new ModifyCostNode { Target = _target.ResolvePronounTarget(), Op = CostModOp.Set, Value = cv, Duration = setDur },
             };
         }
 
@@ -3251,8 +3314,11 @@ public sealed class ActionParser
         return nodes;
     }
 
-    private ZoneRef? ConsumeDestination(TokenCursor cur)
+    private ZoneRef? ConsumeDestination(TokenCursor cur) => ConsumeDestination(cur, out _);
+
+    private ZoneRef? ConsumeDestination(TokenCursor cur, out bool toOpponent)
     {
+        toOpponent = false;
         // 必须把真实区域**返回**出去：原来这里只吞词、不记录，
         // 「Add 10 copies of Chronos to your deck」于是永远落到默认的
         // ZoneRef.Hand —— 牌组里一张没加，手牌爆掉。
@@ -3264,6 +3330,24 @@ public sealed class ActionParser
             if (nx.IsAnyWord("your", "the"))
             {
                 cur.Advance(); cur.Advance();
+                if (cur.Current.IsAnyWord("opponent's", "opponent", "enemy"))
+                {
+                    toOpponent = true;
+                    cur.Advance();
+                    if (cur.Current.IsWord("hand")) explicitZone ??= ZoneRef.Hand;
+                    else if (cur.Current.IsWord("deck")) explicitZone ??= ZoneRef.Deck;
+                    else if (cur.Current.IsWord("field")) explicitZone ??= ZoneRef.Board;
+                }
+                if (!cur.IsAtEnd) cur.Advance();
+                continue;
+            }
+            if (nx.IsAnyWord("opponent's", "opponent", "enemy"))
+            {
+                toOpponent = true;
+                cur.Advance(); cur.Advance();
+                if (cur.Current.IsWord("hand")) explicitZone ??= ZoneRef.Hand;
+                else if (cur.Current.IsWord("deck")) explicitZone ??= ZoneRef.Deck;
+                else if (cur.Current.IsWord("field")) explicitZone ??= ZoneRef.Board;
                 if (!cur.IsAtEnd) cur.Advance();
                 continue;
             }

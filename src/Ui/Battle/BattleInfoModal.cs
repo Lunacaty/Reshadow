@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using Godot;
 using ShadowverseFan.KernelV3.Ast;
 using ShadowverseFan.Ui.Bridge;
@@ -23,6 +24,9 @@ public partial class BattleInfoModal : Control
     private ScrollContainer _scroll;
     private int _scrollBottomFrames;
     private VBoxContainer _body;
+    private const int LogPageSize = 36;
+    private static Font _logFont;
+    private readonly List<(int Start, int End, RichTextLabel View)> _logPages = new();
 
     public void Setup(BattleSessionController ctrl)
     {
@@ -88,6 +92,7 @@ public partial class BattleInfoModal : Control
                 _scroll.ScrollVertical = (int)Math.Ceiling(bar.MaxValue);
             _scrollBottomFrames--;
         }
+        if (_activeTab == 0 && _logPages.Count != 0) UpdateLogPages();
     }
 
     private void SwitchTab(int tabIndex)
@@ -111,6 +116,12 @@ public partial class BattleInfoModal : Control
             };
             SvWbTheme.StyleButton(btn, isPrimary: _activeTab == idx,
                                   customAccent: _activeTab == idx ? SvWbTheme.AccentGold : (Color?)null);
+            if (idx == 0 && SunCourt.FlowArt("06_log_book") is { } book)
+            {
+                btn.Icon = book;
+                btn.ExpandIcon = true;
+                btn.AddThemeConstantOverride("icon_max_width", 26);
+            }
             btn.Pressed += () => SwitchTab(idx);
             _tabRow.AddChild(btn);
         }
@@ -120,6 +131,7 @@ public partial class BattleInfoModal : Control
 
     private void RebuildBody()
     {
+        _logPages.Clear();
         foreach (var c in _body.GetChildren())
         {
             _body.RemoveChild(c);
@@ -131,7 +143,6 @@ public partial class BattleInfoModal : Control
         {
             case 0:
                 BuildLogTab();
-                // RichTextLabel(FitContent=true) 需等 2 帧完成排版计算后再贴底，确保默认看到最新状态
                 _scrollBottomFrames = 3;
                 break;
             case 1:
@@ -161,21 +172,75 @@ public partial class BattleInfoModal : Control
             _body.AddChild(EmptyHint("（暂无对局日志）"));
             return;
         }
-        foreach (var line in logs)
+        // 每段先用一行一条的估计高度占位。只给视口附近的段落做富文本排版，
+        // 滚动条仍代表完整对局，可以一步拖到开局。最新一段至少包含半页日志。
+        _logFont ??= new SystemFont { FontNames = ["Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "SimHei"] };
+        int firstLength = (logs.Count - 1) % LogPageSize + 1;
+        for (int start = 0; start < logs.Count; )
         {
-            bool isTurnHeader = line.StartsWith("\u2014\u2014");
-            var lbl = new RichTextLabel
+            int end = start == 0 ? firstLength : start + LogPageSize;
+            var page = new RichTextLabel
             {
-                BbcodeEnabled = true,
-                Text = isTurnHeader
-                    ? "[color=#FDE047][b]" + line + "[/b][/color]"
-                    : SvWbTheme.FormatRichCardText(line),
-                FitContent = true,
-                ScrollActive = false,
+                CustomMinimumSize = new Vector2(0, 24 * (end - start)),
+                ScrollActive = false, BbcodeEnabled = true, MouseFilter = MouseFilterEnum.Pass,
             };
-            lbl.AddThemeFontSizeOverride("normal_font_size", isTurnHeader ? 13 : 12);
-            _body.AddChild(lbl);
+            page.AddThemeFontOverride("normal_font", _logFont);
+            page.AddThemeFontSizeOverride("normal_font_size", 14);
+            page.AddThemeColorOverride("default_color", SvWbTheme.TextPrimary);
+            page.AddThemeConstantOverride("line_separation", 5);
+            _body.AddChild(page);
+            if (end == logs.Count) FillLogPage(start, end, page);
+            else _logPages.Add((start, end, page));
+            start = end;
         }
+    }
+
+    private void UpdateLogPages()
+    {
+        if (_scrollBottomFrames > 0 || !_scroll.IsVisibleInTree()) return;
+        float top = _scroll.ScrollVertical, bottom = top + _scroll.Size.Y;
+        for (int i = _logPages.Count - 1; i >= 0; i--)
+        {
+            var (start, end, page) = _logPages[i];
+            if (page.Position.Y > bottom + 100 || page.Position.Y + page.Size.Y < top - 100)
+                continue;
+            // 在视口上方补齐长行的折行高度时，保持正在阅读的行不动。
+            float height = page.Size.Y;
+            bool above = page.Position.Y + height <= top;
+            _logPages.RemoveAt(i);
+            FillLogPage(start, end, page);
+            if (above)
+            {
+                void Adjust()
+                {
+                    page.Resized -= Adjust;
+                    if (_activeTab == 0 && page.GetParent() == _body)
+                        _scroll.ScrollVertical += Mathf.RoundToInt(page.Size.Y - height);
+                }
+                page.Resized += Adjust;
+            }
+            break;
+        }
+    }
+
+    private void FillLogPage(int start, int end, RichTextLabel page)
+    {
+        var logs = _ctrl.State.BattleLogs;
+        end = Math.Min(end, logs.Count);
+        var text = new StringBuilder(LogPageSize * 64);
+        for (int i = start; i < end; i++)
+        {
+            var line = logs[i];
+            if (i > start) text.Append('\n');
+            bool header = line.StartsWith("——", StringComparison.Ordinal);
+            if (header) text.Append("[color=#FFDC85]");
+            text.Append(line.Replace("[", "[lb]"));
+            if (header) text.Append("[/color]");
+        }
+        page.Text = text.Replace("《", "[color=#A3E6CD]《").Replace("》", "》[/color]")
+                        .Replace("【", "[color=#F4B864]【").Replace("】", "】[/color]").ToString();
+        page.CustomMinimumSize = Vector2.Zero;
+        page.FitContent = true;
     }
 
     // ---------------- Tab 2：使用 ----------------

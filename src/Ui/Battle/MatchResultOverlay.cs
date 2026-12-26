@@ -52,7 +52,29 @@ public partial class MatchResultOverlay : Control
         };
         main.AddThemeFontSizeOverride("font_size", 52);
         main.AddThemeColorOverride("font_color", accent);
+        main.AddThemeColorOverride("font_outline_color", new Color("271510"));
+        main.AddThemeConstantOverride("outline_size", 5);
         v.AddChild(main);
+
+        // The artwork frames the title only; it does not add a layout row or intercept input.
+        if (SunCourt.FlowArt("05_result_laurel") is { } laurel)
+        {
+            var frame = new TextureRect
+            {
+                Texture = laurel,
+                ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
+                StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
+                MouseFilter = MouseFilterEnum.Ignore,
+                ShowBehindParent = true,
+                Modulate = isVictory ? Colors.White : new Color(0.80f, 0.54f, 0.48f, 0.72f),
+            };
+            main.AddChild(frame);
+            frame.SetAnchorsAndOffsetsPreset(LayoutPreset.Center);
+            frame.OffsetLeft = -188f;
+            frame.OffsetRight = 188f;
+            frame.OffsetTop = -119f;
+            frame.OffsetBottom = 69f;
+        }
 
         var sub = new Label
         {

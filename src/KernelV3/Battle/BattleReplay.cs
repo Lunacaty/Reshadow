@@ -62,6 +62,7 @@ public sealed class ReplayDeckSnapshot
     public string Name { get; set; } = "";
     public string PoolId { get; set; } = "";
     public string LeaderClan { get; set; } = "";
+    public string LeaderCharacterId { get; set; } = "";
     public List<string> ChosenExtraClans { get; set; } = new();
     public List<ReplayCardEntry> Cards { get; set; } = new();
 
@@ -71,6 +72,7 @@ public sealed class ReplayDeckSnapshot
         Name = d?.Name ?? "",
         PoolId = d?.PoolId ?? "",
         LeaderClan = d?.LeaderClan ?? "",
+        LeaderCharacterId = d?.LeaderCharacterId ?? "",
         ChosenExtraClans = d?.ChosenExtraClans?.ToList() ?? new List<string>(),
         Cards = d?.Cards?.Select(x => new ReplayCardEntry { CardId = x.cardId, Count = x.count }).ToList()
                 ?? new List<ReplayCardEntry>(),
@@ -82,6 +84,7 @@ public sealed class ReplayDeckSnapshot
         Name = Name,
         PoolId = !string.IsNullOrWhiteSpace(overridePoolId) ? overridePoolId : PoolId,
         LeaderClan = LeaderClan,
+        LeaderCharacterId = LeaderCharacterId ?? "",
         ChosenExtraClans = ChosenExtraClans?.ToList() ?? new List<string>(),
         Cards = Cards?.Select(x => (x.CardId, x.Count)).ToList() ?? new List<(int, int)>(),
     };

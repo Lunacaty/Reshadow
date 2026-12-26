@@ -79,6 +79,9 @@
     },
     {
       "name": "式神"
+    },
+    {
+      "name": "雪人"
     }
   ],
   "keywords": [
@@ -2522,6 +2525,74 @@
       "text": "card 90074320 \"天斧深渊\" (Spell, clan=超越者, cost=0, rarity=4, token):\n    traits: [侵蚀者, 猎境者]\n    on_play:\n        select self:board<Follower> Choose(1) where prop:BaseCost >= 5\n        spawn_copy 1 of $selected to Hand\n        modify_cost $created by -3",
       "rarity": 4,
       "name": "天斧深渊"
+    },
+    {
+      "card_id": 90001120,
+      "kind": 1,
+      "is_token": true,
+      "clan": "中立",
+      "traits": [
+        "雪人"
+      ],
+      "cost": 1,
+      "attack": 1,
+      "life": 1,
+      "source_format": "py_ast",
+      "text": "card 90001120 \"冰雪雪人\" (Follower, clan=中立, cost=1, atk=1, life=1, rarity=1, token):\n    traits: [雪人]",
+      "rarity": 1,
+      "name": "冰雪雪人"
+    },
+    {
+      "card_id": 90001130,
+      "kind": 1,
+      "is_token": true,
+      "clan": "中立",
+      "traits": [
+        "雪人"
+      ],
+      "cost": 1,
+      "attack": 1,
+      "life": 3,
+      "source_format": "py_ast",
+      "text": "card 90001130 \"雪人骑士\" (Follower, clan=中立, cost=1, atk=1, life=3, rarity=1, token):\n    traits: [雪人]\n    keywords: [ward]",
+      "keywords": [
+        "Ward"
+      ],
+      "rarity": 1,
+      "name": "雪人骑士"
+    },
+    {
+      "card_id": 90001140,
+      "kind": 1,
+      "is_token": true,
+      "clan": "中立",
+      "traits": [
+        "雪人"
+      ],
+      "cost": 2,
+      "attack": 2,
+      "life": 1,
+      "source_format": "py_ast",
+      "text": "card 90001140 \"雪人狂战士\" (Follower, clan=中立, cost=2, atk=2, life=1, rarity=1, token):\n    traits: [雪人]\n    keywords: [storm]",
+      "keywords": [
+        "Storm"
+      ],
+      "rarity": 1,
+      "name": "雪人狂战士"
+    },
+    {
+      "card_id": 90064220,
+      "kind": 2,
+      "is_token": true,
+      "clan": "主教",
+      "traits": [],
+      "cost": 5,
+      "attack": 0,
+      "life": 0,
+      "source_format": "py_ast",
+      "text": "card 90064220 \"耶拉的祈祷\" (Amulet, clan=主教, cost=5, rarity=4, token):\n    on_healed turn=Self on(self:leader):\n        buff self:board<Follower> All by +1/+1",
+      "rarity": 4,
+      "name": "耶拉的祈祷"
     }
   ],
   "named_decks": [

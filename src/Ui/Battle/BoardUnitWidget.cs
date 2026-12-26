@@ -70,6 +70,7 @@ public partial class BoardUnitWidget : Control
 
     private bool _selected;
     private bool _canAttack;
+    private bool _showAttackGlow;
 
     /// <summary>左键已按下但尚未松开。用于区分「轻点查看」与「拖拽攻击」。</summary>
     private bool _pointerDown;
@@ -116,10 +117,71 @@ public partial class BoardUnitWidget : Control
     private float _pulseTime;
     private bool _dragging;
 
-    public const float UnitW = 96f;
-    public const float UnitH = 124f;
-    private const float W = UnitW;
-    private const float H = UnitH;
+    // 适当缩小场上棋子比例，为放大后的动态主战者留出协调空间。
+    private const float W = 104f;
+    private const float H = 134f;
+    private const float DrawScale = 0.96f;
+    public const float UnitW = W * DrawScale;
+    public const float UnitH = H * DrawScale;
+
+    // Vertical, unscaled local-space envelope of all persistent/selection
+    // outlines. These match the draw geometry below: the expanding ready rim,
+    // evolve crowns, ward/keyword frame, and selected lower diamond. Excludes
+    // attack-hit particles (those intentionally cross the field).
+    // Conservative horizontal footprint of the same persistent shapes.
+    // Partial neighboring columns should not unnecessarily suppress a lift.
+    internal float OutlinePaddingX()
+    {
+        using var managedTrace = BattleFrameTrace.MeasureManaged("unit.outline");
+        float pad=5f;
+        if (_showAttackGlow && !_dimmed) pad=Mathf.Max(pad,14f);
+        if (_isCandidate) pad=Mathf.Max(pad,10f);
+        if (_isAttackLegal || _isAttackHovered) pad=Mathf.Max(pad,7f);
+        if (Entity != null && !HideEvolveVisual && (Entity.IsEvolved || Entity.IsSuperEvolved))
+            pad=Mathf.Max(pad,8f);
+        var schema=CurrentController?.Schema;
+        var st=CurrentController?.State;
+        bool canDirect=BoardKeywordReadGuard.CanReadDirect(st);
+        bool Has(string word) => Entity!=null && schema!=null &&
+            BoardKeywordReadGuard.Has(st,Entity,schema.Keyword(word),canDirect);
+        if (Has("immune_effects") || Has("immune_effects_except_stats") || Has("immune_damage")
+            || Has("immune_ability_damage") || Has("immune_combat_damage")) pad=Mathf.Max(pad,15f);
+        if (_triggerFlash>0f) pad=Mathf.Max(pad,40f+(1f-_triggerFlash)*42f+1.5f-W*.5f);
+        return (pad+1f)*DrawScale;
+    }
+
+    internal Vector2 OutlinePaddingY()
+    {
+        using var managedTrace = BattleFrameTrace.MeasureManaged("unit.outline");
+        float top = 4f, bottom = 4f;
+        var schema = CurrentController?.Schema;
+        var st = CurrentController?.State;
+        bool canDirect=BoardKeywordReadGuard.CanReadDirect(st);
+        bool Has(string word) => Entity != null && schema != null &&
+            BoardKeywordReadGuard.Has(st,Entity,schema.Keyword(word),canDirect);
+        if (Has("ward")) top = Mathf.Max(top, 9f);
+        if ((!HideBarrierVisual && (ForceBarrierVisual || Has("barrier"))) || Has("ambush") || Has("intimidate")
+            || Has("aura") || Has("immune_effects") || Has("immune_effects_except_stats")
+            || Has("immune_damage") || Has("immune_ability_damage") || Has("immune_combat_damage"))
+        { top = Mathf.Max(top, 7f); bottom = Mathf.Max(bottom, 7f); }
+        if (Entity != null && !HideEvolveVisual && (Entity.IsEvolved || Entity.IsSuperEvolved))
+        {
+            top = Mathf.Max(top, Entity.IsSuperEvolved ? 9f : 7f);
+            bottom = Mathf.Max(bottom, Entity.IsSuperEvolved ? 8f : 6f);
+        }
+        if (_showAttackGlow && !_dimmed) { top = Mathf.Max(top, 17f); bottom = Mathf.Max(bottom, 12f); }
+        if (_isCandidate) { top = Mathf.Max(top, 10f); bottom = Mathf.Max(bottom, 10f); }
+        if (_isAttackLegal) { top = Mathf.Max(top, 7f); bottom = Mathf.Max(bottom, 7f); }
+        if (_isAttackHovered && !_isAttackLegal && !string.IsNullOrEmpty(_attackDenyReason))
+            top = Mathf.Max(top, 23f);
+        if (_selected) bottom = Mathf.Max(bottom, 21f);
+        if (_triggerFlash > 0f)
+        {
+            float reach = 40f + (1f - _triggerFlash) * 42f + 1.5f - H * .5f;
+            top = Mathf.Max(top, reach); bottom = Mathf.Max(bottom, reach);
+        }
+        return new Vector2(top + 1f, bottom + 1f) * DrawScale;
+    }
 
     /// <summary>设置挂起选择的候选态。</summary>
     public void SetChoiceState(bool isCandidate, bool dimmed)
@@ -130,35 +192,25 @@ public partial class BoardUnitWidget : Control
         QueueRedraw();
     }
 
-    public void Setup(RuntimeEntity e, bool selected, bool canAttack, bool canAttackLeader = true)
+    public void Setup(RuntimeEntity e, bool selected, bool canAttack, bool canAttackLeader = true,
+                      bool rushOnly = false)
     {
         Entity = e ?? throw new ArgumentNullException(nameof(e));
         _selected = selected;
         _canAttack = canAttack;
-        _canAttackLeader = canAttackLeader;
+        _canAttackLeader = canAttack && canAttackLeader;
+        _showAttackGlow = canAttack || rushOnly;
         PivotOffset = new Vector2(UnitW * 0.5f, UnitH * 0.5f);
         Scale = selected ? new Vector2(1.045f, 1.045f) : Vector2.One;
         _badge = UnitAbilityBadgeResolver.Resolve(e.Def);
 
-        CustomMinimumSize = new Vector2(W, H);
-        Size = new Vector2(W, H);
+        CustomMinimumSize = new Vector2(UnitW, UnitH);
+        Size = new Vector2(UnitW, UnitH);
         MouseFilter = MouseFilterEnum.Stop;
         MouseDefaultCursorShape = CursorShape.PointingHand;
         QueueRedraw();
     }
 
-    /// <summary>
-    /// 把动画状态写进控件的**真实** Position / Scale / Modulate。
-    ///
-    /// 为什么不能用 DrawSetTransform 在 _Draw 里偏移：
-    ///   那样控件本身仍占着座位坐标，于是
-    ///     · 命中判定（GetGlobalRect）与视觉位置错位 —— 攻击点不中随从；
-    ///     · 动画结束后视觉「瞬移」回座位，但玩家以为是别的卡；
-    ///     · 与前后端分离冲突：UI 层出现了两个位置真相（绘制位置 / 控件位置）。
-    ///   改为直接移动控件：视觉、命中、布局三者永远一致。
-    ///
-    /// 由 BoardAnimDirector 每帧驱动（见 BattleScreenRoot._Process）。
-    /// </summary>
     /// <summary>当前动画变换（只读，供 _Draw 应用）。</summary>
     public UnitMotion Motion => _motion;
 
@@ -227,6 +279,12 @@ public partial class BoardUnitWidget : Control
     }
 
     private bool _hideBarrierVisual;
+    private bool _forceBarrierVisual;
+    internal bool ForceBarrierVisual
+    {
+        get=>_forceBarrierVisual;
+        set{if(_forceBarrierVisual!=value){_forceBarrierVisual=value;QueueRedraw();}}
+    }
 
     /// <summary>
     /// 接收动画状态。
@@ -267,13 +325,14 @@ public partial class BoardUnitWidget : Control
 
     public override void _Process(double delta)
     {
+        using var managedTrace = BattleFrameTrace.MeasureManaged("unit.process");
         // 有动画在跑就每帧重绘（变换在 _Draw 里应用）。
         if (Entity != null && _director != null && _director.IsAnimating(Entity.EntityId))
             QueueRedraw();
 
         // 候选圈、可攻击柔光晕、选中底部菱标、进化/超进化华丽流光框需要平滑呼吸，每帧重绘。
         bool hasEvoFx = Entity != null && !HideEvolveVisual && (Entity.IsEvolved || Entity.IsSuperEvolved);
-        if (_isCandidate || _canAttack || _selected || hasEvoFx)
+        if (_isCandidate || _showAttackGlow || _selected || hasEvoFx)
         {
             _pulseTime += (float)delta;
             QueueRedraw();
@@ -290,6 +349,7 @@ public partial class BoardUnitWidget : Control
 
     public override void _Draw()
     {
+        using var managedTrace = BattleFrameTrace.MeasureManaged("unit.draw");
         if (_suppressDraw) return;
         if (Entity?.Def == null) return;
 
@@ -304,47 +364,35 @@ public partial class BoardUnitWidget : Control
 
         var def = Entity.Def;
 
-        // ---- 应用动画变换（只影响绘制，不动控件本体）----
-        //
-        // 用 DrawSetTransform：控件仍待在容器里，布局、命中框、
-        // 父级遍历都不受影响；视觉上棋子会偏移/缩放/半透明。
-        // 早先试过改 Position 并摘出容器，结果控件永远收不回来
-        // —— 玩家看到「打出后随从直接消失」。
+        // 棋子、选中底座、关键词和触发光使用同一个局部坐标系。
         var mo = _motion;
-        bool moved = !mo.IsIdle;
+        float squeeze = Mathf.Abs(Mathf.Cos(Mathf.Pi * mo.FlipX));
+        var motionScale = new Vector2(mo.Scale * squeeze, mo.Scale);
+        var origin = mo.Offset + mo.LayoutOffset + PivotOffset * (Vector2.One - motionScale);
+        var scale = motionScale * DrawScale;
+        DrawSetTransform(origin, 0, scale);
+        Modulate = new Color(1, 1, 1, Mathf.Clamp(mo.Alpha, 0, 1));
 
-        if (moved)
-        {
-            float squeeze = Mathf.Abs(Mathf.Cos(Mathf.Pi * mo.FlipX));
-
-            // DrawSetTransform 会改变后续绘制的坐标系**原点**。
-            // 为了让下面所有绝对坐标（0..W / 0..H）照旧可用，
-            // 变换必须以控件的左上角为原点、把偏移折算进 origin：
-            //   origin = 控件原点 + 偏移 + (1-s)*中心  ← 让缩放绕中心发生
-            float sxScale = mo.Scale * squeeze;
-            var pivotShift = new Vector2(
-                W * 0.5f * (1f - sxScale),
-                H * 0.5f * (1f - mo.Scale));
-
-            // 总位移 = 一次性演出（攻击/受击）+ 布局重排残留。
-            // 两个通道分开存，攻击动画不会把布板位移冲掉。
-            DrawSetTransform(mo.Offset + mo.LayoutOffset + pivotShift, 0f, new Vector2(sxScale, mo.Scale));
-
-            Modulate = new Color(1, 1, 1, Mathf.Clamp(mo.Alpha, 0f, 1f));
-        }
-        else
-        {
-            DrawSetTransform(Vector2.Zero, 0f, Vector2.One);
-            Modulate = Colors.White;
-        }
         var font = ThemeDB.FallbackFont;
         Color clanCol = SvWbTheme.ClanColor(def.Clan.IsValid ? def.Clan.Name : null);
 
         bool isAmulet = def.Kind is CardKind.Amulet or CardKind.Crest;
 
+        if (_showAttackGlow && !_dimmed) DrawAttackWaves();
         DrawCardFrame(clanCol, def);
 
         DrawArtwork(clanCol, def, isAmulet);
+        Color rim = RarityRim(def);
+        float middle = W * .5f;
+        foreach (int side in new[] { -1, 1 })
+        {
+            var p = new Vector2(middle, 7);
+            DrawPolyline([p + new Vector2(side * 6, 0), p + new Vector2(side * 24, 4),
+                p + new Vector2(side * 34, 17)], rim.Lightened(.45f), 1.4f, true);
+            SunCourt.Gem(this, p + new Vector2(side * 24, 4), 3, 4, rim);
+        }
+        SunCourt.Gem(this, new(middle, 6), 10, 7, rim);
+        SunCourt.Gem(this, new(middle, 6), 5, 5, clanCol.Darkened(.28f));
 
         if (def.Kind == CardKind.Follower)
         {
@@ -494,22 +542,6 @@ public partial class BoardUnitWidget : Control
 
         float glowPulse = 0.72f + 0.28f * Mathf.Sin(_pulseTime * 4.2f);
 
-        // 1) 可攻击多层圆角柔光呼吸外晕（翡翠绿=可打脸，琥珀金=仅突进撞随从）
-        if (_canAttack)
-        {
-            Color glowMain = _canAttackLeader
-                ? new Color(0.18f, 0.88f, 0.58f)   // 翡翠绿
-                : new Color(0.98f, 0.64f, 0.14f);  // 琥珀金
-            Color glowCore = _canAttackLeader
-                ? new Color(0.70f, 1.00f, 0.86f)
-                : new Color(1.00f, 0.92f, 0.60f);
-
-            // 三层由宽到窄的圆角柔光外晕
-            DrawRoundedGlow(new Rect2(-6f, -6f, W + 12f, H + 12f), 14f, glowMain with { A = 0.16f * glowPulse }, 6.0f);
-            DrawRoundedGlow(new Rect2(-3.5f, -3.5f, W + 7f, H + 7f), 12f, glowMain with { A = 0.36f * glowPulse }, 3.2f);
-            DrawRoundedGlow(new Rect2(-1.8f, -1.8f, W + 3.6f, H + 3.6f), 10f, glowCore with { A = 0.90f * glowPulse }, 1.6f);
-        }
-
         // 2) 选中态：移除旧青色光框，改为「微放大抬升 + 底部金色聚光底座 + 底部呼吸金菱向上箭头」
         if (_selected)
         {
@@ -517,10 +549,10 @@ public partial class BoardUnitWidget : Control
             float bob = Mathf.Sin(_pulseTime * 5.2f) * 2.4f;
 
             // 底部双层金色聚光底座（扁椭圆）
-            DrawSetTransform(new Vector2(cx, H + 3f), 0f, new Vector2(1.0f, 0.30f));
+            DrawSetTransform(origin + new Vector2(cx, H + 3f) * scale, 0, scale * new Vector2(1, .30f));
             DrawCircle(Vector2.Zero, 34f, new Color(1.0f, 0.84f, 0.28f, 0.22f * glowPulse));
             DrawCircle(Vector2.Zero, 20f, new Color(1.0f, 0.94f, 0.62f, 0.42f * glowPulse));
-            DrawSetTransform(Vector2.Zero, 0f, Vector2.One);
+            DrawSetTransform(origin, 0, scale);
 
             // 底部正中向上指的金色菱形小箭头（带深色轮廓 + 白金高光核）
             float ay = H + 10f + bob;
@@ -544,11 +576,6 @@ public partial class BoardUnitWidget : Control
             DrawPolyline(outlinePts, new Color(0.18f, 0.08f, 0.02f, 0.90f), 1.5f, antialiased: true);
         }
 
-        // ---- 关键词与光环贴图 ----
-        //
-        // 全部走 KeywordSvgAtlas 的 SVG 光栅化贴图：外框装甲铺满棋子，
-        // 角落徽章贴在攻击力附近。之前这里一条关键词都不画，
-        // 守护/屏障/潜行在战场上完全不可见。
         DrawKeywordVisuals();
         // 时机能力触发光效：一圈扩散的光环
         if (_triggerFlash > 0f)
@@ -587,9 +614,70 @@ public partial class BoardUnitWidget : Control
         DrawPolyline(pts, col, width, antialiased: true);
     }
 
+    // 两道水波沿拱顶向外衰减。用全局时间保持同一排同步，重建控件也不重置相位。
+    private static readonly Vector2[] ReadyRim =
+    [
+        new(0, H - 4), new(0, 35), new(W * .21f, 5), new(W * .5f, 0),
+        new(W * .79f, 5), new(W, 35), new(W, H - 4), new(0, H - 4)
+    ];
+    private readonly Vector2[] _crestWave = new Vector2[ReadyRim.Length];
+
+    private void DrawAttackWaves()
+    {
+        var hue = _canAttackLeader ? new Color("00F794") : new Color("FFB600");
+        var edge = _canAttackLeader ? new Color("B9FFE0") : new Color("FFF593");
+        float phase = (Time.GetTicksMsec() % 1800) / 1800f;
+        var center = new Vector2(W * .5f, H * .5f);
+        DrawPolyline(ReadyRim, new Color(hue, .36f), 14, true);
+        DrawPolyline(ReadyRim, hue, 8, true);
+        DrawPolyline(ReadyRim, edge, 4, true);
+        for (int n = 0; n < 2; n++)
+        {
+            float t = (phase + n * .5f) % 1;
+            float size = 1 + (.055f + .148f * t);
+            for (int k = 0; k < ReadyRim.Length; k++)
+                _crestWave[k] = center + (ReadyRim[k] - center) * size;
+            float alpha = Mathf.Sin(t * Mathf.Pi) * (1 - .55f * t);
+            DrawPolyline(_crestWave, new Color(hue, .50f * alpha), 6 - 3 * t, true);
+            DrawPolyline(_crestWave, new Color(edge, alpha), 2.5f - t, true);
+        }
+    }
+
+    // 珐琅盾徽与两条向上收拢的护翼，保留立绘、攻防数字和其他关键词的位置。
+    private void DrawWard()
+    {
+        Vector2 c = new(W * .5f, 5);
+        var pearl = new Color("FFF5D9");
+        var metal = new Color("CA8841");
+        for (int side = -1; side <= 1; side += 2)
+        {
+            Vector2[] wing = [c + new Vector2(10 * side, -2), c + new Vector2(31 * side, 1),
+                c + new Vector2(49 * side, 27), c + new Vector2(50 * side, 66),
+                c + new Vector2(45 * side, 44), c + new Vector2(43 * side, 29),
+                c + new Vector2(27 * side, 8), c + new Vector2(9 * side, 5)];
+            DrawPolygon(wing, [metal, pearl, metal, pearl, SunCourt.Gold, pearl, pearl, metal]);
+            DrawPolyline([..wing, wing[0]], SunCourt.Bronze, 1.3f, true);
+            DrawPolyline([wing[0],wing[1],wing[2],wing[3]], pearl, 1.65f, true);
+        }
+        if (SunCourt.FlowArt("01_ward_shield") is {} badge)
+        {
+            DrawTextureRect(badge, new Rect2(c.X - 11, c.Y - 12, 22, 26), false);
+            return;
+        }
+        Vector2[] shield = [c + new Vector2(0,-12),c + new Vector2(13,-8),c + new Vector2(11,5),
+            c + new Vector2(0,16),c + new Vector2(-11,5),c + new Vector2(-13,-8)];
+        DrawPolyline([..shield, shield[0]], SunCourt.Ink, 4, true);
+        DrawPolygon(shield, [pearl, new Color("FFFDEB"), new Color("E8B65F"), metal, pearl, pearl]);
+        DrawPolyline([..shield, shield[0]], SunCourt.Gold, 2, true);
+        DrawPolyline([c + new Vector2(-7,-2), c + new Vector2(0,6), c + new Vector2(7,-2)],
+            SunCourt.Bronze, 3, true);
+        SunCourt.Gem(this, c + Vector2.Up * 3, 3.5f, 4, SunCourt.Wine);
+    }
+
     /// <summary>绘制关键词外框与角落徽章。</summary>
     private void DrawKeywordVisuals()
     {
+        using var managedTrace = BattleFrameTrace.MeasureManaged("unit.keywords");
         var e = Entity;
         if (e == null) return;
         var schema = CurrentController?.Schema;
@@ -598,9 +686,9 @@ public partial class BoardUnitWidget : Control
         // 必须走 HasEffectiveKeyword：由场上常驻光环赋予的
         // 【守护】【屏障】【潜行】【不受能力影响】也要能画出外框。
         var stKw = CurrentController?.State;
+        bool canDirect=BoardKeywordReadGuard.CanReadDirect(stKw);
         bool Has(string kw)
-            => stKw != null ? stKw.HasEffectiveKeyword(e, schema.Keyword(kw))
-                            : e.Keywords.Contains(schema.Keyword(kw));
+            => BoardKeywordReadGuard.Has(stKw,e,schema.Keyword(kw),canDirect);
 
         // 外框装甲：铺在棋子外围，稍微超出边界制造「装甲包边」的观感
         void Frame(string key)
@@ -610,8 +698,7 @@ public partial class BoardUnitWidget : Control
                 DrawTextureRect(tex, new Rect2(-4, -6, W + 8, H + 12), false);
         }
 
-        if (Has("ward")) Frame("frame_ward");
-        if (!HideBarrierVisual && Has("barrier")) Frame("frame_barrier");
+        if (!HideBarrierVisual && (ForceBarrierVisual || Has("barrier"))) Frame("frame_barrier");
         if (Has("ambush")) Frame("frame_ambush");
         if (Has("intimidate")) Frame("frame_intimidate");
         if (Has("aura")) Frame("frame_aura");
@@ -625,13 +712,16 @@ public partial class BoardUnitWidget : Control
                 DrawTextureRect(ring, new Rect2(W * 0.5f - 66, H * 0.5f - 66, 132, 132), false);
         }
 
+        if (Has("ward")) DrawWard();
+
         // 关键词徽章（毁灭 / 虹吸 / 免进化点 / 多次攻击）已统一移到
         // DrawAbilityBadge 的底部正中轮播里 —— 画在左下角会挡住攻击力数字。
 
         // 减伤 / 上限光环：生命值正上方一枚琥珀符文小盾
         var st = CurrentController?.State;
-        if (st != null)
+        if (st != null && (!canDirect || !ReferenceEquals(st,stKw)))
         {
+            BattleFrameTrace.Mark("unit.damageAuraEngine");
             var mods = new System.Collections.Generic.List<ShadowverseFan.KernelV3.Ast.DamageModifierNode>();
             foreach (var pair in st.QueryDamageModifiers(e)) mods.Add(pair.Node);
             if (mods.Count > 0)
@@ -681,6 +771,7 @@ public partial class BoardUnitWidget : Control
     /// </summary>
     private void DrawCardFrame(Color clanCol, CardDef def)
     {
+        using var managedTrace = BattleFrameTrace.MeasureManaged("unit.cardFrame");
         // 1) 外描边：比主框外扩 2px 的深色边 —— 让框从战场底色里分离出来。
         Vector2[] outer =
         {
@@ -692,7 +783,8 @@ public partial class BoardUnitWidget : Control
             new(W - 1f, H - 4f),
             new(1f, H - 4f),
         };
-        DrawColoredPolygon(outer, new Color("0B0F1A"));
+        DrawPolyline([..outer, outer[0]], new Color("30160866"), 6, true);
+        DrawColoredPolygon(outer, SunCourt.Ink);
 
         // 2) 主框：稀有度色（与手牌稀有度配色一致）。
         // 桌面上卡很小，只染最外一圈 —— 整块铺满稀有度色会让场面花掉。
@@ -706,7 +798,11 @@ public partial class BoardUnitWidget : Control
             new(W - 3f, H - 6f),
             new(3f, H - 6f),
         };
-        DrawColoredPolygon(frame, RarityRim(def));
+        var rim = RarityRim(def);
+        var shine = rim.Lightened(.65f);
+        var low = rim.Darkened(.36f);
+        DrawPolygon(frame, [low, shine, rim, shine, low, rim, rim]);
+        DrawPolyline([..frame, frame[0]], rim, 1.7f, true);
 
         // 3) 内描边：比内框外扩 2px 的深色边 —— 让立绘不直接压在主框上。
         Vector2[] bevel =
@@ -719,7 +815,7 @@ public partial class BoardUnitWidget : Control
             new(W - 4f, H - 7f),
             new(4f, H - 7f),
         };
-        DrawColoredPolygon(bevel, new Color("0B0F1A"));
+        DrawColoredPolygon(bevel, SunCourt.Ink);
 
         // 4) 内底：深色，托住立绘。
         Vector2[] inner =
@@ -766,7 +862,18 @@ public partial class BoardUnitWidget : Control
     /// 场上 10 个棋子就是 620 次绘制指令，动画期间每帧重跑。
     /// 裁一次缓存起来，之后每帧只需 1 次 DrawTextureRect。
     /// </summary>
-    private static readonly Dictionary<(int, bool, bool), Texture2D> _clippedCache = new();
+    private sealed class ClippedArtEntry
+    {
+        // Identity gate only: never keep old full-resolution base textures
+        // alive across art pool/variant invalidation through this cache.
+        private readonly WeakReference<Texture2D> _source;
+        internal readonly Texture2D Clip;
+        internal ClippedArtEntry(Texture2D source,Texture2D clip)
+        {_source=new WeakReference<Texture2D>(source);Clip=clip;}
+        internal bool Matches(Texture2D actual)
+            =>_source.TryGetTarget(out var source)&&ReferenceEquals(source,actual);
+    }
+    private static readonly Dictionary<(int, bool, bool), ClippedArtEntry> _clippedCache = new();
 
     /// <summary>
     /// 玩家切换了某卡的立绘版本（原画⇄异画）时调用：
@@ -800,24 +907,104 @@ public partial class BoardUnitWidget : Control
         return c00.Lerp(c10, fx).Lerp(c01.Lerp(c11, fx), fy);
     }
 
-    private static Texture2D GetClippedArt(int cardId, bool isAmulet, bool evolved = false)
+    private static readonly bool UseLegacyBoardRaster=Array.Exists(OS.GetCmdlineUserArgs(),a=>a=="--legacy-board-art-raster");
+    // Geometry version covers shared follower/amulet InnerOutline, crop,
+    // SS3 and mip contract. Any future silhouette change must bump it.
+    internal const int BoardClipGeometryVersion=1;
+    internal const int BoardClipPixelWidth=276,BoardClipPixelHeight=357;
+    internal const int BoardClipMipBytes=524880;
+    private static bool _workerBoardCodecReady;
+    internal static void PrepareBoardArtRaster()
+    {
+        bool ready=!UseLegacyBoardRaster&&BoardArtRasterizer.PrepareCodec();
+        System.Threading.Volatile.Write(ref _workerBoardCodecReady,ready);
+    }
+
+    // The main thread calibrated the installed native pixel codec before
+    // starting the worker. Input is its independently owned decoded image;
+    // only Image and numerical helpers, never a Texture or scene object.
+    internal static Image BuildBoardClipFromDecoded(Image decoded)
+    {
+        if(!System.Threading.Volatile.Read(ref _workerBoardCodecReady)||decoded==null||
+            decoded.IsEmpty()||decoded.GetFormat()!=Image.Format.Rgba8)return null;
+        Image output=null;
+        try
+        {
+            var poly=InnerOutline(false); // both shapes currently identical
+            var art=OutlineBounds(poly);
+            var src=FitSourceRect(new Vector2(decoded.GetWidth(),decoded.GetHeight()),art.Size);
+            if(!BoardArtRasterizer.TryRasterize(decoded,art,src,poly,SpanAt,out output))return null;
+            output.GenerateMipmaps();
+            if(output.GetWidth()==BoardClipPixelWidth&&output.GetHeight()==BoardClipPixelHeight&&
+                output.GetFormat()==Image.Format.Rgba8&&output.HasMipmaps()&&
+                output.GetDataSize()==BoardClipMipBytes)
+            {
+                var result=output;output=null;return result;
+            }
+        }
+        catch { }
+        finally { output?.Dispose(); }
+        return null;
+    }
+
+    internal static bool CanUsePreparedBoardClip()
+        =>!UseLegacyBoardRaster&&System.Threading.Volatile.Read(ref _workerBoardCodecReady)&&
+          BoardArtRasterizer.PrepareCodec();
+    internal static BoardArtRasterizer.RasterComparison? CompareArtRasterForShot(int cardId,bool isAmulet,bool evolved)
+    {
+        var tex=evolved?(CardArtLoader.LoadEvolved(cardId)??CardArtLoader.Load(cardId)):CardArtLoader.Load(cardId);
+        if(tex==null)return null;
+        using var original=tex.GetImage();
+        if(original==null||original.IsEmpty())return null;
+        using var img=original.Duplicate() as Image;
+        if(img==null)return null;
+        if(img.IsCompressed())img.Decompress();img.Convert(Image.Format.Rgba8);
+        var poly=InnerOutline(isAmulet);var art=OutlineBounds(poly);
+        return BoardArtRasterizer.CompareWithLegacy(img,art,FitSourceRect(tex.GetSize(),art.Size),poly,SpanAt);
+    }
+
+    private static Texture2D GetClippedArt(int cardId, bool isAmulet, bool evolved,Texture2D tex)
     {
         var key = (cardId, isAmulet, evolved);
-        if (_clippedCache.TryGetValue(key, out var hit)) return hit;
+        if(_clippedCache.TryGetValue(key,out var hit)&&hit.Matches(tex))return hit.Clip;
+        using var clipTrace=BattleFrameTrace.Measure("art.boardClipCold");
+        if(tex==null)return null;
+
+        if(CanUsePreparedBoardClip())
+        {
+            using var prepared=CardArtLoader.TryTakePreparedBoardClip(cardId,tex,isAmulet);
+            if(prepared!=null)
+            {
+                try
+                {
+                    Texture2D clip;
+                    using(BattleFrameTrace.Measure("art.boardPreparedUpload"))clip=ImageTexture.CreateFromImage(prepared);
+                    if(clip!=null)
+                    {
+                        _clippedCache[key]=new ClippedArtEntry(tex,clip);
+                        CardArtLoader.RecordPreparedBoardClipUpload();
+                        return clip;
+                    }
+                }
+                catch { /* exact original cold fallback follows */ }
+            }
+        }
 
         // 进化后优先用进化立绘；没有 _e 图时回落进化前，缓存键不同互不污染。
-        var tex = evolved
-            ? ShadowverseFan.Ui.CardArtLoader.LoadEvolved(cardId)
-              ?? ShadowverseFan.Ui.CardArtLoader.Load(cardId)
-            : ShadowverseFan.Ui.CardArtLoader.Load(cardId);
-        if (tex == null) { _clippedCache[key] = null; return null; }
+        // Source is the identical actual texture already resolved by DrawArtwork.
 
-        var img = tex.GetImage();
-        if (img == null || img.IsEmpty()) { _clippedCache[key] = null; return null; }
-        img = img.Duplicate() as Image;
-        if (img == null) { _clippedCache[key] = null; return null; }
-        if (img.IsCompressed()) img.Decompress();
-        img.Convert(Image.Format.Rgba8);
+        Image readback;
+        using(BattleFrameTrace.Measure("art.boardGpuReadback"))readback=tex.GetImage();
+        using var original=readback;
+        if (original == null || original.IsEmpty()) { _clippedCache[key] = new ClippedArtEntry(tex,null); return null; }
+        Image converted;
+        using(BattleFrameTrace.Measure("art.boardCopyConvert"))
+        {
+            converted=original.Duplicate() as Image;
+            if(converted!=null){if(converted.IsCompressed())converted.Decompress();converted.Convert(Image.Format.Rgba8);}
+        }
+        using var img=converted;
+        if (img == null) { _clippedCache[key] = new ClippedArtEntry(tex,null); return null; }
 
         var art = OutlineBounds(InnerOutline(isAmulet));
         var poly = InnerOutline(isAmulet);
@@ -833,8 +1020,13 @@ public partial class BoardUnitWidget : Control
         int logicalH = Mathf.Max(1, Mathf.RoundToInt(art.Size.Y));
         int dstW = logicalW * SS;
         int dstH = logicalH * SS;
-        var outImg = Image.CreateEmpty(dstW, dstH, false, Image.Format.Rgba8);
-
+        Image outImg=null;
+        if(!UseLegacyBoardRaster && BoardArtRasterizer.TryRasterize(img,art,src,poly,SpanAt,out outImg))
+            BattleFrameTrace.Mark("art.boardRasterFast");
+        else
+        {
+        outImg=Image.CreateEmpty(dstW,dstH,false,Image.Format.Rgba8);
+        using var slowPath=BattleFrameTrace.Measure("art.boardRasterLegacy");
         for (int y = 0; y < dstH; y++)
         {
             // 逻辑坐标：把超采样行号折回控件坐标，多边形跨度仍按逻辑像素算。
@@ -861,10 +1053,15 @@ public partial class BoardUnitWidget : Control
         }
 
         // 超采样图同样要带 Mipmaps：绘制时缩回 1/3 尺寸，由硬件平滑降采样。
-        try { outImg.GenerateMipmaps(); } catch { }
-        var outTex = ImageTexture.CreateFromImage(outImg);
-        _clippedCache[key] = outTex;
-        return outTex;
+        }
+        using(outImg)
+        {
+            using(BattleFrameTrace.Measure("art.boardMipmaps")){try{outImg.GenerateMipmaps();}catch{}}
+            Texture2D outTex;
+            using(BattleFrameTrace.Measure("art.boardTexture"))outTex=ImageTexture.CreateFromImage(outImg);
+            _clippedCache[key]=new ClippedArtEntry(tex,outTex);
+            return outTex;
+        }
     }
 
     private void DrawArtClippedToOutline(Texture2D tex, Rect2 dst, Rect2 src, bool isAmulet)
@@ -1034,6 +1231,7 @@ public partial class BoardUnitWidget : Control
 
     private void DrawArtwork(Color clanCol, CardDef def, bool isAmulet)
     {
+        using var managedTrace = BattleFrameTrace.MeasureManaged("unit.artwork");
         // 立绘区域必须是**内框的外接矩形**，不能手写常量。
         // 之前写死 Rect2(8,14,W-16,H-30)，而内框顶点在 y=7 ——
         // 拱顶那 7px 根本没画立绘，露出底色，看起来就是「上方有黑色缺口」。
@@ -1076,7 +1274,7 @@ public partial class BoardUnitWidget : Control
             //
             // 行高 2px 足够 —— 棋子只有 96 宽，再细肉眼也看不出阶梯。
             // 预裁切缓存：命中时每帧只剩 1 次 DrawTextureRect。
-            var clipped = GetClippedArt(def.CardId, isAmulet, wantEvolved);
+            var clipped = GetClippedArt(def.CardId, isAmulet, wantEvolved,tex);
             if (clipped != null)
             {
                 DrawTextureRect(clipped, art, false);
@@ -1158,43 +1356,12 @@ public partial class BoardUnitWidget : Control
 
     private void DrawSwordBadge(Vector2 c, int atk, Font font, Color numCol)
     {
-        Vector2[] poly =
-        {
-            new(c.X, c.Y - 15f), new(c.X + 10f, c.Y - 2f), new(c.X + 5f, c.Y + 3f),
-            new(c.X + 8f, c.Y + 8f), new(c.X + 3f, c.Y + 13f),
-            new(c.X - 3f, c.Y + 13f), new(c.X - 8f, c.Y + 8f),
-            new(c.X - 5f, c.Y + 3f), new(c.X - 10f, c.Y - 2f),
-        };
-        DrawColoredPolygon(poly, new Color("D97706"));
-        var inner = new Vector2[poly.Length];
-        for (int i = 0; i < poly.Length; i++)
-            inner[i] = c + (poly[i] - c) * 0.80f;
-        DrawColoredPolygon(inner, new Color("1D4ED8"));
-
-        string t = atk.ToString();
-        var sz = font.GetStringSize(t, HorizontalAlignment.Left, -1, 15);
-        DrawString(font, new Vector2(c.X - sz.X * 0.5f, c.Y + 6f), t,
-                   HorizontalAlignment.Left, -1, 15, numCol);
+        SunCourt.StatBadge(this, c, true, atk, font, numCol);
     }
 
     private void DrawShieldBadge(Vector2 c, int life, Font font, Color numCol)
     {
-        Vector2[] poly =
-        {
-            new(c.X, c.Y - 15f), new(c.X + 11f, c.Y - 10f), new(c.X + 10f, c.Y + 2f),
-            new(c.X + 6f, c.Y + 10f), new(c.X, c.Y + 15f), new(c.X - 6f, c.Y + 10f),
-            new(c.X - 10f, c.Y + 2f), new(c.X - 11f, c.Y - 10f),
-        };
-        DrawColoredPolygon(poly, new Color("D97706"));
-        var inner = new Vector2[poly.Length];
-        for (int i = 0; i < poly.Length; i++)
-            inner[i] = c + (poly[i] - c) * 0.80f;
-        DrawColoredPolygon(inner, new Color("991B1B"));
-
-        string t = life.ToString();
-        var sz = font.GetStringSize(t, HorizontalAlignment.Left, -1, 15);
-        DrawString(font, new Vector2(c.X - sz.X * 0.5f, c.Y + 6f), t,
-                   HorizontalAlignment.Left, -1, 15, numCol);
+        SunCourt.StatBadge(this, c, false, life, font, numCol);
     }
 
     /// <summary>徽章轮换计时（秒）。</summary>
@@ -1208,6 +1375,7 @@ public partial class BoardUnitWidget : Control
     /// </summary>
     private List<(string Kind, int Param)> CollectBottomCenterBadges()
     {
+        using var managedTrace = BattleFrameTrace.MeasureManaged("unit.badges");
         var list = new List<(string Kind, int Param)>();
         var e = Entity;
         if (e == null || e.IsSilenced) return list;
@@ -1221,10 +1389,11 @@ public partial class BoardUnitWidget : Control
         var st = CurrentController?.State;
         if (schema == null) return list;
 
+        bool canDirect=BoardKeywordReadGuard.CanReadDirect(st);
         bool Has(string kw)
         {
             var key = schema.Keyword(kw);
-            return st != null ? st.HasEffectiveKeyword(e, key) : e.Keywords.Contains(key);
+            return BoardKeywordReadGuard.Has(st,e,key,canDirect);
         }
 
         if (Has("bane")) list.Add(("badge_bane", 0));

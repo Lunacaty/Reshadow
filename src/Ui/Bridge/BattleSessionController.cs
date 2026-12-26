@@ -7,6 +7,7 @@ using ShadowverseFan.KernelV3.Battle;
 using ShadowverseFan.KernelV3.Core;
 using ShadowverseFan.KernelV3.Packs;
 using ShadowverseFan.KernelV3.Vm;
+using BattleFrameTrace = ShadowverseFan.Ui.Battle.BattleFrameTrace;
 
 namespace ShadowverseFan.Ui.Bridge;
 
@@ -46,6 +47,8 @@ public sealed class BattleSessionController
     private CardPoolRuntime _pool;
     private ConstructedDeck _deck0;
     private ConstructedDeck _deck1;
+    private string _leaderOverride0;
+    private string _leaderOverride1;
     private int _firstPlayer;
     private ITacticalAgent _omegaAgent;
     private PublicHandTracker _aiHandTracker;
@@ -57,7 +60,7 @@ public sealed class BattleSessionController
     public BattleSessionController(GameSessionStore store, ConstructedDeck myDeck,
                                    ConstructedDeck foeDeck, int seed = 0,
                                    bool startInMulligan = false, int firstPlayer = 0,
-                                   OpponentAiMode aiMode = OpponentAiMode.OmegaFast)
+                                   OpponentAiMode aiMode = OpponentAiMode.V10PureNeural)
     {
         Store = store ?? throw new ArgumentNullException(nameof(store));
         Store.Initialize();
@@ -89,7 +92,7 @@ public sealed class BattleSessionController
         _deck1 = effectiveFoeDeck;
         Runner.StartWithConstructedDecks(pool, firstPlayer, myDeck, effectiveFoeDeck);
 
-        _omegaAgent = OmegaBattleAiProvider.TryCreateAgent(pool, effectiveFoeDeck, aiMode, out string label);
+        _omegaAgent = OmegaBattleAiProvider.TryCreateAgent(pool, effectiveFoeDeck, aiMode, out string label, myDeck: myDeck, runner: Runner);
         ActiveAiLabel = label;
         if (_omegaAgent != null)
         {
@@ -105,7 +108,7 @@ public sealed class BattleSessionController
 
     /// <summary>回放模式构造：以确定性回放器加载 .replay.json，默认开启上帝视角，可随时接管。</summary>
     public BattleSessionController(GameSessionStore store, BattleReplayFile replay,
-                                   OpponentAiMode takeoverAiMode = OpponentAiMode.OmegaSearch)
+                                   OpponentAiMode takeoverAiMode = OpponentAiMode.V10PureNeural)
     {
         Store = store ?? throw new ArgumentNullException(nameof(store));
         Store.Initialize();
@@ -192,7 +195,7 @@ public sealed class BattleSessionController
     /// 在回放任意停顿点无缝接管对局！
     /// humanPlayerId = 0（接管玩家0）或 1（接管玩家1），对手由 Omega V5 AI 接手。
     /// </summary>
-    public void TakeOverFromReplay(int humanPlayerId, OpponentAiMode aiMode = OpponentAiMode.OmegaSearch)
+    public void TakeOverFromReplay(int humanPlayerId, OpponentAiMode aiMode = OpponentAiMode.V10PureNeural)
     {
         if (!IsReplayMode || ReplayPlayer == null) return;
         humanPlayerId = humanPlayerId == 1 ? 1 : 0;
@@ -207,7 +210,7 @@ public sealed class BattleSessionController
         RequestedAiMode = aiMode;
 
         var foeDeck = humanPlayerId == 0 ? _deck1 : _deck0;
-        _omegaAgent = OmegaBattleAiProvider.TryCreateAgent(_pool, foeDeck, aiMode, out string label);
+        _omegaAgent = OmegaBattleAiProvider.TryCreateAgent(_pool, foeDeck, aiMode, out string label, myDeck: humanPlayerId == 0 ? _deck0 : _deck1, runner: Runner);
         ActiveAiLabel = "已接管 · " + label;
         if (_omegaAgent != null)
         {
@@ -225,11 +228,11 @@ public sealed class BattleSessionController
     {
         var ctrl = new BattleSessionController(
             store, deck0, deck1, seed: 0,
-            startInMulligan: true, firstPlayer: firstPlayer, aiMode: OpponentAiMode.OmegaFast);
+            startInMulligan: true, firstPlayer: firstPlayer, aiMode: OpponentAiMode.BuiltInLegacy);
         ctrl.IsDirectorMode = true;
         ctrl.IsPvpMatch = true;
         ctrl.GodView = true;
-        ctrl.MyPlayerId = firstPlayer;
+        ctrl.SyncDirectorActivePerspective();
         ctrl.ActiveAiLabel = "🎬 导演编排模式";
         return ctrl;
     }
@@ -237,7 +240,10 @@ public sealed class BattleSessionController
     public void SyncDirectorActivePerspective()
     {
         if (!IsDirectorMode || State == null) return;
-        if (Runner.PendingChoice != null)
+        // 撤销会用回放重建对局。直接从已录制的换牌步骤恢复当前应操作的一方。
+        if (IsInMulligan)
+            MyPlayerId = Recorder.Steps.Any(s => s.Kind == "mulligan") ? 1 - State.FirstPlayer : State.FirstPlayer;
+        else if (Runner.PendingChoice != null)
             MyPlayerId = Runner.PendingChoice.PlayerId;
         else if (Runner.Phase == MatchPhase.Playing)
             MyPlayerId = State.ActivePlayer;
@@ -245,16 +251,8 @@ public sealed class BattleSessionController
 
     public void DirectorTogglePerspective()
     {
-        if (!IsDirectorMode) return;
+        if (!IsDirectorMode || IsInMulligan || IsWaitingForInput) return;
         MyPlayerId = 1 - MyPlayerId;
-    }
-
-    public void DirectorStartMatch()
-    {
-        if (!IsDirectorMode || Runner.Phase != MatchPhase.Mulligan) return;
-        Runner.ConfirmMulligan();
-        Recorder.RecordConfirmMulligan();
-        SyncDirectorActivePerspective();
     }
 
     public bool DirectorStackToTop(int playerId, int cardId, string cardName)
@@ -308,11 +306,11 @@ public sealed class BattleSessionController
     public string DirectorAskAiHint()
     {
         if (!IsDirectorMode || Runner.Phase != MatchPhase.Playing)
-            return "请先点「▶ 开始第 1 回合」进入对局后再询问 AI";
+            return "请先完成双方换牌，再询问 AI";
         int active = State.ActivePlayer;
         var deck = active == 0 ? _deck0 : _deck1;
-        var agent = OmegaBattleAiProvider.TryCreateAgent(_pool, deck, OpponentAiMode.OmegaFast, out _);
-        if (agent == null) return "未检测到 Omega 模型文件";
+        var agent = OmegaBattleAiProvider.TryCreateAgent(_pool, deck, OpponentAiMode.V10PureNeural, out _, myDeck: active == 0 ? _deck1 : _deck0, runner: Runner);
+        if (agent == null) return "未检测到 V10 模型文件";
         try
         {
             var legal = Runner.GetLegalActions();
@@ -724,8 +722,10 @@ public sealed class BattleSessionController
                     Object = obj,
                     Amount = ne.Amount,
                     SecondaryAmount = ne.SecondaryAmount,
+                    VisualAbilityDamage = kind == CoreEvent.OnDamaged ? ne.VisualAbilityDamage : null,
                     CounterName = ne.CounterName ?? "",
                     KnockedBackBySuperEvolve = ne.KnockedBackBySuperEvolve,
+                    IsManualEvolve = ne.IsManualEvolve,
                     ActivatedAbility = activatedAb,
                 };
                 State.EventLog.Add(vmEv);
@@ -926,7 +926,7 @@ public sealed class BattleSessionController
     public bool IsInMulligan => Runner.Phase == MatchPhase.Mulligan;
 
     /// <summary>
-    /// 确认我方起手换牌，同时替 AI 对手换掉高费牌，然后正式进入第 1 回合。
+    /// 导演模式先后手各确认一次，普通单机则自动处理 AI 一方。
     /// </summary>
     public void ConfirmPlayerMulligan(IReadOnlyList<RuntimeEntity> myReturningCards)
     {
@@ -935,6 +935,11 @@ public sealed class BattleSessionController
         if (myReturningCards != null && myReturningCards.Count > 0)
             Runner.Mulligan(MyPlayerId, myReturningCards);
         Recorder.RecordMulligan(MyPlayerId, 0, myReturningCards?.Select(c => c.EntityId));
+        if (IsDirectorMode && MyPlayerId == State.FirstPlayer)
+        {
+            SyncDirectorActivePerspective();
+            return;
+        }
 
         // 仅在单机 AI 模式下替对手换牌；真人对战绝不篡改对手手牌（178 号文档 2.1）
         if (!IsPvpMatch && !IsRemote)
@@ -962,7 +967,7 @@ public sealed class BattleSessionController
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine("[OmegaAI] Mulligan 推理异常，回退默认换牌：" + ex.Message);
+                    LogAiDiag("Mulligan 推理异常，回退默认换牌：" + ex.Message);
                     foeReturn = null;
                 }
             }
@@ -976,6 +981,8 @@ public sealed class BattleSessionController
         Runner.ConfirmMulligan();
         Recorder.RecordConfirmMulligan();
         _aiHandTracker?.RecordPostMulliganHand(State);
+        if (_omegaAgent is V10BattleAgent v10PostMul)
+            v10PostMul.SyncLiveState(Runner, 1 - MyPlayerId);
         ResolveAiPendingIfAny();
     }
 
@@ -985,6 +992,12 @@ public sealed class BattleSessionController
     /// </summary>
     public void ResolveAiPendingIfAny()
     {
+        if (IsDirectorMode)
+        {
+            // 回合末的选择可能延迟换人，按最终行动方或当前选择方切视角。
+            SyncDirectorActivePerspective();
+            return;
+        }
         if (IsPvpMatch || IsRemote) return; // 真人联机严禁 AI 接管对手的选择！（178 号文档 2.1）
         int guard = 0;
         while (Runner.IsWaitingForInput && Runner.PendingChoice != null)
@@ -999,10 +1012,13 @@ public sealed class BattleSessionController
             {
                 try
                 {
+                    using(BattleFrameTrace.MeasureManaged("ai.pending.agentLock"))
                     lock (_aiAgentLock)
                     {
-                        _aiHandTracker?.Sync(State, midAbilityPending: true);
-                        chosen = _omegaAgent.AnswerPendingChoice(Runner, prompt, _aiHandTracker);
+                        using(BattleFrameTrace.MeasureManaged("ai.pending.sync"))
+                            _aiHandTracker?.Sync(State, midAbilityPending: true);
+                        using(BattleFrameTrace.MeasureManaged("ai.pending.inference"))
+                            chosen = _omegaAgent.AnswerPendingChoice(Runner, prompt, _aiHandTracker);
                     }
                 }
                 catch (Exception ex)
@@ -1013,33 +1029,52 @@ public sealed class BattleSessionController
             }
             if (chosen == null || (chosen.Length == 0 && prompt.MinSelect > 0))
             {
-                var fallback = FirstLegalChoicePolicy.Instance.Select(State, prompt);
-                chosen = fallback is int[] arr ? arr : fallback.ToArray();
+                using(BattleFrameTrace.MeasureManaged("ai.pending.fallback"))
+                {
+                    var fallback = FirstLegalChoicePolicy.Instance.Select(State, prompt);
+                    chosen = fallback is int[] arr ? arr : fallback.ToArray();
+                }
             }
             var pendingPlayer = prompt.PlayerId;
             var pendingTurn = State.PlayerTurnNumber(pendingPlayer);
-            bool submitted = Runner.SubmitChoice(choiceId, chosen);
+            bool submitted;
+            using(BattleFrameTrace.MeasureManaged("ai.pending.submit"))
+                submitted = Runner.SubmitChoice(choiceId, chosen);
             if (submitted || Runner.PendingChoice?.ChoiceId != choiceId)
             {
-                Recorder.RecordChoice(pendingPlayer, pendingTurn, chosen);
+                using(BattleFrameTrace.MeasureManaged("ai.pending.record"))
+                    Recorder.RecordChoice(pendingPlayer, pendingTurn, chosen);
                 continue;
             }
 
             // 若 AI 返回的选择被规则拒绝（未消解同一 ChoiceId），立刻回退 FirstLegalChoicePolicy 防止死循环
-            var fb = FirstLegalChoicePolicy.Instance.Select(State, prompt);
-            int[] fbArr = fb is int[] fa ? fa : fb.ToArray();
-            if (Runner.SubmitChoice(choiceId, fbArr) || Runner.PendingChoice?.ChoiceId != choiceId)
+            int[] fbArr;
+            using(BattleFrameTrace.MeasureManaged("ai.pending.fallback"))
             {
-                Recorder.RecordChoice(pendingPlayer, pendingTurn, fbArr);
+                var fb = FirstLegalChoicePolicy.Instance.Select(State, prompt);
+                fbArr = fb is int[] fa ? fa : fb.ToArray();
+            }
+            bool fallbackSubmitted;
+            using(BattleFrameTrace.MeasureManaged("ai.pending.submit"))
+                fallbackSubmitted = Runner.SubmitChoice(choiceId, fbArr) || Runner.PendingChoice?.ChoiceId != choiceId;
+            if (fallbackSubmitted)
+            {
+                using(BattleFrameTrace.MeasureManaged("ai.pending.record"))
+                    Recorder.RecordChoice(pendingPlayer, pendingTurn, fbArr);
                 continue;
             }
 
             // 仍无法提交（例如极端无合法目标的预选）：尝试取消预选或提交空集破除死锁
-            if (prompt.CanCancel && Runner.CancelPendingChoice())
-                continue;
-            if (Runner.SubmitChoice(choiceId, Array.Empty<int>()) || Runner.PendingChoice?.ChoiceId != choiceId)
+            using(BattleFrameTrace.MeasureManaged("ai.pending.submit"))
+                if (prompt.CanCancel && Runner.CancelPendingChoice())
+                    continue;
+            bool emptySubmitted;
+            using(BattleFrameTrace.MeasureManaged("ai.pending.submit"))
+                emptySubmitted = Runner.SubmitChoice(choiceId, Array.Empty<int>()) || Runner.PendingChoice?.ChoiceId != choiceId;
+            if (emptySubmitted)
             {
-                Recorder.RecordChoice(pendingPlayer, pendingTurn, Array.Empty<int>());
+                using(BattleFrameTrace.MeasureManaged("ai.pending.record"))
+                    Recorder.RecordChoice(pendingPlayer, pendingTurn, Array.Empty<int>());
                 continue;
             }
             Console.WriteLine($"[OmegaAI] 无法消解 AI 挂起选择 choiceId={choiceId}，跳出防卡死");
@@ -1194,14 +1229,24 @@ public sealed class BattleSessionController
         if (IsFinished || IsMyTurn || IsWaitingForInput) return null;
         if (_omegaAgent == null) return null;
 
-        var actions = Runner.GetLegalActions();
+        var actions = Runner.GetLegalActions(includeExtraPpCancellation: _omegaAgent is V10BattleAgent);
         if (actions.Count <= 1) return null;
 
         try
         {
             _aiHandTracker?.Sync(State);
-            var smart = Arena.SmartLegalActions(Runner, capForFixedPolicy: false);
-            var livePool = smart.Count > 0 ? smart : actions;
+            if (_omegaAgent is V10BattleAgent v10Sync)
+                v10Sync.SyncLiveState(Runner, State.ActivePlayer);
+            IReadOnlyList<PlayerAction> livePool;
+            if (_omegaAgent is V10BattleAgent)
+            {
+                livePool = actions;
+            }
+            else
+            {
+                var smart = Arena.SmartLegalActions(Runner, capForFixedPolicy: false);
+                livePool = smart.Count > 0 ? smart : actions;
+            }
             if (livePool.Count <= 1) return null;
 
             int stepSeed = Seeds.Combine(_matchSeed == 0 ? 20260418 : _matchSeed, ++_aiStepCounter);
@@ -1230,12 +1275,20 @@ public sealed class BattleSessionController
         {
             lock (_aiAgentLock)
             {
-                var simActions = snap.SimRunner.GetLegalActions();
+                var simActions = snap.SimRunner.GetLegalActions(includeExtraPpCancellation: _omegaAgent is V10BattleAgent);
                 if (simActions.Count == 0)
                     return (snap.LivePoolActions, -1, true, snap.TurnNumber, snap.EventCount);
 
-                var simSmart = Arena.SmartLegalActions(snap.SimRunner, capForFixedPolicy: false);
-                var simPool = simSmart.Count > 0 ? simSmart : simActions;
+                IReadOnlyList<PlayerAction> simPool;
+                if (_omegaAgent is V10BattleAgent)
+                {
+                    simPool = simActions;
+                }
+                else
+                {
+                    var simSmart = Arena.SmartLegalActions(snap.SimRunner, capForFixedPolicy: false);
+                    simPool = simSmart.Count > 0 ? simSmart : simActions;
+                }
                 int idx = _omegaAgent.ChooseActionIndex(snap.SimRunner, simPool, snap.StepSeed, snap.SimTracker);
                 if (idx >= 0 && idx < simPool.Count)
                 {
@@ -1315,26 +1368,36 @@ public sealed class BattleSessionController
     /// <summary>在 Godot 主线程提交后台线程算出的 AI 动作。</summary>
     public bool CommitOpponentAction(IReadOnlyList<PlayerAction> poolActions, int chosenIdx, bool useFallback, int snapTurn = -1, int snapEvents = -1)
     {
-        ResolveAiPendingIfAny();
+        using(BattleFrameTrace.MeasureManaged("ai.commit.prePending"))
+            ResolveAiPendingIfAny();
         if (IsFinished || IsMyTurn || IsWaitingForInput) return false;
         if (snapTurn >= 0 && (State.TurnNumber != snapTurn || State.EventLog.Count != snapEvents))
             return false;
-        if (CheckAiTurnActionCap()) return true;
+        using(BattleFrameTrace.MeasureManaged("ai.commit.cap"))
+            if (CheckAiTurnActionCap()) return true;
         if (!useFallback && poolActions != null && chosenIdx >= 0 && chosenIdx < poolActions.Count)
         {
             var chosenAct = poolActions[chosenIdx];
             int actPlayer = State.ActivePlayer;
             int actTurn = State.PlayerTurnNumber(actPlayer);
-            if (Runner.Execute(chosenAct))
+            bool executed;
+            using(BattleFrameTrace.MeasureManaged("ai.commit.nativeExecute"))
+                executed = Runner.Execute(chosenAct);
+            if (executed)
             {
-                Recorder.RecordAction(actPlayer, actTurn, chosenAct, chosenIdx);
-                InvalidateLegalActions();
-                ResolveAiPendingIfAny();
+                using(BattleFrameTrace.MeasureManaged("ai.commit.record"))
+                {
+                    Recorder.RecordAction(actPlayer, actTurn, chosenAct, chosenIdx);
+                    InvalidateLegalActions();
+                }
+                using(BattleFrameTrace.MeasureManaged("ai.commit.postPending"))
+                    ResolveAiPendingIfAny();
                 return true;
             }
             LogAiDiag($"选定动作 {chosenAct.Kind} 执行返回 false，自动回退兜底动作");
         }
-        return StepOpponentTurn(skipOmegaSearch: true);
+        using(BattleFrameTrace.MeasureManaged("ai.commit.fallback"))
+            return StepOpponentTurn(skipOmegaSearch: true);
     }
 
     public bool StepOpponentTurn(bool skipOmegaSearch = false)
@@ -1343,7 +1406,7 @@ public sealed class BattleSessionController
         if (IsFinished || IsMyTurn || IsWaitingForInput) return false;
         if (CheckAiTurnActionCap()) return true;
 
-        var actions = Runner.GetLegalActions();
+        var actions = Runner.GetLegalActions(includeExtraPpCancellation: _omegaAgent is V10BattleAgent);
         if (actions.Count == 0)
         {
             Runner.EndTurn();
@@ -1356,8 +1419,18 @@ public sealed class BattleSessionController
             try
             {
                 _aiHandTracker?.Sync(State);
-                var smart = Arena.SmartLegalActions(Runner, capForFixedPolicy: false);
-                var poolActions = smart.Count > 0 ? smart : actions;
+                if (_omegaAgent is V10BattleAgent v10SyncStep)
+                    v10SyncStep.SyncLiveState(Runner, State.ActivePlayer);
+                IReadOnlyList<PlayerAction> poolActions;
+                if (_omegaAgent is V10BattleAgent)
+                {
+                    poolActions = actions;
+                }
+                else
+                {
+                    var smart = Arena.SmartLegalActions(Runner, capForFixedPolicy: false);
+                    poolActions = smart.Count > 0 ? smart : actions;
+                }
                 int stepSeed = Seeds.Combine(_matchSeed == 0 ? 20260418 : _matchSeed, ++_aiStepCounter);
                 int idx = _omegaAgent.ChooseActionIndex(Runner, poolActions, stepSeed, _aiHandTracker);
                 if (idx >= 0 && idx < poolActions.Count)
@@ -1454,6 +1527,24 @@ public sealed class BattleSessionController
         => State.EnumerateZone(ZoneRef.CrestArea, playerId).ToList();
 
     public RuntimeEntity Leader(int playerId) => State.Players[playerId].Leader;
+
+    /// <summary>设置本局独立的主战角色覆盖（不影响共享牌组对象，避免双方选同一套牌时串扰）。</summary>
+    public void SetLeaderCharacterOverride(int playerId, string leaderCharacterId)
+    {
+        if (playerId == 0) _leaderOverride0 = leaderCharacterId?.Trim() ?? "";
+        else if (playerId == 1) _leaderOverride1 = leaderCharacterId?.Trim() ?? "";
+    }
+
+    /// <summary>获取对应玩家本局主战角色 ID（优先使用本局独立设定，否则回退牌组默认主战）。</summary>
+    public string LeaderCharacterIdOf(int playerId)
+    {
+        if (playerId == 0)
+            return _leaderOverride0 != null ? _leaderOverride0 : (_deck0?.LeaderCharacterId ?? "");
+        return _leaderOverride1 != null ? _leaderOverride1 : (_deck1?.LeaderCharacterId ?? "");
+    }
+
+    /// <summary>获取对应玩家的构筑牌组引用。</summary>
+    public ConstructedDeck DeckOf(int playerId) => playerId == 0 ? _deck0 : _deck1;
 
     // ---------------------------------------------------------------- 手牌
 
@@ -1665,13 +1756,12 @@ public sealed class BattleSessionController
         // 少了这道守卫，对面回合时点结束按钮也会照常执行：
         // 内核看到 ActivePlayer 是对方，于是「结束对方的回合、开始我方的回合」，
         // 表现出来就是玩家能替 AI 结束它的回合。
-        if (!IsMyTurn) return;
+        if (!IsMyTurn || IsInMulligan) return;
 
         int turnNow = State.PlayerTurnNumber(MyPlayerId);
         Runner.EndTurn();
         Recorder.RecordAction(MyPlayerId, turnNow, new PlayerAction { Kind = PlayerActionKind.EndTurn });
-        if (IsDirectorMode) SyncDirectorActivePerspective();
-        else ResolveAiPendingIfAny();
+        ResolveAiPendingIfAny();
     }
 
     // ---------------------------------------------------------------- 规则求值缓存
@@ -1724,6 +1814,7 @@ public sealed class BattleSessionController
 
     public bool TryUseExtraPp()
     {
+        if (!IsMyTurn || IsInMulligan || IsWaitingForInput || IsFinished) return false;
         if (IsRemote) { _ = RemoteClient?.UseExtraPp(); return true; }
         bool ok = Runner.UseExtraPp();
         if (ok)

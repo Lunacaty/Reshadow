@@ -29,25 +29,223 @@ public partial class BattleVfxDirector : Control
     }
 
     private readonly List<ActiveFx> _effects = new();
+    private sealed class AbilityDamageFx
+    {
+        public Vector2 Center;
+        public int Amount;
+        public float Elapsed, Duration;
+        public bool Dominant;
+    }
+    private readonly List<AbilityDamageFx> _abilityDamage = new();
+
+    internal void DisplayAbilityDamage(Vector2 center, int amount, bool dominant)
+    {
+        if (_abilityDamage.Count >= 48) _abilityDamage.RemoveAt(0);
+        _abilityDamage.Add(new AbilityDamageFx { Center = center, Amount = amount,
+            Duration = AbilityDamageFxLibrary.Duration(amount), Dominant = dominant });
+        SyncGpu();
+        QueueRedraw();
+    }
+
+    private VfxPolishCanvas _polish;
+    private GpuVfxSamples _gpuSamples;
+    private bool _perfProbe;
+    private readonly List<double> _perfFrames = new();
+    private long _perfStart, _perfLast;
+    private double _perfCpu;
+    private long _perfWs;
+    private int _perfMaxSlots;
+    private string _perfLabel;
+    private bool _timingLegacyFixture, _timingTraceFixture;
+    private float _lastTimingTraceRaw = -1f;
+    private string _lastTimingTraceTemplate;
+
+    // Raw animation time remains owned by the existing combat FIFO. Only
+    // presentation is retimed: all GPU and procedural fallback layers share
+    // the same family clock, with exact .65 contact and 1.0 tail endpoints.
+    private (AttackFxProfile? profile, float phase) RenderedAttack()
+    {
+        if (_profiledAttack is not {} profile || _timingLegacyFixture)
+            return (_profiledAttack, _attackProgress);
+        var (phase, impactScale) = AttackMotionTiming.Sample(profile.Template, _attackProgress);
+        return (profile with { Strength = profile.Strength * impactScale }, phase);
+    }
+
+    private void SyncGpu()
+    {
+        if (_gpuSamples?.IsUsable != true) return;
+        var (rendered, phase) = RenderedAttack();
+        if (_timingTraceFixture && rendered is {} traced &&
+            (_lastTimingTraceRaw != _attackProgress || _lastTimingTraceTemplate != traced.Template))
+        {
+            _lastTimingTraceRaw = _attackProgress;
+            _lastTimingTraceTemplate = traced.Template;
+            GD.Print($"[attack-timing] template={traced.Template} frame={Engine.GetProcessFrames()} raw={_attackProgress:F4} phase={phase:F4} strength={traced.Strength:F4} legacy={_timingLegacyFixture}");
+        }
+        _gpuSamples.SetAttack(rendered, _attackSource, _attackTarget, phase);
+        _gpuSamples.SetLocals(_localEntries);
+        int n=Math.Min(_abilityDamage.Count,6);
+        for(int i=0;i<n;i++)
+        {
+            var damage=_abilityDamage[i];
+            _gpuSamples.SetDamage(i,damage.Center,damage.Amount,
+                Mathf.Clamp(damage.Elapsed/damage.Duration,0f,1f),damage.Dominant);
+        }
+        _gpuSamples.FinishDamage(n);
+    }
+
+    private void PerfTick()
+    {
+        if (!_perfProbe) return;
+        bool active=_profiledAttack!=null || _localEntries.Count>0 || _abilityDamage.Count>0;
+        long now=System.Diagnostics.Stopwatch.GetTimestamp();
+        if(active)
+        {
+            if(_perfStart==0)
+            {
+                _perfStart=_perfLast=now;
+                _perfFrames.Clear();
+                _perfLabel=_profiledAttack?.Template ?? (_localEntries.Count>0?_localEntries[0].profile.Template:"ability");
+                using var p=System.Diagnostics.Process.GetCurrentProcess();
+                _perfCpu=p.TotalProcessorTime.TotalSeconds;_perfWs=p.WorkingSet64;_perfMaxSlots=0;
+            }
+            else
+            {
+                _perfFrames.Add((now-_perfLast)*1000.0/System.Diagnostics.Stopwatch.Frequency);
+                _perfLast=now;
+            }
+            _perfMaxSlots=Math.Max(_perfMaxSlots,_gpuSamples?.ActiveSlots??0);
+            return;
+        }
+        if(_perfStart==0)return;
+        double elapsed=(now-_perfStart)/(double)System.Diagnostics.Stopwatch.Frequency;
+        if(_perfFrames.Count>0)
+        {
+            _perfFrames.Sort();
+            double q= _perfFrames[Math.Clamp((int)Math.Ceiling(.95*_perfFrames.Count)-1,0,_perfFrames.Count-1)];
+            using var p=System.Diagnostics.Process.GetCurrentProcess();
+            GD.Print(FormattableString.Invariant($"[vfx-perf] template={_perfLabel} gpu={(_gpuSamples?.IsUsable==true)} slots={_perfMaxSlots} frames={_perfFrames.Count} seconds={elapsed:F4} fps={_perfFrames.Count/elapsed:F2} p95Ms={q:F3} cpuCores={(p.TotalProcessorTime.TotalSeconds-_perfCpu)/elapsed:F3} workingStart={_perfWs} workingEnd={p.WorkingSet64}"));
+        }
+        _perfStart=0;
+    }
+    private AttackFxProfile? _profiledAttack;
+    private Vector2 _attackSource, _attackTarget;
+    private float _attackProgress;
+    private bool _attackTail;
+    private Action _attackTailDone;
+    internal bool HasProfiledAttack => _profiledAttack.HasValue;
+    private IReadOnlyList<(EntryFxProfile profile, Vector2 center, float progress)> _localEntries =
+        Array.Empty<(EntryFxProfile, Vector2, float)>();
+
+    internal void DisplayAttack(AttackFxProfile profile, Vector2 source, Vector2 target, float progress)
+    {
+        if (_profiledAttack == null) _lastTimingTraceRaw = -1f;
+        _profiledAttack = profile;
+        _attackSource = source;
+        _attackTarget = target;
+        _attackProgress = Mathf.Clamp(progress, 0f, 1f);
+        _attackTail = false;
+        SyncGpu();
+        _polish?.QueueRedraw();
+        QueueRedraw();
+    }
+
+    internal void FinishAttackImpact(Action onTailDone)
+    {
+        // Keep the raw contact boundary and independent tail clock. The
+        // combat queue presents real results only after both full casts.
+        if (_profiledAttack == null) { onTailDone?.Invoke(); return; }
+        _attackProgress = .65f;
+        _attackTail = true;
+        _attackTailDone = onTailDone;
+        SyncGpu();
+    }
+
+    internal void DisplayLocalEntries(IReadOnlyList<(EntryFxProfile profile, Vector2 center, float progress)> entries)
+    {
+        _localEntries = entries ?? Array.Empty<(EntryFxProfile, Vector2, float)>();
+        SyncGpu();
+        _polish?.QueueRedraw();
+        QueueRedraw();
+    }
+
+    public void ClearProfileEffects()
+    {
+        _profiledAttack = null;
+        _attackTail = false;
+        _attackTailDone = null;
+        _localEntries = Array.Empty<(EntryFxProfile, Vector2, float)>();
+        _abilityDamage.Clear();
+        SyncGpu();
+        _polish?.QueueRedraw();
+        QueueRedraw();
+    }
 
     public override void _Ready()
     {
         SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
         MouseFilter = MouseFilterEnum.Ignore;
         ZIndex = 80;
+        // Additive highlights sit below our original numerals and board damage labels.
+        _polish = new VfxPolishCanvas { ZIndex = -1, Paint = canvas =>
+        {
+            var (rendered, phase) = RenderedAttack();
+            if (rendered is { } a && _gpuSamples?.HandlesAttack(a.Template) != true)
+                VfxDetailOverlay.Attack(canvas, a.Template, _attackSource, _attackTarget,
+                    a.Primary, a.Secondary, phase, a.Strength);
+            for(int i=0;i<_localEntries.Count;i++)
+            {
+                var entry=_localEntries[i];
+                if(_gpuSamples?.HandlesLocal(i,entry.profile.Template)!=true)
+                    VfxDetailOverlay.Local(canvas, entry.profile.Template, entry.center,
+                        entry.profile.Primary, entry.profile.Secondary, entry.progress, entry.profile.Strength);
+            }
+            foreach (var damage in _abilityDamage)
+                AbilityDamageFxLibrary.DrawImpactGlow(canvas, damage.Center, damage.Amount,
+                    Mathf.Clamp(damage.Elapsed / damage.Duration, 0f, 1f), damage.Dominant);
+        }};
+        AddChild(_polish);
+        _gpuSamples=new GpuVfxSamples { ZIndex=-1 };
+        AddChild(_gpuSamples);
+        var args = OS.GetCmdlineUserArgs();
+        _perfProbe=Array.Exists(args,a=>a=="--vfx-perf");
+        bool fixture = Array.Exists(args,a=>a.StartsWith("--shot=",StringComparison.Ordinal))
+            && Array.Exists(args,a=>a.StartsWith("--vfx-shot=",StringComparison.Ordinal));
+        _timingLegacyFixture=fixture && Array.Exists(args,a=>a=="--legacy-vfx-timing");
+        _timingTraceFixture=fixture && Array.Exists(args,a=>a=="--vfx-timing-trace");
     }
 
-    public int ActiveEffectCount => _effects.Count;
+    public int ActiveEffectCount => _effects.Count + (_profiledAttack != null ? 1 : 0) + _localEntries.Count + _abilityDamage.Count;
 
     public override void _Process(double delta)
     {
-        if (_effects.Count == 0) return;
+        PerfTick();
+        if (_effects.Count == 0 && _abilityDamage.Count == 0 && !_attackTail) return;
         float dt = (float)delta;
+        if (_attackTail && _profiledAttack is { } attack)
+        {
+            _attackProgress += dt / Mathf.Max(.1f, attack.Duration);
+            if (_attackProgress >= 1f)
+            {
+                _profiledAttack = null;
+                _attackTail = false;
+                var done = _attackTailDone;
+                _attackTailDone = null;
+                done?.Invoke();
+            }
+        }
+        for (int i = _abilityDamage.Count - 1; i >= 0; i--)
+        {
+            _abilityDamage[i].Elapsed += dt;
+            if (_abilityDamage[i].Elapsed >= _abilityDamage[i].Duration) _abilityDamage.RemoveAt(i);
+        }
         for (int i = _effects.Count - 1; i >= 0; i--)
         {
             _effects[i].Elapsed += dt;
             if (_effects[i].Elapsed >= _effects[i].Duration) _effects.RemoveAt(i);
         }
+        SyncGpu();
+        _polish?.QueueRedraw();
         QueueRedraw();
     }
 
@@ -204,12 +402,9 @@ public partial class BattleVfxDirector : Control
         PlayRing(unitCenter, new Color("FDE047"), 0.55f);
     }
 
-    /// <summary>次元超越（获得额外回合）：全屏时空星环 + 华丽双开次元巨门 + 光束喷涌。</summary>
-    public void PlayDimensionShiftGate(Vector2 screenCenter, int count = 1)
-    {
-        string label = count > 1 ? $"✦ 次元超越 · 额外回合 +{count} ✦" : "✦ 次元超越 · 额外回合 ✦";
-        Push("dimension_gate", screenCenter, new Color("A855F7"), 1.85f, label);
-    }
+    /// <summary>已有全屏施法电影时，只反馈真实额外回合数量，无第二套门特效。</summary>
+    public void PlayExtraTurnNotice(Vector2 leaderCenter, int count)
+        => PlayFloatText(leaderCenter - new Vector2(0, 22f), $"额外回合 +{count}", new Color("FDE047"));
 
     /// <summary>葬送：冥紫幽火吞噬漩涡 + 飘字。</summary>
     public void PlayBurialRite(Vector2 pos)
@@ -233,9 +428,9 @@ public partial class BattleVfxDirector : Control
         PlayFloatText(pos, "⚙ 搭乘", new Color("7DD3FC"));
     }
 
-    /// <summary>特殊胜利：全屏神圣金辉光柱 + 圣光射线 + 艺术字。</summary>
-    public void PlaySpecialWin(Vector2 screenCenter)
-        => Push("special_win", screenCenter, new Color("FACC15"), 1.65f, "✦ 特殊胜利 ✦");
+    /// <summary>Local result notice, after the serialized victory movie.</summary>
+    public void PlaySpecialWinNotice(Vector2 leaderCenter)
+        => PlayFloatText(leaderCenter - new Vector2(0,22f), "特殊胜利", new Color("FACC15"));
 
     /// <summary>替换牌组：紫红魔典重塑漩涡 + 飘字。</summary>
     public void PlayReplaceDeck(Vector2 center)
@@ -275,6 +470,20 @@ public partial class BattleVfxDirector : Control
 
     public override void _Draw()
     {
+        var (rendered, phase) = RenderedAttack();
+        if (rendered is { } attack && _gpuSamples?.HandlesAttack(attack.Template)!=true)
+            AttackFxLibrary.Draw(this, attack.Template, _attackSource, _attackTarget,
+                attack.Primary, attack.Secondary, phase, attack.Strength);
+        for(int i=0;i<_localEntries.Count;i++)
+        {
+            var entry=_localEntries[i];
+            if(_gpuSamples?.HandlesLocal(i,entry.profile.Template)!=true)
+                EntryFxLibrary.DrawLocal(this, entry.profile.Template, entry.center,
+                    entry.profile.Primary, entry.profile.Secondary, entry.progress, entry.profile.Strength);
+        }
+        foreach (var damage in _abilityDamage)
+            AbilityDamageFxLibrary.Draw(this, damage.Center, damage.Amount,
+                Mathf.Clamp(damage.Elapsed / damage.Duration, 0f, 1f), damage.Dominant);
         if (_effects.Count == 0) return;
         var font = ThemeDB.FallbackFont;
 
@@ -656,5 +865,67 @@ public partial class BattleVfxDirector : Control
                 }
             }
         }
+    }
+}
+
+// All 24 attack templates route by the existing four template prefixes.
+// Piecewise monotone phase curves preserve the renderer's .65 actual contact
+// convention and total length. The brief contact dwell is intentional: a
+// fast strike needs a readable impact pose, then an initially fast dispersal
+// and a gradually decelerating fade rather than uniform motion.
+internal static class AttackMotionTiming
+{
+    private static float U(float t,float from,float to)=>Mathf.Clamp((t-from)/(to-from),0f,1f);
+    private static float In(float u,float power)=>Mathf.Pow(u,power);
+    private static float Out(float u,float power)=>1f-Mathf.Pow(1f-u,power);
+    private static float Smooth(float u)=>u*u*(3f-2f*u);
+    private static float Mix(float a,float b,float u)=>Mathf.Lerp(a,b,u);
+
+    internal static (float phase,float impactScale) Sample(string template,float raw)
+    {
+        float t=Mathf.Clamp(raw,0f,1f), phase=t, pulse=0f, dwell=.72f, spread=.86f, reach=.90f;
+        if(template.StartsWith("throw_",StringComparison.Ordinal))
+        {
+            // Visible draw-back, then projectile rapidly accelerates in flight.
+            if(t<.29f) { float u=U(t,0f,.29f); phase=.20f*(.35f*u+.65f*In(u,2f)); }
+            else if(t<.65f) { float u=U(t,.29f,.65f);phase=Mix(.20f,.65f,.12f*u+.88f*In(u,1.8f)); }
+            pulse=.20f;
+        }
+        else if(template.StartsWith("arc_",StringComparison.Ordinal))
+        {
+            // Short coil, fast curved cut through its middle, taper to the tip.
+            if(t<.23f) { float u=U(t,0f,.23f);phase=.18f*(.25f*u+.75f*Smooth(u)); }
+            else if(t<.55f) phase=Mix(.18f,.62f,Smooth(U(t,.23f,.55f)));
+            else if(t<.65f) phase=Mix(.62f,.65f,Out(U(t,.55f,.65f),1.8f));
+            pulse=.23f;dwell=.70f;spread=.83f;reach=.89f;
+        }
+        else if(template.StartsWith("fall_",StringComparison.Ordinal))
+        {
+            // Target omen hangs momentarily, then gravity-like acceleration
+            // drives the meteor/slash/pillar hard into the contact point.
+            if(t<.34f) { float u=U(t,0f,.34f);phase=.24f*(.30f*u+.70f*Smooth(u)); }
+            else if(t<.65f) {float u=U(t,.34f,.65f);phase=Mix(.24f,.65f,.10f*u+.90f*In(u,2.3f));}
+            pulse=.29f;dwell=.73f;spread=.84f;reach=.91f;
+        }
+        else if(template.StartsWith("beam_",StringComparison.Ordinal))
+        {
+            // Concentrate before firing, establish the core very quickly, then
+            // a sustained energy stream instead of treating it like a projectile.
+            if(t<.22f) phase=.18f*In(U(t,0f,.22f),1.65f);
+            else if(t<.34f) phase=Mix(.18f,.40f,Out(U(t,.22f,.34f),2.6f));
+            else if(t<.65f) {float u=U(t,.34f,.65f);phase=Mix(.40f,.65f,.68f*u+.32f*Smooth(u));}
+            pulse=.15f;dwell=.74f;spread=.87f;reach=.89f;
+        }
+        else return (t,1f);
+        if(t>=.65f)
+        {
+            if(t<dwell) phase=Mix(.65f,.675f,Out(U(t,.65f,dwell),1.65f));
+            else if(t<spread) phase=Mix(.675f,reach,Out(U(t,dwell,spread),2.25f));
+            else phase=Mix(reach,1f,Out(U(t,spread,1f),2f));
+        }
+        // Local impact grows after contact, never makes the chess pieces lunge
+        // or changes board geometry; the short bloom disappears with its tail.
+        float hit=Smooth(U(t,.64f,.69f))*(1f-Smooth(U(t,dwell,.86f)));
+        return (Mathf.Clamp(phase,0f,1f),1f+pulse*hit);
     }
 }

@@ -27,14 +27,24 @@ public partial class DevShot : Node
     private bool _openDeckList;
     private bool _openRarity;
     private bool _battleBoard;
+    private bool _boardDropZone;
+    private bool _leaderOutlineProbe;
+    private bool _leaderBackgroundPass;
     private Vector2I _resize;
     private bool _demoDamage;
+    private string _flowShot;
+    private string _vfxShot;
+    private bool _genLeaderThumbs;
+    private bool _skipExistingThumbs;
+    private bool _openLeaderPicker;
 
     public override void _Ready()
     {
         foreach (var a in OS.GetCmdlineUserArgs())
         {
             if (a.StartsWith("--shot=")) _path = a.Substring(7);
+            if (a.StartsWith("--flow-shot=")) _flowShot = a.Substring(12);
+            if (a.StartsWith("--vfx-shot=")) _vfxShot = a.Substring(11);
             if (a.StartsWith("--frames=")) int.TryParse(a.Substring(9), out _frames);
             if (a == "--builder") _openBuilder = true;
             if (a == "--wizard") _openWizard = true;
@@ -50,7 +60,12 @@ public partial class DevShot : Node
             if (a == "--decklist") _openDeckList = true;
             if (a == "--rarity") _openRarity = true;
             if (a == "--board") { _openBattle = true; _battleBoard = true; }
+            if (a == "--board-drop-zone") { _openBattle = true; _battleBoard = true; _boardDropZone = true; }
+            if (a == "--leader-outline-probe") { _openBattle = true; _battleBoard = true; _leaderOutlineProbe = true; }
             if (a == "--demo-damage") _demoDamage = true;
+            if (a == "--gen-leader-thumbs") _genLeaderThumbs = true;
+            if (a == "--skip-existing") _skipExistingThumbs = true;
+            if (a == "--leader-picker") _openLeaderPicker = true;
             if (a.StartsWith("--resize="))
             {
                 var parts = a.Substring(9).Split('x');
@@ -71,7 +86,20 @@ public partial class DevShot : Node
         if (_frames <= 0) _frames = 30;
         SetProcess(true);
 
-        if (_openBuilder)
+        // Explicit additional proof modes only in a screenshot invocation. The
+        // normal game never sees their test-only scene or overlay entry points.
+        if (_genLeaderThumbs)
+        {
+            CallDeferred(nameof(RunLeaderThumbGenerator));
+            return;
+        }
+        if (_openLeaderPicker)
+            CallDeferred(nameof(OpenLeaderPicker));
+        else if (!string.IsNullOrEmpty(_path) && !string.IsNullOrEmpty(_vfxShot))
+            CallDeferred(nameof(OpenVfx));
+        else if (!string.IsNullOrEmpty(_path) && !string.IsNullOrEmpty(_flowShot))
+            CallDeferred(nameof(OpenFlowShot));
+        else if (_openBuilder)
             CallDeferred(nameof(OpenBuilder));
         else if (_openWizard)
             CallDeferred(nameof(OpenWizard));
@@ -91,6 +119,68 @@ public partial class DevShot : Node
             CallDeferred(nameof(OpenDeckList));
         else if (_openRarity)
             CallDeferred(nameof(OpenRarity));
+    }
+
+    private void RunLeaderThumbGenerator()
+    {
+        var gen = new Live2D.LeaderThumbGenerator();
+        gen.Configure(_skipExistingThumbs);
+        GetTree().Root.AddChild(gen);
+    }
+
+    private void OpenLeaderPicker()
+    {
+        var root = FindRoot();
+        root?.OpenMainMenuForShot();
+        var modal = new Live2D.LeaderPickerModal();
+        modal.Setup("spine1:1", "选择主战角色（全职业通用）");
+        GetTree().Root.AddChild(modal);
+    }
+
+    private void OpenVfx() => FindRoot()?.OpenVfxForShot(_vfxShot);
+
+    private void OpenFlowShot()
+    {
+        var root = FindRoot();
+        if (root == null) return;
+        switch (_flowShot)
+        {
+            case "menu-video": root.RunMenuVideoForShot(); return;
+            case "diy-vfx-follower":
+            case "diy-vfx-spell":
+            case "diy-vfx-amulet":
+            case "diy-vfx-saveas":
+            case "diy-vfx-reset": root.OpenDiyVfxForShot(_flowShot); return;
+            case "decks": root.OpenDeckListForShot(); return;
+            case "deck-overview": root.OpenDeckOverviewForShot(); return;
+            case "gallery": root.OpenCardGalleryForShot(); return;
+            case "gallery-return": root.OpenGalleryReturnForShot(); return;
+            case "gallery-open-first": root.OpenGalleryReturnForShot(firstPage: true); return;
+            case "gallery-return-alt": root.OpenGalleryReturnForShot(true); return;
+            case "gallery-alt": root.OpenCardGalleryForShot(true); return;
+            case "gallery-alt-detail": root.OpenCardGalleryForShot(true, true); return;
+            case "gallery-alt-evolved": root.OpenCardGalleryForShot(true, true, true); return;
+            case "faith-before":
+            case "faith-attached":
+            case "faith-flash":
+            case "faith-source":
+            case "evolve-actions":
+                root.OpenFaithForShot(_flowShot);
+                return;
+            case "log":
+            case "result":
+            case "defeat":
+                root.OpenBattleOverlayForShot(_flowShot);
+                return;
+        }
+        if (_flowShot.StartsWith("scene") &&
+            int.TryParse(_flowShot.Substring(5), out int scene) && scene >= 1 && scene <= 7)
+            root.OpenMainMenuSceneForShot(scene - 1);
+        else
+        {
+            GD.PushError("[DevShot] invalid --flow-shot option: " + _flowShot);
+            GetTree().Quit(2);
+        }
     }
 
     private void OpenMenu()
@@ -136,6 +226,7 @@ public partial class DevShot : Node
         GD.Print("[art] 立绘按卡包存放：data/<卡池>/<卡包>/cards/<卡号>.png");
         root?.OpenBattleForShot(_battleExpanded, _battleBadges, _battleMulligan, _battleBoard);
         if (_demoDamage) root?.PlayDamageDemoForShot();
+        if (_boardDropZone) root?.ShowDropZoneForShot();
     }
 
     private void OpenWizard()
@@ -181,6 +272,20 @@ public partial class DevShot : Node
         var img = GetViewport().GetTexture().GetImage();
         img.SavePng(_path);
         GD.Print("[DevShot] saved: " + _path);
+        if (_leaderOutlineProbe && !_leaderBackgroundPass)
+        {
+            if (FindRoot()?.HideLeadersForOutlineProbe() != true)
+            {
+                GD.PushError("[leader-outline] no live leader controls");
+                GetTree().Quit(3);
+                return;
+            }
+            _leaderBackgroundPass = true;
+            _path = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(_path) ?? "",
+                System.IO.Path.GetFileNameWithoutExtension(_path) + "-background.png");
+            _frames = 3;
+            return;
+        }
         GetTree().Quit();
     }
 

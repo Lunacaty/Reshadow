@@ -4,6 +4,7 @@ using System.Linq;
 using Godot;
 using ShadowverseFan.KernelV3.Packs;
 using ShadowverseFan.Ui.Bridge;
+using ShadowverseFan.Ui.Live2D;
 using ShadowverseFan.Ui.Theme;
 
 namespace ShadowverseFan.Ui;
@@ -23,15 +24,22 @@ public partial class BattleSelectDialog : Control
     private string _poolId;
     private ConstructedDeck _myDeck;
     private ConstructedDeck _foeDeck;
+    private string _myLeaderId = "";
+    private string _foeLeaderId = "";
+
+    public string SelectedMyLeaderId => _myLeaderId;
+    public string SelectedFoeLeaderId => _foeLeaderId;
 
     private VBoxContainer _poolCol;
     private VBoxContainer _myCol;
     private VBoxContainer _foeCol;
+    private Button _myLeaderBtn;
+    private Button _foeLeaderBtn;
     private Button _startBtn;
     private Label _status;
     private VBoxContainer _firstCol;
     private int _firstPlayer = 0;   // 0 = 我方先手，1 = AI 先手
-    private OpponentAiMode _aiMode = OpponentAiMode.OmegaFast;
+    private OpponentAiMode _aiMode = OpponentAiMode.V10PureNeural;
 
     public void Boot(GameSessionStore store, ConstructedDeck presetMine = null)
     {
@@ -96,12 +104,22 @@ public partial class BattleSelectDialog : Control
         _status.AddThemeColorOverride("font_color", SvWbTheme.TextMuted);
         bar.AddChild(_status);
 
-        var cancel = new Button { Text = "取消", CustomMinimumSize = new Vector2(120, 44) };
+        var cancel = new Button { Text = "取消", CustomMinimumSize = new Vector2(100, 44) };
         SvWbTheme.StyleButton(cancel);
         cancel.Pressed += () => OnCancelled?.Invoke();
         bar.AddChild(cancel);
 
-        _startBtn = new Button { Text = "⚔  出 战", CustomMinimumSize = new Vector2(200, 44) };
+        _myLeaderBtn = new Button { Text = "我方主战：纹章", CustomMinimumSize = new Vector2(150, 44) };
+        SvWbTheme.StyleButton(_myLeaderBtn, customAccent: SvWbTheme.AccentCyan);
+        _myLeaderBtn.Pressed += () => OpenLeaderPicker(isMine: true);
+        bar.AddChild(_myLeaderBtn);
+
+        _foeLeaderBtn = new Button { Text = "对手主战：纹章", CustomMinimumSize = new Vector2(150, 44) };
+        SvWbTheme.StyleButton(_foeLeaderBtn, customAccent: SvWbTheme.StatusDanger);
+        _foeLeaderBtn.Pressed += () => OpenLeaderPicker(isMine: false);
+        bar.AddChild(_foeLeaderBtn);
+
+        _startBtn = new Button { Text = "⚔  出 战", CustomMinimumSize = new Vector2(180, 44) };
         SvWbTheme.StyleButton(_startBtn, isPrimary: true, customAccent: SvWbTheme.AccentGold);
         _startBtn.Pressed += () =>
         {
@@ -113,7 +131,13 @@ public partial class BattleSelectDialog : Control
         var first = presetMine != null ? presetMine.PoolId
             : _store.PoolConfigs.Keys.OrderBy(x => x, StringComparer.Ordinal).FirstOrDefault();
         SelectPool(first);
-        if (presetMine != null) { _myDeck = presetMine; RefreshDeckColumns(); UpdateStatus(); }
+        if (presetMine != null)
+        {
+            _myDeck = presetMine;
+            _myLeaderId = presetMine.LeaderCharacterId ?? "";
+            RefreshDeckColumns();
+            UpdateStatus();
+        }
     }
 
     private static VBoxContainer AddColumn(HBoxContainer host, string title, int width,
@@ -208,24 +232,54 @@ public partial class BattleSelectDialog : Control
         if (_myDeck != null && !decks.Any(d => ReferenceEquals(d, _myDeck))) _myDeck = null;
         if (_foeDeck != null && !decks.Any(d => ReferenceEquals(d, _foeDeck))) _foeDeck = null;
 
-        // 默认：我方选第一副，AI 选第二副（没有就同一副）
-        _myDeck ??= decks[0];
-        _foeDeck ??= decks.Count > 1 ? decks[1] : decks[0];
+        // 默认：我方选第一副，AI 选第二副（没有就同一副），各自独立初始化主战
+        if (_myDeck == null)
+        {
+            _myDeck = decks[0];
+            _myLeaderId = _myDeck.LeaderCharacterId ?? "";
+        }
+        if (_foeDeck == null)
+        {
+            _foeDeck = decks.Count > 1 ? decks[1] : decks[0];
+            _foeLeaderId = _foeDeck.LeaderCharacterId ?? "";
+        }
 
         foreach (var d in decks)
         {
             var capture = d;
             _myCol.AddChild(MakePickButton(DeckLabel(d), ReferenceEquals(d, _myDeck), SvWbTheme.AccentGold,
-                () => { _myDeck = capture; RefreshDeckColumns(); UpdateStatus(); }));
+                () => { _myDeck = capture; _myLeaderId = capture.LeaderCharacterId ?? ""; RefreshDeckColumns(); UpdateStatus(); }));
             _foeCol.AddChild(MakePickButton(DeckLabel(d), ReferenceEquals(d, _foeDeck), SvWbTheme.StatusDanger,
-                () => { _foeDeck = capture; RefreshDeckColumns(); UpdateStatus(); }));
+                () => { _foeDeck = capture; _foeLeaderId = capture.LeaderCharacterId ?? ""; RefreshDeckColumns(); UpdateStatus(); }));
         }
     }
 
     private static string DeckLabel(ConstructedDeck d)
     {
         int n = d.Cards?.Sum(x => x.count) ?? 0;
-        return d.Name + "\n" + n + " 张 · " + (d.LeaderClan ?? "中立");
+        string leaderTag = string.IsNullOrWhiteSpace(d.LeaderCharacterId)
+            ? ""
+            : " · 默认:" + LeaderPortraitRegistry.DisplayNameOf(d.LeaderCharacterId);
+        return d.Name + "\n" + n + " 张 · " + (d.LeaderClan ?? "中立") + leaderTag;
+    }
+
+    private void OpenLeaderPicker(bool isMine)
+    {
+        var target = isMine ? _myDeck : _foeDeck;
+        if (target == null) return;
+
+        string currentId = isMine ? _myLeaderId : _foeLeaderId;
+        var modal = new LeaderPickerModal();
+        modal.Setup(currentId,
+            isMine ? $"选择本局我方主战（{target.Name}，仅影响我方）" : $"选择本局对手主战（{target.Name}，仅影响对手）");
+        modal.OnConfirmed += chosenId =>
+        {
+            // 仅更新本局对应一方的独立主战，不修改共享 ConstructedDeck，避免双方选同一套牌时串扰
+            if (isMine) _myLeaderId = chosenId ?? "";
+            else _foeLeaderId = chosenId ?? "";
+            UpdateStatus();
+        };
+        AddChild(modal);
     }
 
     private static Button MakePickButton(string text, bool active, Color accent, Action onPressed)
@@ -242,7 +296,7 @@ public partial class BattleSelectDialog : Control
             // 选中态：深底 + 该强调色的边光与辉光，文字同色提亮。
             // 不再用「accent 分通道乘 0.25」那种算法 —— 它会把金色压成污浊橄榄褐。
             var accentLit = SvWbTheme.Brighten(accent, 1.15f);
-            var box = SvWbTheme.ButtonBox(new Color("1A2438"), accentLit, 2, 14, accentLit);
+            var box = SvWbTheme.ButtonBox(SvWbTheme.BgHover, accentLit, 2, 5, accentLit);
             b.AddThemeStyleboxOverride("normal", box);
             b.AddThemeStyleboxOverride("hover", box);
             b.AddThemeStyleboxOverride("pressed", box);
@@ -259,7 +313,7 @@ public partial class BattleSelectDialog : Control
         return b;
     }
 
-    /// <summary>先后手与 AI 模式选择：默认我方先手 + Omega V4 极速。</summary>
+    /// <summary>先后手与 AI 模式选择：默认我方先手 + V10 u800 纯神经。</summary>
     private void RefreshFirstPlayer()
     {
         if (_firstCol == null) return;
@@ -280,17 +334,17 @@ public partial class BattleSelectDialog : Control
 
         var aiHeader = new Label
         {
-            Text = "AI 引擎（默认 Omega V4）",
+            Text = "AI 引擎（默认 V10 u800）",
             AutowrapMode = TextServer.AutowrapMode.WordSmart,
         };
         aiHeader.AddThemeFontSizeOverride("font_size", 11);
         aiHeader.AddThemeColorOverride("font_color", SvWbTheme.TextMuted);
         _firstCol.AddChild(aiHeader);
 
-        _firstCol.AddChild(MakePickButton("Omega V4\n极速（0搜索）", _aiMode == OpponentAiMode.OmegaFast, SvWbTheme.AccentGold,
-            () => { _aiMode = OpponentAiMode.OmegaFast; RefreshFirstPlayer(); UpdateStatus(); }));
-        _firstCol.AddChild(MakePickButton("Omega V4\n困难（Gumbel）", _aiMode == OpponentAiMode.OmegaSearch, SvWbTheme.StatusDanger,
-            () => { _aiMode = OpponentAiMode.OmegaSearch; RefreshFirstPlayer(); UpdateStatus(); }));
+        _firstCol.AddChild(MakePickButton("V10 u800\n纯神经（0搜索）", _aiMode == OpponentAiMode.V10PureNeural, SvWbTheme.AccentGold,
+            () => { _aiMode = OpponentAiMode.V10PureNeural; RefreshFirstPlayer(); UpdateStatus(); }));
+        _firstCol.AddChild(MakePickButton("V10 u800\n+必杀求解", _aiMode == OpponentAiMode.V10LethalAssist, SvWbTheme.StatusDanger,
+            () => { _aiMode = OpponentAiMode.V10LethalAssist; RefreshFirstPlayer(); UpdateStatus(); }));
         _firstCol.AddChild(MakePickButton("内置基础 AI\n（原版规则）", _aiMode == OpponentAiMode.BuiltInLegacy, SvWbTheme.AccentCyan,
             () => { _aiMode = OpponentAiMode.BuiltInLegacy; RefreshFirstPlayer(); UpdateStatus(); }));
     }
@@ -301,14 +355,18 @@ public partial class BattleSelectDialog : Control
         bool ready = _myDeck != null && _foeDeck != null;
         _startBtn.Disabled = !ready;
 
+        if (_myLeaderBtn != null)
+            _myLeaderBtn.Text = "我方主战：" + LeaderPortraitRegistry.DisplayNameOf(_myLeaderId);
+        if (_foeLeaderBtn != null)
+            _foeLeaderBtn.Text = "对手主战：" + LeaderPortraitRegistry.DisplayNameOf(_foeLeaderId);
+
         if (_status != null)
         {
             string aiText = OmegaBattleAiProvider.ModeDisplayName(_aiMode);
-            if (_aiMode != OpponentAiMode.BuiltInLegacy && !string.IsNullOrEmpty(_poolId))
+            if (_aiMode is OpponentAiMode.V10PureNeural or OpponentAiMode.V10LethalAssist)
             {
-                var pool = _store?.GetPoolRuntime(_poolId);
-                if (pool != null && !OmegaBattleAiProvider.IsPoolCompatible(pool, out string reason))
-                    aiText += "（此卡池将自动回退基础AI：" + reason + "）";
+                if (!V10BattleAgent.IsAvailable(out string v10Reason))
+                    aiText += "（V10 未就绪将回退基础AI：" + v10Reason + "）";
             }
 
             _status.Text = ready

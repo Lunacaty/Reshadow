@@ -27,10 +27,91 @@ public partial class BattleScreenRoot : Control
 {
     private GameSessionStore _store;
     private BattleSessionController _ctrl;
+    private bool _artPrefetchOwned;
+    private bool _skipArtPrefetchFixture;
+    private readonly Queue<int> _startupCircleHints=new();
+    private long _startupCircleDeadline,_startupCircleNext,_startupCircleMinFrame;
+
+    private void ConfigureStartupCircleHints(IEnumerable<ShadowverseFan.KernelV3.Ast.CardDef> known)
+    {
+        _startupCircleHints.Clear();
+        if(_authHost!=null||IsRemote||_ctrl?.IsReplayMode==true||
+            Array.Exists(OS.GetCmdlineUserArgs(),a=>a=="--legacy-startup-circle-warm"))return;
+        var ids=new HashSet<int>();
+        foreach(var d in known)
+        {
+            if(d==null)continue;
+            foreach(var icon in new[]{d.CrestDef,d.FaithDef,
+                d.Kind is ShadowverseFan.KernelV3.Ast.CardKind.Crest or ShadowverseFan.KernelV3.Ast.CardKind.Faith?d:null})
+            {
+                if(icon==null)continue;
+                int art=icon.ArtCardId>0?icon.ArtCardId:icon.CardId;
+                if(art>0&&ids.Add(art)&&_startupCircleHints.Count<8)_startupCircleHints.Enqueue(art);
+            }
+        }
+        long now=System.Diagnostics.Stopwatch.GetTimestamp();
+        _startupCircleNext=now+System.Diagnostics.Stopwatch.Frequency/4;
+        _startupCircleDeadline=now+3*System.Diagnostics.Stopwatch.Frequency;
+        _startupCircleMinFrame=(long)Engine.GetProcessFrames()+8;
+    }
+
+    private void WarmKnownCircleOnIdle()
+    {
+        if(!_artPrefetchOwned||_startupCircleHints.Count==0)return;
+        long now=System.Diagnostics.Stopwatch.GetTimestamp();
+        if(now>=_startupCircleDeadline){_startupCircleHints.Clear();return;}
+        if(now<_startupCircleNext||(long)Engine.GetProcessFrames()<_startupCircleMinFrame||_seq.Busy||_attacker!=null||_draggingCard!=null||_ctrl==null||_ctrl.IsFinished||
+            (_ctrl.IsWaitingForInput&&!_ctrl.IsInMulligan)||CardArtLoader.PrefetchPending)return;
+        // At most one cached source, no overlap with runnable base upload,
+        // once per 100 ms in startup only, no animation or user drag blocked.
+        _startupCircleNext=now+System.Diagnostics.Stopwatch.Frequency/10;
+        int art=_startupCircleHints.Dequeue();
+        if(!CardArtLoader.TryWarmKnownCachedCircle(art))_startupCircleHints.Enqueue(art);
+    }
+
+    private void StartBattleArtPrefetch(bool includeOtherDeck)
+    {
+        BoardUnitWidget.PrepareBoardArtRaster();
+        var args=OS.GetCmdlineUserArgs();
+        if(!Array.Exists(args,a=>a=="--legacy-fullscreen-atmosphere"))
+            ExtendedFullscreenAtmosphere.WarmupOnce(this);
+        _skipArtPrefetchFixture=Array.Exists(args,a=>a.StartsWith("--shot=",StringComparison.Ordinal))&&
+            Array.Exists(args,a=>a=="--no-art-prefetch");
+        if(_skipArtPrefetchFixture)return;
+        CardArtLoader.BeginBattlePrefetch();_artPrefetchOwned=true;
+        // A LOCAL versus-AI/director match knows both explicitly selected
+        // deck compositions, not their shuffled order. LAN preloads only
+        // the local selected deck. This cache never feeds model features.
+        var ownIds=(_myDeck?.Cards.Select(x=>x.cardId)??Enumerable.Empty<int>()).ToHashSet();
+        var ids=ownIds.Concat(includeOtherDeck?(_foeDeck?.Cards.Select(x=>x.cardId)??Enumerable.Empty<int>()):Enumerable.Empty<int>());
+        // Favor local-selected base artwork over known other-deck and public
+        // static dependency speculation. Stable ID order is not shuffle order.
+        var known=ids.Distinct().OrderByDescending(ownIds.Contains).ThenBy(x=>x)
+            .Select(id=>_ctrl.State.CardDefOf(id)).Where(d=>d!=null).ToArray();
+        foreach(var def in known)QueueVisibleArt(def,false,ownDeckBase:ownIds.Contains(def.CardId));
+        // Anticipate ONLY the explicit public token/alternate definitions of
+        // these same known selected decks; do not sample a future outcome.
+        var extra=PublicArtDependencies.Collect(known,id=>_ctrl.State.CardDefOf(id));
+        foreach(var def in extra)QueueVisibleArt(def,false);
+        ConfigureStartupCircleHints(known.Concat(extra));
+        if(Array.Exists(args,a=>a.StartsWith("--shot=",StringComparison.Ordinal)))
+            GD.Print($"[art-static-deps] known={known.Length} explicitCandidates={extra.Count}");
+    }
+
+    private void QueueVisibleArt(ShadowverseFan.KernelV3.Ast.CardDef def,bool evolved,bool urgent=false,bool ownDeckBase=false)
+    {
+        if(!_artPrefetchOwned||def==null)return;
+        using var timing=BattleFrameTrace.Measure("art.queueVisible");
+        int art=def.ArtCardId>0?def.ArtCardId:def.CardId;
+        bool boardClip=def.Kind is ShadowverseFan.KernelV3.Ast.CardKind.Follower or ShadowverseFan.KernelV3.Ast.CardKind.Amulet;
+        CardArtLoader.QueuePrefetch(art,def.PackId,evolved,urgent,ownDeckBase,prepareBoardClip:boardClip);
+    }
 
     private BattlefieldCanvas _field;
+    private BattleBackdropCanvas _battleBackdrop;
     private LeaderMedallionWidget _allyLeader;
     private LeaderMedallionWidget _foeLeader;
+    private LeaderEvolveOverlay _leaderEvolveOverlay;
     private RightCommandColumnWidget _rightCol;
     private TopLeftCardActionPanel _actionPanel;
     private Control _handLayer;
@@ -42,12 +123,18 @@ public partial class BattleScreenRoot : Control
     private readonly BoardAnimDirector _anims = new();
     private readonly AnimQueue _seq = new();
 
-    private bool _lastHitBySuperEvolved;
     private VBoxContainer _boardAlly;
     private VBoxContainer _boardFoe;
     private Button _pageBtn;
     private Button _menuBtn;
+    private Button _backdropModeBtn;
     private BattleVfxDirector _vfx;
+    private FullscreenEntryFxLayer _fullEntryFx;
+    private AttackFxProfile? _shotAttackProfile;
+    private Queue<EntryFxProfile> _shotEntryProfiles;
+    private bool _shotFxDiagnostics;
+    private bool _shotLegacyCombatBlocking;
+    private string _shotCombatRole;
     private MulliganOverlay _mulligan;
     private PendingChoiceOverlay _pending;
     private MatchResultOverlay _result;
@@ -63,8 +150,21 @@ public partial class BattleScreenRoot : Control
     private readonly Dictionary<long, Vector2> _unitTops = new();
     private readonly Dictionary<long, RuntimeEntity> _lastBoardEntities = new();
     private readonly Dictionary<long, BoardUnitWidget> _dyingProxies = new();
-    /// <summary>当前正由浮层攻击替身接管绘制的棋子 ID，防止攻击中途 RebuildBoards 重建出重复静止棋子。</summary>
-    private readonly HashSet<long> _hiddenAttackingIds = new();
+    private sealed class AttackHover
+    {
+        public BoardUnitWidget Actor;
+        public Vector2 Offset;
+        public float Scale = 1f;
+        public bool Defender, Returning;
+        public float MotionElapsed;
+        public Vector2 StartOffset, GoalOffset;
+        public float StartScale, GoalScale;
+    }
+    private readonly Dictionary<long, AttackHover> _hoveringAttackers = new();
+    private long _profiledHoverId = -1, _profiledDefenderId = -1;
+    private bool ProfileAttackPending => _vfx?.HasProfiledAttack == true;
+    private bool ProfileHoverPending(long id) => id >= 0 &&
+        (_profiledHoverId == id || _profiledDefenderId == id) && ProfileAttackPending;
 
     /// <summary>
     /// 未播伤害账本：entityId -> 需要**补回去**的生命值。
@@ -83,9 +183,18 @@ public partial class BattleScreenRoot : Control
     /// 暂时隐藏金框与进化身材加成。
     /// </summary>
     private readonly HashSet<long> _pendingEvolveVisual = new();
+    /// <summary>正在执行进化动画的棋子集合：演出期间临时提升到绝对 ZIndex=110，严格位于主战进化层(95)之上。</summary>
+    private readonly HashSet<long> _evolvingElevatedIds = new();
     private readonly HashSet<long> _pendingEnterIds = new();
+    private readonly HashSet<(int id, int serial)> _cinematicSpellCasts = new();
+    private readonly HashSet<(int id, int serial)> _cinematicEntryBatch = new();
+    private readonly HashSet<(int id, int serial)> _cinematicResultBatch = new();
+    // 行内顺序随演出推进。离场的棋子仍占位，即使没有可绘制的替身。
+    private readonly List<long>[] _visualRows = { new(), new() };
+    private readonly HashSet<long> _pendingLeaveIds = new();
     private readonly HashSet<long> _pendingDrawIds = new();
     private readonly HashSet<long> _pendingBarrierVisual = new();
+    private readonly Dictionary<long,int> _pendingCombatBarrierBreak = new();
     private readonly Dictionary<long, Vector2> _handVisualPos = new();
     private readonly Dictionary<long, Vector2> _handTargetPos = new();
 
@@ -136,6 +245,8 @@ public partial class BattleScreenRoot : Control
     /// </summary>
     public bool IsInputBlocked
         => _seq.HasBlocking
+        || _ctrl?.IsInMulligan == true
+        || (_ctrl?.IsDirectorMode == true && !_ctrl.IsMyTurn)
         || _ctrl?.IsReplayMode == true
         || _ctrl?.IsWaitingForInput == true
         || _ctrl?.IsFinished == true;
@@ -148,14 +259,18 @@ public partial class BattleScreenRoot : Control
     private double _replayTimer;
 
     public void Boot(GameSessionStore store, ConstructedDeck mine, ConstructedDeck foe,
-                     int firstPlayer = 0, OpponentAiMode aiMode = OpponentAiMode.OmegaFast)
+                     int firstPlayer = 0, OpponentAiMode aiMode = OpponentAiMode.V10PureNeural,
+                     string leaderOverride0 = null, string leaderOverride1 = null)
     {
+        DiyFxProfiles.RefreshInstalledPacks();
         _store = store;
         _myDeck = mine;
         _foeDeck = foe;
         _ctrl = new BattleSessionController(store, mine, foe, seed: 0,
                                             startInMulligan: true, firstPlayer: firstPlayer,
                                             aiMode: aiMode);
+        if (leaderOverride0 != null) _ctrl.SetLeaderCharacterOverride(0, leaderOverride0);
+        if (leaderOverride1 != null) _ctrl.SetLeaderCharacterOverride(1, leaderOverride1);
         BoardUnitWidget.CurrentController = _ctrl;
 
         _lastEventIdx = _ctrl.State.EventLog.Count;
@@ -164,15 +279,21 @@ public partial class BattleScreenRoot : Control
         Rebuild();
         RefreshOverlays();
         _actionPanel?.RefreshLiveView();
+        StartBattleArtPrefetch(includeOtherDeck:_authHost==null&&!IsRemote);
     }
 
     /// <summary>导演模式启动：双边手操 + 上帝视角明牌 + 牌库置顶/调牌 + 无限撤销 + AI 建议 + 一键保存标准回放。</summary>
-    public void BootDirector(GameSessionStore store, ConstructedDeck deck0, ConstructedDeck deck1, int firstPlayer = 0)
+    public void BootDirector(GameSessionStore store, ConstructedDeck deck0, ConstructedDeck deck1,
+                             int firstPlayer = 0,
+                             string leaderOverride0 = null, string leaderOverride1 = null)
     {
+        DiyFxProfiles.RefreshInstalledPacks();
         _store = store;
         _myDeck = deck0;
         _foeDeck = deck1;
         _ctrl = BattleSessionController.CreateDirector(store, deck0, deck1, firstPlayer);
+        if (leaderOverride0 != null) _ctrl.SetLeaderCharacterOverride(0, leaderOverride0);
+        if (leaderOverride1 != null) _ctrl.SetLeaderCharacterOverride(1, leaderOverride1);
         BoardUnitWidget.CurrentController = _ctrl;
 
         _lastEventIdx = _ctrl.State.EventLog.Count;
@@ -183,6 +304,7 @@ public partial class BattleScreenRoot : Control
         RefreshOverlays();
         _actionPanel?.RefreshLiveView();
         SyncDirectorBar();
+        StartBattleArtPrefetch(includeOtherDeck:true);
     }
 
     private void BuildDirectorUi()
@@ -203,15 +325,6 @@ public partial class BattleScreenRoot : Control
         _directorBar.Setup(n0, n1);
         _directorBar.LayoutAt(GetEffectiveViewportSize());
 
-        _directorBar.OnStartMatch += () =>
-        {
-            _ctrl.DirectorStartMatch();
-            SyncDirectorLeaders();
-            Rebuild();
-            RefreshOverlays();
-        _actionPanel?.RefreshLiveView();
-            SyncDirectorBar();
-        };
         _directorBar.OnOpenDeckEditor += pid =>
         {
             var modal = new DirectorDeckModal();
@@ -219,27 +332,24 @@ public partial class BattleScreenRoot : Control
             modal.Setup(_ctrl, pid, pid == 0 ? n0 : n1);
             modal.OnChanged += () =>
             {
+                if (_mulligan?.PlayerId == pid) _mulligan.RebuildCards();
                 Rebuild();
-                SyncDirectorBar();
             };
         };
         _directorBar.OnTogglePerspective += () =>
         {
             _ctrl.DirectorTogglePerspective();
-            SyncDirectorLeaders();
             Rebuild();
-            SyncDirectorBar();
         };
         _directorBar.OnUndo += () =>
         {
             if (_ctrl.DirectorUndo())
             {
                 _lastEventIdx = _ctrl.State.EventLog.Count;
-                _seq.Clear();
-                SyncDirectorLeaders();
+                ResetBoardAnimations();
+                _mulligan?.QueueFree();
+                _mulligan = null;
                 Rebuild();
-                RefreshOverlays();
-        _actionPanel?.RefreshLiveView();
                 SyncDirectorBar("↩ 已撤销上一步");
             }
             else
@@ -270,7 +380,8 @@ public partial class BattleScreenRoot : Control
 
     private void SyncDirectorLeaders()
     {
-        if (_ctrl == null || !_ctrl.IsDirectorMode) return;
+        if (!_ctrl.IsDirectorMode || _allyLeader?.Leader?.PlayerId == _ctrl.MyPlayerId) return;
+        _actionPanel?.HidePanel();
         _allyLeader?.Setup(_ctrl, _ctrl.MyPlayerId, false);
         _foeLeader?.Setup(_ctrl, 1 - _ctrl.MyPlayerId, true);
     }
@@ -280,6 +391,7 @@ public partial class BattleScreenRoot : Control
         if (_directorBar == null || !IsInstanceValid(_directorBar) || _ctrl == null) return;
         _directorBar.UpdateState(
             _ctrl.IsInMulligan,
+            _ctrl.IsWaitingForInput,
             _ctrl.State?.ActivePlayer ?? 0,
             _ctrl.MyPlayerId,
             _myDeck?.Name ?? "玩家 0",
@@ -291,8 +403,9 @@ public partial class BattleScreenRoot : Control
     /// <summary>回放模式启动：复用完整战场与动画，底部挂接回放控制条，支持单步/暂停/明牌/随时接管。</summary>
     public void BootReplay(GameSessionStore store, BattleReplayFile replay)
     {
+        DiyFxProfiles.RefreshInstalledPacks();
         _store = store;
-        _ctrl = new BattleSessionController(store, replay, OpponentAiMode.OmegaSearch);
+        _ctrl = new BattleSessionController(store, replay, OpponentAiMode.V10PureNeural);
         _myDeck = _ctrl.ReplayPlayer.Deck0;
         _foeDeck = _ctrl.ReplayPlayer.Deck1;
         BoardUnitWidget.CurrentController = _ctrl;
@@ -308,6 +421,7 @@ public partial class BattleScreenRoot : Control
         RefreshOverlays();
         _actionPanel?.RefreshLiveView();
         SyncReplayBar();
+        StartBattleArtPrefetch(includeOtherDeck:_ctrl.GodView);
     }
 
     private void BuildReplayUi(BattleReplayFile replay)
@@ -332,6 +446,7 @@ public partial class BattleScreenRoot : Control
             {
                 _ctrl.JumpReplayTo(0);
                 _lastEventIdx = _ctrl.State.EventLog.Count;
+                ResetBoardAnimations();
                 Rebuild();
             }
             _replayPlaying = !_replayPlaying;
@@ -349,6 +464,7 @@ public partial class BattleScreenRoot : Control
             if (_ctrl.StepReplayBackward())
             {
                 _lastEventIdx = _ctrl.State.EventLog.Count;
+                ResetBoardAnimations();
                 Rebuild();
                 SyncReplayBar();
             }
@@ -358,6 +474,7 @@ public partial class BattleScreenRoot : Control
             _replayPlaying = false;
             _ctrl.JumpReplayTo(step);
             _lastEventIdx = _ctrl.State.EventLog.Count;
+            ResetBoardAnimations();
             Rebuild();
             SyncReplayBar();
         };
@@ -397,7 +514,7 @@ public partial class BattleScreenRoot : Control
     private void TakeOverReplay(int humanPlayerId)
     {
         _replayPlaying = false;
-        _ctrl.TakeOverFromReplay(humanPlayerId, OpponentAiMode.OmegaSearch);
+        _ctrl.TakeOverFromReplay(humanPlayerId, OpponentAiMode.V10PureNeural);
         if (_replayBar != null && IsInstanceValid(_replayBar))
         {
             _replayBar.QueueFree();
@@ -420,6 +537,7 @@ public partial class BattleScreenRoot : Control
 
     private void RebuildGodHand()
     {
+        using var frameTrace=BattleFrameTrace.Measure("rebuild.godHand");
         if (_godHandLayer == null || !IsInstanceValid(_godHandLayer)) return;
         foreach (var ch in _godHandLayer.GetChildren()) ch.QueueFree();
         if (_ctrl == null || !_ctrl.GodView) return;
@@ -459,8 +577,10 @@ public partial class BattleScreenRoot : Control
     /// 快照到达时把状态铺进镜像再重绘，而不是本地结算。
     /// </summary>
     public void BootRemote(GameSessionStore store, ConstructedDeck mine, ConstructedDeck foe,
-                           ShadowverseFan.Ui.Net.RemoteBattleClient client, int firstPlayer = 0)
+                           ShadowverseFan.Ui.Net.RemoteBattleClient client, int firstPlayer = 0,
+                           string leaderOverride0 = null, string leaderOverride1 = null)
     {
+        DiyFxProfiles.RefreshInstalledPacks();
         _store = store;
         _myDeck = mine;
         _foeDeck = foe;
@@ -470,6 +590,8 @@ public partial class BattleScreenRoot : Control
         // ResolvedFirstPlayer 用服务端座位号，客机换算由调用方负责，这里原样传入。
         _ctrl = new BattleSessionController(store, mine, foe, seed: 0,
                                             startInMulligan: false, firstPlayer: firstPlayer);
+        if (leaderOverride0 != null) _ctrl.SetLeaderCharacterOverride(0, leaderOverride0);
+        if (leaderOverride1 != null) _ctrl.SetLeaderCharacterOverride(1, leaderOverride1);
         _ctrl.IsPvpMatch = true;
         _ctrl.RemoteClient = client;
         BoardUnitWidget.CurrentController = _ctrl;
@@ -488,6 +610,7 @@ public partial class BattleScreenRoot : Control
         Rebuild();
         RefreshOverlays();
         _actionPanel?.RefreshLiveView();
+        StartBattleArtPrefetch(includeOtherDeck:false);
 
         if (_remoteClient != null)
         {
@@ -526,11 +649,12 @@ public partial class BattleScreenRoot : Control
     /// </summary>
     public void BootHost(GameSessionStore store, ConstructedDeck mine, ConstructedDeck foe,
                          ShadowverseFan.KernelV3.Net.AuthoritativeMatchHost host,
-                         int firstPlayer = 0)
+                         int firstPlayer = 0,
+                         string leaderOverride0 = null, string leaderOverride1 = null)
     {
         _authHost = host;
         // 房主就是权威端 player0：ResolvedFirstPlayer 直接用服务端编号。
-        Boot(store, mine, foe, firstPlayer);
+        Boot(store, mine, foe, firstPlayer, OpponentAiMode.V10PureNeural, leaderOverride0, leaderOverride1);
         if (_ctrl != null) _ctrl.IsPvpMatch = true;
 
         // 联机不做本地换牌遮罩：双方直接进第 1 回合。
@@ -579,6 +703,7 @@ public partial class BattleScreenRoot : Control
 
     public override void _ExitTree()
     {
+        if(_artPrefetchOwned){CardArtLoader.EndBattlePrefetch();_artPrefetchOwned=false;}
         if (_remoteClient != null)
         {
             _remoteClient.SnapshotReceived -= OnRemoteSnapshot;
@@ -648,16 +773,19 @@ public partial class BattleScreenRoot : Control
 
     private void RefreshOverlays()
     {
+        using var frameTrace=BattleFrameTrace.Measure("rebuild.overlays");
         if (_ctrl == null) return;
         if (_ctrl.IsReplayMode) return;
 
-        // ① 换牌阶段（导演模式不弹遮罩，直接用顶部导演栏的「调牌库」定制起手并点「开始第 1 回合」）
-        if (_ctrl.IsInMulligan && !_ctrl.IsDirectorMode)
+        // ① 导演模式依次展示两位玩家的起手，顶部调牌库仍可用。
+        if (_ctrl.IsInMulligan)
         {
             if (_mulligan == null || !IsInstanceValid(_mulligan))
             {
                 _mulligan = new MulliganOverlay();
                 AddChild(_mulligan);
+                // Godot 的输入优先级按节点顺序决定，换牌遮罩要在导演栏下方。
+                if (_ctrl.IsDirectorMode) MoveChild(_mulligan, _directorBar.GetIndex());
                 _mulligan.Setup(_ctrl);
                 _mulligan.OnMulliganConfirmed += () => { _mulligan = null; Rebuild(); };
             }
@@ -735,26 +863,28 @@ public partial class BattleScreenRoot : Control
         SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
         Resized += LayoutBattlefield;
 
+        _battleBackdrop = new BattleBackdropCanvas();
+        AddChild(_battleBackdrop);
         _field = new BattlefieldCanvas { Controller = _ctrl };
         _field.OnCrestClicked += e => _actionPanel.ShowForEntity(e);
         AddChild(_field);
 
-        _foeLeader = new LeaderMedallionWidget();
-        _foeLeader.Setup(_ctrl, 1, true);
+        _foeLeader = new LeaderMedallionWidget { ZIndex = 5 };
+        _foeLeader.Setup(_ctrl, 1 - _ctrl.MyPlayerId, true);
         _foeLeader.OnLeaderClicked += () =>
         {
-            var ldr = _ctrl.Leader(1);
+            var ldr = _foeLeader.Leader;
             if (!_seq.Busy && _pending != null && IsInstanceValid(_pending)
                 && _pending.TryPickBoardOrHandEntity(ldr.EntityId)) return;
             _actionPanel.ShowForEntity(ldr);
         };
         AddChild(_foeLeader);
 
-        _allyLeader = new LeaderMedallionWidget();
-        _allyLeader.Setup(_ctrl, 0, false);
+        _allyLeader = new LeaderMedallionWidget { ZIndex = 5 };
+        _allyLeader.Setup(_ctrl, _ctrl.MyPlayerId, false);
         _allyLeader.OnLeaderClicked += () =>
         {
-            var ldr = _ctrl.Leader(0);
+            var ldr = _allyLeader.Leader;
             if (!_seq.Busy && _pending != null && IsInstanceValid(_pending)
                 && _pending.TryPickBoardOrHandEntity(ldr.EntityId)) return;
             _actionPanel.ShowForEntity(ldr);
@@ -766,6 +896,9 @@ public partial class BattleScreenRoot : Control
         // 早先这里也绑了 TryEvolve，点敌方 EP/SEP 球会触发我方进化。
         AddChild(_allyLeader);
 
+        _leaderEvolveOverlay = new LeaderEvolveOverlay();
+        AddChild(_leaderEvolveOverlay);
+
         _rightCol = new RightCommandColumnWidget();
         _rightCol.Setup(_ctrl);
         _rightCol.OnEndTurnClicked += () =>
@@ -773,7 +906,6 @@ public partial class BattleScreenRoot : Control
             if (IsInputBlocked) return;
             if (IsRemote) { RemoteEndTurn(); return; }
             _ctrl.EndTurn();
-            if (_ctrl.IsDirectorMode) SyncDirectorLeaders();
             Rebuild();
         };
         _rightCol.OnExtraPpClicked += () =>
@@ -791,7 +923,7 @@ public partial class BattleScreenRoot : Control
         _boardAlly = new VBoxContainer { MouseFilter = MouseFilterEnum.Pass };
         AddChild(_boardAlly);
 
-        _handLayer = new Control { MouseFilter = MouseFilterEnum.Pass };
+        _handLayer = new Control { MouseFilter = MouseFilterEnum.Pass, ZIndex = 30 };
         AddChild(_handLayer);
 
         _overlayLayer = new Control { MouseFilter = MouseFilterEnum.Ignore };
@@ -804,6 +936,10 @@ public partial class BattleScreenRoot : Control
 
         _vfx = new BattleVfxDirector();
         AddChild(_vfx);
+        var cinematicLayer = new CanvasLayer { Layer = 30 };
+        AddChild(cinematicLayer);
+        _fullEntryFx = new FullscreenEntryFxLayer();
+        cinematicLayer.AddChild(_fullEntryFx);
 
         _actionPanel = new TopLeftCardActionPanel();
         // 左上角面板的进化/超进化/启动/融合按钮同样受阻塞门禁约束。
@@ -828,6 +964,15 @@ public partial class BattleScreenRoot : Control
         _menuBtn.Pressed += () => OnExitToDecks?.Invoke();
         _menuBtn.Draw += () => DrawMenuIcon(_menuBtn);
         AddChild(_menuBtn);
+        // Lightweight, session-local accessibility/performance option. No match state changes.
+        _backdropModeBtn = new Button { Position = new Vector2(112, 32), CustomMinimumSize = new Vector2(72, 36),
+            TooltipText = "切换战场动态/静态背景" };
+        _backdropModeBtn.Size = new Vector2(72, 36);
+        _backdropModeBtn.AddThemeFontSizeOverride("font_size", 13);
+        SvWbTheme.StyleButton(_backdropModeBtn);
+        _backdropModeBtn.Pressed += () => { _battleBackdrop.SetMotionEnabled(!_battleBackdrop.MotionEnabled); UpdateBackdropModeButton(); };
+        AddChild(_backdropModeBtn);
+        UpdateBackdropModeButton();
 
         // 手牌收起与弹窗消隐统一由 _Input 判定。
         // 这里原本还绑了一句 _actionPanel.HidePanel()，会和 OnCrestClicked 抢时序：
@@ -846,6 +991,13 @@ public partial class BattleScreenRoot : Control
 
     public override void _Process(double delta)
     {
+        if(BattleFrameTrace.IsEnabled)BattleFrameTrace.BeginFrame((long)Engine.GetProcessFrames());
+        if(_artPrefetchOwned)
+        {
+            bool runnableBefore=CardArtLoader.PrefetchPending;
+            CardArtLoader.PumpPrefetch();
+            if(!runnableBefore)WarmKnownCircleOnIdle();
+        }
         float dt = (float)delta;
 
         // 房主端：主线程单线程出队执行客机网络指令，有指令被处理时只重绘本地画面、不再重入触发快照（177 号文档 一.1）
@@ -881,14 +1033,18 @@ public partial class BattleScreenRoot : Control
         }
 
         // 1. 第一层（无条件动画）：手牌拖拽跟随 + 手牌平滑让位 + 棋子瞄准浮动与轨道推进
+        // 钳制单帧步长 <= 50ms，防止偶发磁盘 I/O 尖峰一帧跳完随从进化翻面等短动画。
+        float animDt = Mathf.Min(dt, 0.05f);
         StepDragFollow(dt);
         StepHandSmoothLayout(dt);
-        _anims.Step(dt);
-        ApplyMotionsToWidgets();
+        _anims.Step(animDt);
+        StepHoverMotions(dt);
 
         // 2. 第二/三层（事件动画队列）：FIFO 推进
         bool wasBusy = _seq.Busy;
-        if (_seq.Step(dt))
+        bool stepped;
+        using(BattleFrameTrace.Measure("frame.queue")) stepped=_seq.Step(animDt);
+        if (stepped)
         {
             _boardAlly?.QueueRedraw();
             _boardFoe?.QueueRedraw();
@@ -896,17 +1052,25 @@ public partial class BattleScreenRoot : Control
                 if (IsInstanceValid(p)) p.QueueRedraw();
         }
 
+        // 在队列回调后统一同步，替身显隐与坐标换算在同一帧生效。
+        if (wasBusy && !_seq.Busy && !_ctrl.IsWaitingForInput
+            && _ctrl.State.CurrentCombatAttacker == null && _hoveringAttackers.Count != 0)
+            foreach (var id in _hoveringAttackers.Keys.ToArray()) EndAttackHover(id);
+        ApplyMotionsToWidgets();
+
         // 当队列刚好从 Busy 变为 Idle 时：立刻唤醒等待中的 Choose 弹窗、候选高亮或终局结算窗！
         if (_seq.Busy)
         {
-            _seqBusyElapsed += delta;
+            // Each successful movie/frame-progress pulse is evidence of a
+            // working blocking step, not a deadlocked animation. This lets
+            // multiple full 4s clips play serially without globally disabling
+            // the existing stuck-queue watchdog.
+            if(_fullEntryFx?.ConsumeProgressPulse()==true) _seqBusyElapsed=0;
+            else _seqBusyElapsed += delta;
             if (_seqBusyElapsed >= 8.0)
             {
                 BattleSessionController.LogAiDiag($"动画队列持续 Busy 超过 8.0s（Pending={_seq.PendingCount}），强制清空防界面假死");
-                _seq.Clear();
-                _seqBusyElapsed = 0;
-                _pendingDrawIds.Clear();
-                _hiddenAttackingIds.Clear();
+                ResetBoardAnimations();
                 Rebuild();
             }
         }
@@ -945,6 +1109,7 @@ public partial class BattleScreenRoot : Control
             StepOpponentIfNeeded(delta);
         }
         UpdateAimLine();
+        BattleFrameTrace.EndFrame();
     }
 
     /// <summary>出牌判定线：距窗口底部恒定 220px，随视口高度走。</summary>
@@ -954,8 +1119,20 @@ public partial class BattleScreenRoot : Control
         {
             var vp = Size;
             if (vp.Y <= 0f) vp = GetViewportRect().Size;
-            return BattleSessionController.HandZoneTopYFor(vp.Y);
+            return PlayLineYFor(vp.Y);
         }
+    }
+
+    internal static float PlayLineYFor(float viewportHeight)
+    {
+        float h = viewportHeight > 0f ? viewportHeight : DesignH;
+        float previousLine = BattleSessionController.HandZoneTopYFor(h);
+        // Keep the UI drop boundary beyond the visible allied pieces,
+        // but before the ordinary hand tray. Rules still validate the action.
+        float boardBottom = (BattlefieldCanvas.ArenaCenter.Y + AllyRowGap) * h / DesignH
+                            + BoardUnitWidget.UnitH * .5f;
+        float handLimit = Mathf.Max(previousLine, h - HandTrayBottomGap - 126f - 14f - 8f);
+        return Mathf.Clamp(boardBottom + 10f, previousLine, handLimit);
     }
 
     private void UpdateAimLine()
@@ -983,12 +1160,14 @@ public partial class BattleScreenRoot : Control
         // 联机模式下绝不跑本地 AI：
         // 房主的 _remoteClient 为 null，回合切到客机时这段会把客机当 AI 操作，
         // 替对手乱出牌；客机自己也不该有任何本地推进。
-        if (IsRemote || _authHost != null) return;
+        // 导演切去查看另一方时只改变视角，不能触发自动行动或抢回操作权。
+        if (IsRemote || _authHost != null || _ctrl?.IsDirectorMode == true) return;
         StepOpponentIfNeededCore(delta);
     }
 
     private void StepOpponentIfNeededCore(double delta)
     {
+        using var frameTrace=BattleFrameTrace.Measure("ai.main");
         if (_ctrl == null || _ctrl.IsFinished || _ctrl.IsReplayMode) { _aiThinkTask = null; _aiThinkElapsed = 0; return; }
         if (_ctrl.IsInMulligan) return;
 
@@ -1025,7 +1204,7 @@ public partial class BattleScreenRoot : Control
                 }
                 else
                 {
-                    _ctrl.ResolveAiPendingIfAny();
+                    using(BattleFrameTrace.Measure("ai.pendingChoice"))_ctrl.ResolveAiPendingIfAny();
                 }
                 Rebuild();
                 return;
@@ -1055,7 +1234,8 @@ public partial class BattleScreenRoot : Control
                 var res = _aiThinkTask.IsCompletedSuccessfully ? _aiThinkTask.Result : (null, -1, true, -1, -1);
                 _aiThinkTask = null;
                 _aiThinkElapsed = 0;
-                _ctrl.CommitOpponentAction(res.Pool, res.Idx, res.Fallback, res.SnapTurn, res.SnapEvents);
+                using(BattleFrameTrace.Measure("ai.commit"))
+                    _ctrl.CommitOpponentAction(res.Pool, res.Idx, res.Fallback, res.SnapTurn, res.SnapEvents);
                 Rebuild();
                 return;
             }
@@ -1069,11 +1249,13 @@ public partial class BattleScreenRoot : Control
             _aiThinkElapsed = 0;
 
             var ctrlRef = _ctrl;
+            var snapshotTrace=BattleFrameTrace.Measure("ai.snapshot");
             var snap = ctrlRef.PrepareOpponentThinkSnapshot();
+            snapshotTrace.Dispose();
             if (snap == null)
             {
                 // 仅剩 0~1 个合法动作、无 Omega 权重或非搜索模式：主线程直接瞬间执行，零线程开销
-                ctrlRef.StepOpponentTurn(skipOmegaSearch: true);
+                using(BattleFrameTrace.Measure("ai.direct"))ctrlRef.StepOpponentTurn(skipOmegaSearch: true);
                 Rebuild();
                 return;
             }
@@ -1102,6 +1284,8 @@ public partial class BattleScreenRoot : Control
 
     public void Rebuild(bool broadcastToGuest)
     {
+        using var frameTrace=BattleFrameTrace.Measure("rebuild.total");
+        SyncDirectorLeaders();
         LayoutBattlefield();
         ConsumeNewEventsToVfx();
         RebuildBoards();
@@ -1212,14 +1396,14 @@ public partial class BattleScreenRoot : Control
         Vector2 arena = new(BattlefieldCanvas.ArenaCenter.X * sx,
                             BattlefieldCanvas.ArenaCenter.Y * sy);
 
-        const float sep = 14f;
+        const float sep = UnitSpacing;
         float totalW = count <= 0 ? BoardUnitWidget.UnitW
                      : count * BoardUnitWidget.UnitW + (count - 1) * sep;
         float startX = arena.X - totalW * 0.5f;
 
         float halfUnit = BoardUnitWidget.UnitH * 0.5f;
         // 与 LayoutBattlefield 共用常量，绝不再各写一个数字。
-        float rowY = playerId == 1
+        float rowY = playerId != _ctrl.MyPlayerId
             ? arena.Y - FoeRowGap * sy - halfUnit
             : arena.Y + AllyRowGap * sy - halfUnit;
 
@@ -1228,52 +1412,88 @@ public partial class BattleScreenRoot : Control
 
     private void RebuildBoards()
     {
-        foreach (var c in _boardAlly.GetChildren()) c.QueueFree();
-        foreach (var c in _boardFoe.GetChildren()) c.QueueFree();
+        using var frameTrace=BattleFrameTrace.Measure("rebuild.boards");
+        _anims.SafeAimPose = SafeAimPose;
+        // QueueFree 延迟到帧末，先摘下旧行，避免本帧继续参与排版和命中。
+        using(BattleFrameTrace.MeasureManaged("boards.removeRows"))
+        foreach (var host in new[] { _boardAlly, _boardFoe })
+            foreach (var row in host.GetChildren())
+            {
+                host.RemoveChild(row);
+                row.QueueFree();
+            }
 
         AddBoardRow(_boardFoe, 1 - _ctrl.MyPlayerId);
         AddBoardRow(_boardAlly, _ctrl.MyPlayerId);
-        ApplyMotionsToWidgets();
+        using(BattleFrameTrace.MeasureManaged("boards.applyMotions"))
+            ApplyMotionsToWidgets();
+    }
+
+    // 就绪光和合法攻击分开。敌方空场或全潜行时仍可显示突进，但不能拖出非法攻击。
+    private bool HasUnusedRush(RuntimeEntity unit)
+    {
+        if (unit.Def?.Kind != ShadowverseFan.KernelV3.Ast.CardKind.Follower || _ctrl.IsWaitingForInput || _ctrl.IsFinished || _ctrl.IsInMulligan)
+            return false;
+        var state = _ctrl.State;
+        bool Has(string name) => state.HasEffectiveKeyword(unit, state.Schema.Keyword(name));
+        bool entered = unit.EnteredTurn >= state.PlayerTurnNumber(unit.PlayerId);
+        if (!Has("rush") && !(entered && (unit.IsEvolved || unit.IsSuperEvolved))) return false;
+        if (Has("cannot_attack") || Has("cannot_attack_followers") || (Has("maneuver") && !unit.IsManeuvering))
+            return false;
+        if (!state.Rules.AllowZeroDamageAttacks && (Has("combat_damage_by_life") ? unit.Life : unit.Attack) <= 0)
+            return false;
+        int limit = unit.KeywordValues.GetValueOrDefault(state.Schema.Keyword("max_attacks_per_turn"), 1);
+        return unit.AttacksThisTurn < limit;
     }
 
     private void AddBoardRow(VBoxContainer host, int playerId)
     {
-        var row = new HBoxContainer
+        HBoxContainer row;
+        List<RuntimeEntity> boardList;
+        using(BattleFrameTrace.MeasureManaged("boards.rowCreate"))
+        {
+        row = new HBoxContainer
         {
             Alignment = BoxContainer.AlignmentMode.Center,
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
         };
-        row.AddThemeConstantOverride("separation", 14);
+        row.AddThemeConstantOverride("separation", UnitSpacing);
         host.AddChild(row);
 
-        var boardList = _ctrl.Board(playerId).Take(5).ToList();
+        boardList = _ctrl.Board(playerId).Take(5).ToList();
+        }
         int count = boardList.Count;
 
         for (int i = 0; i < count; i++)
         {
             var e = boardList[i];
+            using(BattleFrameTrace.MeasureManaged("boards.position"))
+            {
             _lastBoardEntities[e.EntityId] = e;
 
             Vector2 topLeft = ComputeSlotTopLeft(playerId, i, count);
 
-            // 取「上一帧的真实视觉位置」：旧槽位 + 尚未走完的 LayoutOffset。
-            //
-            // 只比 _unitTops 是不够的 —— 连续两次 Rebuild 之间，上一轮
-            // PlayLayoutReflow 可能才走到一半，此时旧槽位已经写成新值了，
-            // 再按它判断就会把「还在滑动的随从」当成没动过，位移直接吞掉。
-            Vector2 prevVisualTop = _unitTops.TryGetValue(e.EntityId, out var oldSlotTop)
-                ? oldSlotTop + _anims.MotionOf(e.EntityId).LayoutOffset
-                : topLeft;
-
-            bool movedSlot = _unitTops.ContainsKey(e.EntityId)
-                             && prevVisualTop.DistanceTo(topLeft) > 1f;
-
+            // 仅在容器基准槽位变动时换算坐标，保留拖拽高度与正在播放的重排进度。
+            if (_unitTops.TryGetValue(e.EntityId, out var oldTop) && oldTop != topLeft)
+            {
+                _anims.RebaseLayout(e.EntityId, oldTop - topLeft);
+                if (_dyingProxies.TryGetValue(e.EntityId, out var proxy)) proxy.Position = topLeft;
+            }
             _unitTops[e.EntityId] = topLeft;
             _unitCenters[e.EntityId] = topLeft + new Vector2(BoardUnitWidget.UnitW * 0.5f,
                                                              BoardUnitWidget.UnitH * 0.5f);
 
-            var w = new BoardUnitWidget();
-            w.BindDirector(_anims);
+            }
+
+            BoardUnitWidget w;
+            using(BattleFrameTrace.MeasureManaged("boards.widgetInitSetup"))
+            {
+                w = new BoardUnitWidget();
+                w.BindDirector(_anims);
+            }
+            bool canAtk,selected,canAtkLeader,rushOnly;
+            using(BattleFrameTrace.MeasureManaged("boards.legality"))
+            {
             int oppId = 1 - playerId;
             bool isActiveSide = _ctrl?.State != null && playerId == _ctrl.State.ActivePlayer;
             bool canAtkFace = isActiveSide && _ctrl?.Runner?.Combat != null
@@ -1281,34 +1501,26 @@ public partial class BattleScreenRoot : Control
                               && _ctrl.Runner.Combat.CanAttackIgnoringWard(e, _ctrl.State.Players[oppId].Leader);
             bool canAtkFollower = isActiveSide && !canAtkFace && _ctrl?.Runner?.Combat != null
                                   && _ctrl.State.Players[oppId].Board.Any(t => _ctrl.Runner.Combat.CanAttack(e, t, out _));
-            bool canAtk = playerId == 0 ? _ctrl.CanAttackWith(e) : (canAtkFace || canAtkFollower);
-            bool selected = _actionPanel != null && _actionPanel.Visible
+            // Preserve the original single side comparison and conditional
+            // native read at this exact point; first own widget can pay for
+            // the legal-action cache that subsequent widgets reuse.
+            bool ownSide = playerId == _ctrl.MyPlayerId;
+            using(BattleFrameTrace.MeasureManaged(ownSide
+                ? (i==0?"boards.canAttackOwnFirst":"boards.canAttackOwnRest")
+                : "boards.canAttackOther"))
+                canAtk = ownSide ? _ctrl.CanAttackWith(e) : (canAtkFace || canAtkFollower);
+            selected = _actionPanel != null && _actionPanel.Visible
                             && _actionPanel.BoundEntity != null
                             && _actionPanel.BoundEntity.Zone == ZoneRef.Board
                             && _actionPanel.BoundEntity.EntityId == e.EntityId;
-            bool canAtkLeader = canAtk && canAtkFace;
-            w.Setup(e, selected, canAtk, canAtkLeader);
-
-            if (movedSlot)
-            {
-                _anims.PinAtOldSlot(e.EntityId, prevVisualTop, topLeft);
-
-                // 两种重排语义完全不同，必须分开处理：
-                //   · 有人阵亡：先钉住，等离场动画播完再由 TriggerBoardReflow 合拢；
-                //   · 新随从入场挤压：本侧没有阵亡替身，当场滑开让位。
-                // 早先不分情况一律等 TriggerBoardReflow，而它只在 OnDestroy/OnBanish
-                // 触发 —— 新随从入场时旧随从被永久钉死，和第 4 个随从叠在一起。
-                bool hasDyingOnThisSide = _dyingProxies.Values.Any(
-                    p => p != null && IsInstanceValid(p)
-                         && p.Entity != null && p.Entity.PlayerId == playerId);
-                bool hasPendingEnterOnThisSide = boardList.Any(u => _pendingEnterIds.Contains(u.EntityId));
-                if (!hasDyingOnThisSide && !hasPendingEnterOnThisSide)
-                    _anims.PlayLayoutReflow(new[] { (long)e.EntityId }, 0.20f);
+            canAtkLeader = canAtk && canAtkFace;
+            rushOnly = isActiveSide && !canAtk && !canAtkFace && HasUnusedRush(e);
             }
-            w.ApplyMotion(_anims.MotionOf(e.EntityId));
-            if (_hiddenAttackingIds.Contains(e.EntityId))
-                w.SuppressDraw = true;
+            using(BattleFrameTrace.MeasureManaged("boards.widgetInitSetup"))
+                w.Setup(e, selected, canAtk, canAtkLeader, rushOnly);
 
+            using(BattleFrameTrace.MeasureManaged("boards.callbacks"))
+            {
             w.OnClicked = ent =>
             {
                 // 本次点击被「选择目标」消费时必须返回 true：
@@ -1351,8 +1563,12 @@ public partial class BattleScreenRoot : Control
             };
             w.OnDragAttackReleased += (ent, pos) => ReleaseAttack(pos);
 
-            row.AddChild(w);
+            }
+            using(BattleFrameTrace.MeasureManaged("boards.addChild"))
+                row.AddChild(w);
         }
+        using(BattleFrameTrace.MeasureManaged("boards.reflow"))
+            TriggerBoardReflow(playerId);
     }
 
     /// <summary>
@@ -1367,25 +1583,8 @@ public partial class BattleScreenRoot : Control
 
         RuntimeEntity ent = null;
 
-        // 195 号文档 修改 2（双保险）：
-        // 若 _lastBoardEntities 里已有该实体，且死亡事件带了快照，
-        // 强制把血量/攻防对齐到快照值。
-        //
-        // 有了 MaterializeEntity 的原位复用，此时两者本该是同一对象；
-        // 但多包快照、分步快照等边缘路径仍可能出现偏差，
-        // 一旦带着「受击前的满血」去叠 _pendingLifeDelta，就会凭空多出 +dmg。
-        if (_lastBoardEntities.TryGetValue(entityId, out ent) && ent != null
-            && subjRef?.Snapshot != null)
-        {
-            // 195 号文档原稿：无条件对齐，不加任何「有效性」判断。
-            // 这里多一个 if 就会在边界情况（如快照 Life/MaxLife 同为 0）下
-            // 放过满血实体，让 _pendingLifeDelta 再叠一次伤害 —— 正是要修的 bug。
-            var fixSn = subjRef.Value.Snapshot;
-            ent.Life = fixSn.Life;
-            ent.MaxLife = fixSn.MaxLife;
-            ent.Attack = fixSn.Attack;
-        }
-        else if (ent == null && subjRef?.Snapshot != null)
+        // 替身只读事件快照，不回写已移区或再次入场的真实实体。
+        if (subjRef?.Snapshot != null)
         {
             var sn = subjRef.Value.Snapshot;
             var def = sn.Def ?? _ctrl.State.CardDefOf(sn.CardId);
@@ -1404,9 +1603,16 @@ public partial class BattleScreenRoot : Control
                     Cost = sn.Cost,
                     IsEvolved = sn.IsEvolved,
                     IsSuperEvolved = sn.IsSuperEvolved,
+                    IsSilenced = sn.IsSilenced,
+                    BoardEntryOrder = sn.BoardEntryOrder,
                 };
+                ent.Keywords.UnionWith(sn.Keywords);
+                ent.Traits.UnionWith(sn.Traits);
+                foreach (var (key, value) in sn.Counters) ent.Counters[key] = value;
+                foreach (var (key, value) in sn.KeywordValues) ent.KeywordValues[key] = value;
             }
         }
+        ent ??= _lastBoardEntities.GetValueOrDefault(entityId);
         if (ent?.Def == null) return;
 
         int pid = ent.PlayerId >= 0 ? ent.PlayerId : 1;
@@ -1414,6 +1620,9 @@ public partial class BattleScreenRoot : Control
             ? t0
             : ComputeSlotTopLeft(pid, 0, 1);
 
+        // 同批入场即离场的单位没有容器槽位，在真正入场时再计算视觉位置。
+        _unitTops[entityId] = topLeft;
+        _unitCenters[entityId] = topLeft + new Vector2(BoardUnitWidget.UnitW, BoardUnitWidget.UnitH) * 0.5f;
         var proxy = new BoardUnitWidget();
         proxy.BindDirector(_anims);
         proxy.Setup(ent, false, false);
@@ -1421,20 +1630,32 @@ public partial class BattleScreenRoot : Control
         proxy.Position = topLeft;
         proxy.ZIndex = 52;
         proxy.ApplyMotion(_anims.MotionOf(entityId));
-        if (_hiddenAttackingIds.Contains(entityId))
+        if (_hoveringAttackers.ContainsKey(entityId))
             proxy.SuppressDraw = true;
         _overlayLayer.AddChild(proxy);
         _dyingProxies[entityId] = proxy;
     }
 
-    private void RemoveDyingProxy(long entityId)
+    private void FinishDeparture(long entityId, int ownerPid)
     {
+        if(_shotFxDiagnostics)GD.Print($"[combat-show] departure-end id={entityId} frame={Engine.GetProcessFrames()}");
         if (_dyingProxies.TryGetValue(entityId, out var proxy))
         {
             if (IsInstanceValid(proxy)) proxy.QueueFree();
             _dyingProxies.Remove(entityId);
         }
         _anims.Clear(entityId);
+        _pendingLeaveIds.Remove(entityId);
+        _visualRows[ownerPid].Remove(entityId);
+        if (_pendingEnterIds.Contains(entityId))
+            _anims.PrepareEnter(entityId, BoardUnitWidget.UnitH);
+        else
+        {
+            _unitTops.Remove(entityId);
+            _unitCenters.Remove(entityId);
+            _lastBoardEntities.Remove(entityId);
+        }
+        TriggerBoardReflow(ownerPid);
     }
 
     private Vector2 CenterOf(EntityRef? r, int fallbackPlayerId)
@@ -1442,7 +1663,12 @@ public partial class BattleScreenRoot : Control
         if (r != null)
         {
             long id = r.Value.EntityId;
-            if (_unitCenters.TryGetValue(id, out var c)) return c;
+            if (_unitCenters.TryGetValue(id, out var c))
+            {
+                c += _anims.MotionOf(id).LayoutOffset;
+                if (_hoveringAttackers.TryGetValue(id, out var hover)) c += hover.Offset;
+                return c;
+            }
             // 手牌区精确命中：减费/增幅特效直接播在该手牌中心，不再回落到主战者身上
             foreach (var (rect, card) in _handHitRects)
                 if (card != null && card.EntityId == id)
@@ -1466,72 +1692,98 @@ public partial class BattleScreenRoot : Control
         var leader = _ctrl?.Leader(playerId);
         if (leader != null && _unitCenters.TryGetValue(leader.EntityId, out var lp))
             return lp;
-        var w = playerId == 0 ? _allyLeader : _foeLeader;
+        var w = playerId == _ctrl.MyPlayerId ? _allyLeader : _foeLeader;
         if (w != null && IsInstanceValid(w))
-            return w.Position + w.Size * 0.5f;
-        return new Vector2(595f, playerId == 0 ? 650f : 65f);
+            return w.PortraitCenterInParent;
+        return new Vector2(595f, playerId == _ctrl.MyPlayerId ? 650f : 65f);
     }
 
     /// <summary>
     /// 消费 BattleState.EventLog 中新增的事件并排入 _seq 队列。
     /// 注意：先在 RebuildBoards 之前消费事件，这样刚阵亡的随从坐标和实体快照仍在，可生成 DyingProxy！
-    /// 同时预先计算本轮在场随从的精确坐标，供新入场随从使用。
+    /// 入场者的视觉位置到对应的队列步骤才确定。
     /// </summary>
     private void ConsumeNewEventsToVfx()
     {
+        using var frameTrace=BattleFrameTrace.Measure("rebuild.consumeEvents");
         if (_vfx == null || _ctrl?.State == null) return;
 
-        // 只登记实体，**绝不在这里覆盖 _unitTops**。
-        //
-        // 早先这段会把每个存活随从的槽位按「当前棋盘」重算一遍写回去，
-        // 而阵亡随从已经不在 Board 里了 —— 它们死前的座位就此丢失，
-        // EnsureDyingProxy 拿不到旧坐标、幸存者也判定不出自己「原来在哪」，
-        // 离场动画与新槽位之间的那段过渡就此断掉。
-        // 坐标一律由 RebuildBoards / RelayoutBoardAnimated 负责。
-        for (int pid = 0; pid <= 1; pid++)
-            foreach (var e in _ctrl.Board(pid).Take(5).ToList())
-                _lastBoardEntities[e.EntityId] = e;
-
         var log = _ctrl.State.EventLog;
-        var batch = new List<VmEvent>(Math.Max(0, log.Count - _lastEventIdx));
-        for (int i = _lastEventIdx; i < log.Count; i++) batch.Add(log[i]);
+        if (_ctrl.IsDirectorMode && _ctrl.IsInMulligan)
+        {
+            // 换牌与调牌库直接刷新起手，避免把先手的补牌动画带到后手视角。
+            _lastEventIdx = log.Count;
+            return;
+        }
+        List<VmEvent> batch;
+        using(BattleFrameTrace.MeasureManaged("events.batchCopy"))
+        {
+            batch = new List<VmEvent>(Math.Max(0, log.Count - _lastEventIdx));
+            for (int i = _lastEventIdx; i < log.Count; i++) batch.Add(log[i]);
+        }
+        // Ahead of queued reveal, decode only public/own-visible art.
+        // No inspection of unseen opponent hand, shuffled deck or future cards.
+        if(_artPrefetchOwned&&batch.Count>0)
+        using(BattleFrameTrace.Measure("art.prefetchEvents"))
+        {
+        var requestedArt=new HashSet<(int id,string pack,bool evolved)>();
+        void RequestOnce(ShadowverseFan.KernelV3.Ast.CardDef d,bool evolved)
+        {
+            if(d==null||!_artPrefetchOwned)return;
+            // This event was already visible to the local viewer; urgent
+            // admission outranks only unused future texture speculation.
+            if(requestedArt.Add((d.ArtCardId>0?d.ArtCardId:d.CardId,d.PackId,evolved)))QueueVisibleArt(d,evolved,urgent:true);
+        }
+        foreach(var ev in batch)
+        {
+            if(ev.Subject?.Snapshot is not {} snap)continue;
+            bool visibleDraw=ev.Kind==CoreEvent.OnDraw&&
+                (snap.PlayerId==_ctrl.MyPlayerId||_ctrl.GodView);
+            bool publicPlay=ev.Kind is CoreEvent.OnPlay or CoreEvent.OnEnterField or CoreEvent.OnEvolve or CoreEvent.OnSuperEvolve;
+            if(!visibleDraw&&!publicPlay)continue;
+            if(!visibleDraw&&IsHiddenFromLocalViewer(ev.Subject))continue;
+            var visibleDef=snap.Def??_ctrl.State.CardDefOf(snap.CardId);
+            RequestOnce(visibleDef,ev.Kind is CoreEvent.OnEvolve or CoreEvent.OnSuperEvolve);
+            // The remaining observed >50 ms frame was a first evolved-art
+            // decode. Once a follower is visibly on board, its evolved art
+            // is already a public asset; prepare it before a later evolution.
+            if(ev.Kind==CoreEvent.OnEnterField&&visibleDef?.Kind==ShadowverseFan.KernelV3.Ast.CardKind.Follower)
+                RequestOnce(visibleDef,true);
+        }
+        }
 
-        // 为同批次中「入场后又立刻离场」的短命随从（如久苑 10 费爆能强化招式神再献祭）
-        // 预先分配互不重叠的独立棋盘槽位，避免所有短命随从被当成不存在或挤在同一个点上。
-        var ephemeralIds = new HashSet<long>();
-        var ephemeralByOwner = new Dictionary<int, List<long>> { [0] = new(), [1] = new() };
-        var aliveBoardIds = new HashSet<long>();
-        for (int pid = 0; pid <= 1; pid++)
-            foreach (var e in _ctrl.Board(pid)) aliveBoardIds.Add(e.EntityId);
-
+        // 破坏快照通常停在 Board，放逐/回手快照则已经移区。先登记占位，再重建最终棋盘。
+        // 普通离场（如洗回牌库）也有 OnLeaveField，但不能和专用事件重复演出。
+        HashSet<int?> departures;
+        using(BattleFrameTrace.MeasureManaged("events.departures"))
+        {
+        departures = batch.Where(e => e.Kind is CoreEvent.OnDestroy or CoreEvent.OnBanish or CoreEvent.OnReturnToHand)
+                              .Select(e => e.Subject?.EntityId).ToHashSet();
+        var beforeReset = new Dictionary<int, EntityRef>();
         foreach (var ev in batch)
         {
-            if (ev.Kind != CoreEvent.OnEnterField || ev.Subject == null) continue;
-            if (IsCrestEvent(ev)) continue;
-            long eid = ev.Subject.Value.EntityId;
-            if (eid < 0 || aliveBoardIds.Contains(eid) || !ephemeralIds.Add(eid)) continue;
-            int pid = ev.Subject.Value.Snapshot?.PlayerId ?? (ev.PlayerId >= 0 ? ev.PlayerId : 0);
-            if (!ephemeralByOwner.ContainsKey(pid)) ephemeralByOwner[pid] = new();
-            ephemeralByOwner[pid].Add(eid);
-        }
-        foreach (var (pid, eids) in ephemeralByOwner)
-        {
-            if (eids.Count == 0) continue;
-            int aliveCnt = _ctrl.Board(pid).Count;
-            int totalSlots = Math.Clamp(aliveCnt + eids.Count, eids.Count, 5);
-            int startSlot = Math.Max(0, totalSlots - eids.Count);
-            for (int k = 0; k < eids.Count; k++)
+            if (ev.Subject is not { } subject || subject.EntityId < 0) continue;
+            if (ev.Kind == CoreEvent.OnLeaveField) beforeReset[subject.EntityId] = subject;
+            int id = subject.EntityId;
+            bool fromBoard = ev.Kind switch
             {
-                int slot = Math.Min(totalSlots - 1, startSlot + k);
-                Vector2 tl = ComputeSlotTopLeft(pid, slot, totalSlots);
-                _unitTops[eids[k]] = tl;
-                _unitCenters[eids[k]] = tl + new Vector2(BoardUnitWidget.UnitW * 0.5f, BoardUnitWidget.UnitH * 0.5f);
-            }
+                CoreEvent.OnDestroy => subject.Snapshot?.Zone == ZoneRef.Board || _unitTops.ContainsKey(id),
+                CoreEvent.OnBanish => ev.SecondaryAmount == (int)ZoneRef.Board || subject.Snapshot?.Zone == ZoneRef.Board,
+                CoreEvent.OnReturnToHand => true,
+                CoreEvent.OnLeaveField => !departures.Contains(id) && (_unitTops.ContainsKey(id)
+                    || batch.Any(e => e.Kind == CoreEvent.OnEnterField && e.Subject?.EntityId == id && !IsCrestEvent(e))),
+                _ => false,
+            };
+            if (fromBoard && _pendingLeaveIds.Add(id))
+                EnsureDyingProxy(id, beforeReset.GetValueOrDefault(id, subject));
+        }
         }
 
         // 敌方（或回放观战时的双方 AI）从手牌打出随从/护符时，内核先发 OnEnterField 再发 OnPlay；
         // 视觉上必须先悬浮展示打出的牌（OnPlay），再让棋子入场现身（OnEnterField），
-        // 同时立刻把该棋子置为隐身预备态（PrepareEnter），避免卡面还没展示完棋子就先蹦出来。
+        List<VmEvent> visualBatch;
+        using(BattleFrameTrace.MeasureManaged("events.visualFilter"))
+        {
         for (int i = 0; i < batch.Count; i++)
         {
             if (batch[i].Kind != CoreEvent.OnPlay) continue;
@@ -1543,7 +1795,6 @@ public partial class BattleScreenRoot : Control
             {
                 if (batch[j].Kind == CoreEvent.OnEnterField && (batch[j].Subject?.EntityId ?? -1) == playEid)
                 {
-                    _anims.PrepareEnter(playEid, BoardUnitWidget.UnitH);
                     var playEv = batch[i];
                     batch.RemoveAt(i);
                     batch.Insert(j, playEv);
@@ -1554,16 +1805,40 @@ public partial class BattleScreenRoot : Control
 
         // 先过滤掉无视觉表现的纯内核计数/触发事件（如 OnBuff / OnRallyCount / 普通计数器变更），
         // 避免这些隐形事件把同一实体发出的连续周期性动作序列（如阿玛利亚的 增益+守护 × 4）错误打断！
-        var visualBatch = new List<VmEvent>(batch.Count);
+        visualBatch = new List<VmEvent>(batch.Count);
         foreach (var ev0 in batch)
         {
-            if (HasVisualEffect(ev0))
+            if (HasVisualEffect(ev0) || (ev0.Kind == CoreEvent.OnLeaveField
+                && !departures.Contains(ev0.Subject?.EntityId) && _pendingLeaveIds.Contains(ev0.Subject?.EntityId ?? -1)))
                 visualBatch.Add(ev0);
         }
 
+        }
+
+        _cinematicEntryBatch.Clear();
+        _cinematicResultBatch.Clear();
+        using(BattleFrameTrace.MeasureManaged("events.enqueue"))
         for (int i = 0; i < visualBatch.Count; i++)
         {
             var ev = visualBatch[i];
+            // Native visual fences bound direct results. Never consume
+            // unrecognized events or look past another attack/clash.
+            if(IsCombatFence(ev,"combat_clash"))
+            {
+                int end=FindDirectCombatExchangeEnd(visualBatch,i);
+                EnqueueCombatCasts(ev,end>=0?visualBatch[end].SecondaryAmount:0);
+                if(end>=0)
+                {
+                    var direct=visualBatch.GetRange(i+1,end-i-1);
+                    if(direct.All(IsDirectCombatResult))
+                    {
+                        EnqueueCrestPulses(direct);
+                        EnqueueCombatResults(direct);
+                        i=end;
+                    }
+                }
+                continue;
+            }
 
             // 手动超进化会先后发出 OnEvolve 与 OnSuperEvolve 两条事件；
             // 合并为一次【超进化阻塞动画】，避免同一个随从连翻两次面。
@@ -1577,9 +1852,25 @@ public partial class BattleScreenRoot : Control
 
             // 通用规则：同一实体发出的、连续且周期性重复的可合并动作序列（如阿玛利亚连续发出 [能力发动, 增益, 守护] × 4），
             // 中途无违反“同源 + 周期重复”的动画 → 全部合并同时播放！
+            if (IsFollowerEntryEvent(ev))
+            {
+                var entries = new List<VmEvent> { ev };
+                int next = i + 1;
+                while (next < visualBatch.Count && IsFollowerEntryEvent(visualBatch[next])
+                    && SameUninterruptedEntryRun(batch, entries[^1], visualBatch[next]))
+                {
+                    entries.Add(visualBatch[next++]);
+                }
+                EnqueueFollowerEntries(entries);
+                i = next - 1;
+                continue;
+            }
+
             if (TryMatchPeriodicSameSourceWave(visualBatch, i, out int periodicEnd))
             {
-                EnqueuePeriodicMergedWave(visualBatch.GetRange(i, periodicEnd - i));
+                var wave = visualBatch.GetRange(i, periodicEnd - i);
+                EnqueueCrestPulses(wave);
+                EnqueuePeriodicMergedWave(wave);
                 i = periodicEnd - 1;
                 continue;
             }
@@ -1622,7 +1913,9 @@ public partial class BattleScreenRoot : Control
                 }
                 if (costEvents > 1 || (costEvents == 1 && j - i > 1))
                 {
-                    EnqueueCostModWave(visualBatch.GetRange(i, j - i));
+                    var wave = visualBatch.GetRange(i, j - i);
+                    EnqueueCrestPulses(wave);
+                    EnqueueCostModWave(wave);
                     i = j - 1;
                     continue;
                 }
@@ -1659,17 +1952,19 @@ public partial class BattleScreenRoot : Control
                 }
                 if (buffCount > 1)
                 {
-                    EnqueueBuffWave(visualBatch.GetRange(i, j - i));
+                    var wave = visualBatch.GetRange(i, j - i);
+                    EnqueueCrestPulses(wave);
+                    EnqueueBuffWave(wave);
                     i = j - 1;
                     continue;
                 }
             }
 
-            EnqueueEvent(ev, ephemeralIds);
+            EnqueueCrestPulses(new[] { ev });
+            EnqueueEvent(ev);
         }
 
         _lastEventIdx = log.Count;
-        _lastHitBySuperEvolved = false;
     }
 
     /// <summary>
@@ -1699,7 +1994,7 @@ public partial class BattleScreenRoot : Control
 
         return ev.Kind switch
         {
-            CoreEvent.OnAttack or CoreEvent.OnDamaged or CoreEvent.OnHealed
+            CoreEvent.OnAttack or CoreEvent.OnAfterAttack or CoreEvent.OnDamaged or CoreEvent.OnHealed
                 or CoreEvent.OnDestroy or CoreEvent.OnBanish or CoreEvent.OnReturnToHand
                 or CoreEvent.OnEvolve or CoreEvent.OnSuperEvolve or CoreEvent.OnPlay
                 or CoreEvent.OnAbilityActivated or CoreEvent.OnStatsModified or CoreEvent.OnKeywordModified
@@ -1708,7 +2003,8 @@ public partial class BattleScreenRoot : Control
                 or CoreEvent.OnCardBurned or CoreEvent.TurnStart or CoreEvent.TurnEnd
                 or CoreEvent.OnTransform or CoreEvent.OnFuse => true,
             CoreEvent.OnCounterChange =>
-                (string.Equals(ev.CounterName, "extra_turn", StringComparison.OrdinalIgnoreCase) && ev.Amount > 0)
+                ev.CounterName is "combat_clash" or "combat_exchange_end" or "combat_presentation_end"
+                || (string.Equals(ev.CounterName, "extra_turn", StringComparison.OrdinalIgnoreCase) && ev.Amount > 0)
                 || string.Equals(ev.CounterName, "special_win", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(ev.CounterName, "replace_deck", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(ev.CounterName, "reset_attack", StringComparison.OrdinalIgnoreCase)
@@ -1869,9 +2165,12 @@ public partial class BattleScreenRoot : Control
         }
 
         VmEvent firstAbEv = wave.FirstOrDefault(e => e.Kind == CoreEvent.OnAbilityActivated);
+        var dominantDamage = DominantAbilityDamage(wave);
+        if (_shotFxDiagnostics && dominantDamage != null) GD.Print("[ability-damage] path=mixed count=" + wave.Count);
         _seq.Enqueue(new Seq()
             .Do(() =>
             {
+                ShakeDamageBeat(wave);
                 if (firstAbEv != null)
                 {
                     var cardDef = firstAbEv.Subject?.Snapshot?.Def
@@ -1904,12 +2203,15 @@ public partial class BattleScreenRoot : Control
                         string txt = S(da) + "/" + S(dl);
                         if (buff) _vfx.PlayBuff(c, txt); else _vfx.PlayDebuff(c, txt);
                     }
-                    else if (ev.Kind == CoreEvent.OnDamaged && ev.Amount > 0)
+                    else if (ev.Kind == CoreEvent.OnDamaged)
                     {
-                        _pendingLifeDelta[sid] = _pendingLifeDelta.GetValueOrDefault(sid) - ev.Amount;
-                        if (_pendingLifeDelta[sid] == 0) _pendingLifeDelta.Remove(sid);
-                        _vfx.PlayDamage(c, ev.Amount);
-                        _anims.PlayHitShake(sid);
+                        if (ev.Amount > 0)
+                        {
+                            _pendingLifeDelta[sid] = _pendingLifeDelta.GetValueOrDefault(sid) - ev.Amount;
+                            if (_pendingLifeDelta[sid] == 0) _pendingLifeDelta.Remove(sid);
+                        }
+                        PlayDamageEvent(ev, c, ReferenceEquals(ev, dominantDamage));
+                        if (ev.Amount > 0) _anims.PlayHitShake(sid);
                     }
                     else if (ev.Kind == CoreEvent.OnHealed && ev.Amount > 0)
                     {
@@ -1920,7 +2222,7 @@ public partial class BattleScreenRoot : Control
                     }
                     else if (ev.Kind == CoreEvent.OnKeywordModified)
                     {
-                        var kc = c + _anims.MotionOf(sid).LayoutOffset;
+                        var kc = c;
                         if (string.Equals(ev.CounterName, "barrier", StringComparison.OrdinalIgnoreCase) && ev.Amount > 0)
                         {
                             _pendingBarrierVisual.Remove(sid);
@@ -1959,7 +2261,7 @@ public partial class BattleScreenRoot : Control
                 }
                 ApplyMotionsToWidgets();
             })
-            .Wait(0.28f));
+            .Wait(Mathf.Max(0.28f, AbilityDamageDuration(dominantDamage))));
     }
 
     private static bool IsCostOrSpellboostEvent(VmEvent ev)
@@ -2042,7 +2344,7 @@ public partial class BattleScreenRoot : Control
                     {
                         bool isBarrierGrant = string.Equals(ev.CounterName, "barrier", StringComparison.OrdinalIgnoreCase) && ev.Amount > 0;
                         bool isBarrierBreak = string.Equals(ev.CounterName, "barrier", StringComparison.OrdinalIgnoreCase) && ev.Amount == -1;
-                        var c = CenterOf(ev.Subject, ownerPid) + _anims.MotionOf(sid).LayoutOffset;
+                        var c = CenterOf(ev.Subject, ownerPid);
                         if (isBarrierGrant)
                         {
                             _pendingBarrierVisual.Remove(sid);
@@ -2078,8 +2380,128 @@ public partial class BattleScreenRoot : Control
             .Wait(0.28f));
     }
 
+    private static VmEvent DominantAbilityDamage(IEnumerable<VmEvent> wave)
+        => wave.Where(e => e.Kind == CoreEvent.OnDamaged && e.VisualAbilityDamage == true)
+            .OrderByDescending(e => e.Amount).FirstOrDefault();
+
+    private static float AbilityDamageDuration(VmEvent ev)
+        => ev?.VisualAbilityDamage == true ? AbilityDamageFxLibrary.Duration(ev.Amount) : 0f;
+
+    private void ShakeDamageAmount(int amount)
+    {
+        if(_battleBackdrop?.PlayDamageImpact(amount)==true&&_shotFxDiagnostics)
+            GD.Print($"[damage-impact] amount={amount} count={_battleBackdrop.ImpactShakeCount} frame={Engine.GetProcessFrames()}");
+    }
+
+    private void ShakeDamageBeat(IReadOnlyList<VmEvent> events)
+    {
+        int largest=0;
+        for(int i=0;i<events.Count;i++)
+            if(events[i].Kind==CoreEvent.OnDamaged)
+                largest=Math.Max(largest,events[i].Amount);
+        ShakeDamageAmount(largest);
+    }
+
+    private void PlayDamageEvent(VmEvent ev, Vector2 center, bool dominant = true)
+    {
+        _vfx.PlayDamage(center, ev.Amount);
+        if (ev.VisualAbilityDamage == true)
+            _vfx.DisplayAbilityDamage(center, ev.Amount, dominant);
+        if (_shotFxDiagnostics)
+            GD.Print($"[ability-damage] amount={ev.Amount} source={(ev.VisualAbilityDamage == true ? "ability" : ev.VisualAbilityDamage == false ? "combat" : "unknown")} tier={(ev.VisualAbilityDamage == true ? AbilityDamageFxLibrary.Tier(ev.Amount) : -1)} dominant={dominant}");
+    }
+
+    private static bool IsCombatFence(VmEvent ev,string name)
+        => ev.Kind==CoreEvent.OnCounterChange && string.Equals(ev.CounterName,name,StringComparison.Ordinal);
+
+    private static bool SameCombatPair(VmEvent a,VmEvent b)
+        => a.Subject?.EntityId>=0 && a.Object?.EntityId>=0 &&
+            a.Subject?.EntityId==b.Subject?.EntityId && a.Object?.EntityId==b.Object?.EntityId;
+
+    private static int FindDirectCombatExchangeEnd(List<VmEvent> wave,int start)
+    {
+        for(int i=start+1;i<wave.Count;i++)
+        {
+            var e=wave[i];
+            if(IsCombatFence(e,"combat_exchange_end"))
+                return SameCombatPair(wave[start],e)?i:-1;
+            if(e.Kind==CoreEvent.OnAttack || IsCombatFence(e,"combat_clash") ||
+                IsCombatFence(e,"combat_presentation_end"))break;
+        }
+        return -1;
+    }
+
+    private static bool IsDirectCombatResult(VmEvent e)
+        => (e.Kind==CoreEvent.OnDamaged && e.VisualAbilityDamage==false) ||
+            e.Kind==CoreEvent.OnHealed ||
+            (e.Kind==CoreEvent.OnKeywordModified && e.CounterName=="barrier" && e.Amount==-1);
+
+    private void AdjustPendingCombatLife(long id,int change)
+    {
+        if(id<0||change==0)return;
+        int next=_pendingLifeDelta.GetValueOrDefault(id)+change;
+        if(next==0)_pendingLifeDelta.Remove(id);else _pendingLifeDelta[id]=next;
+    }
+
+    // Combat is a serial visual queue, not a global input lock. A later
+    // legal mouse attack can be submitted while this pair's effects play.
+    // Only the explicit regression fixture restores the three old gate bits.
+    private Seq NewCombatPresentationSeq()
+        => _shotLegacyCombatBlocking ? new Seq().MarkBlocking() : new Seq();
+
+    private void EnqueueCombatResults(List<VmEvent> direct)
+    {
+        foreach(var ev in direct)
+        {
+            long id=ev.Subject?.EntityId??-1;
+            if(ev.Kind==CoreEvent.OnDamaged && ev.Amount>0)AdjustPendingCombatLife(id,ev.Amount);
+            if(ev.Kind==CoreEvent.OnHealed && ev.Amount>0)AdjustPendingCombatLife(id,-ev.Amount);
+            if(id>=0 && ev.Kind==CoreEvent.OnKeywordModified)
+                _pendingCombatBarrierBreak[id]=_pendingCombatBarrierBreak.GetValueOrDefault(id)+1;
+        }
+        _seq.Enqueue(NewCombatPresentationSeq().Do(()=>
+        {
+            if(_shotFxDiagnostics)GD.Print($"[combat-show] result-beat frame={Engine.GetProcessFrames()} events={direct.Count} damage={direct.Count(e=>e.Kind==CoreEvent.OnDamaged&&e.Amount>0)}");
+            ShakeDamageBeat(direct);
+            // Direct results remain in native order, but health deltas are
+            // displayed in one beat only after both full attack effects.
+            foreach(var ev in direct)
+            {
+                long id=ev.Subject?.EntityId??-1;
+                int owner=ev.Subject?.Snapshot?.PlayerId??(ev.PlayerId>=0?ev.PlayerId:1);
+                Vector2 c=CenterOf(ev.Subject,owner);
+                if(_shotFxDiagnostics)GD.Print($"[combat-show] result frame={Engine.GetProcessFrames()} kind={ev.Kind} id={id} amount={ev.Amount}");
+                if(ev.Kind==CoreEvent.OnDamaged && ev.Amount>0)
+                {
+                    PlayDamageEvent(ev,c);
+                    SpawnDamageFloat(c,ev.Amount,false);
+                    AdjustPendingCombatLife(id,-ev.Amount);
+                }
+                else if(ev.Kind==CoreEvent.OnHealed && ev.Amount>0)
+                {
+                    _vfx.PlayHeal(c,ev.Amount);
+                    SpawnDamageFloat(c,ev.Amount,true);
+                    AdjustPendingCombatLife(id,ev.Amount);
+                }
+                else if(ev.Kind==CoreEvent.OnKeywordModified)
+                {
+                    if(id>=0)
+                    {
+                        int pending=_pendingCombatBarrierBreak.GetValueOrDefault(id)-1;
+                        if(pending<=0)_pendingCombatBarrierBreak.Remove(id);else _pendingCombatBarrierBreak[id]=pending;
+                    }
+                    _vfx.PlayBarrierBreak(c);
+                    SpawnBurst(c,14,115f,new Color("38BDF8"),.45f,-15f,2.8f);
+                }
+            }
+            ApplyMotionsToWidgets();
+        }).Wait(direct.Count>0 ? .42f : 0f));
+    }
+
     private void EnqueueDamageWave(List<VmEvent> wave)
     {
+        var dominantDamage = DominantAbilityDamage(wave);
+        if (_shotFxDiagnostics && dominantDamage != null) GD.Print("[ability-damage] path=wave count=" + wave.Count);
         foreach (var ev in wave)
         {
             long sid = ev.Subject?.EntityId ?? -1;
@@ -2091,14 +2513,14 @@ public partial class BattleScreenRoot : Control
         _seq.Enqueue(new Seq()
             .Do(() =>
             {
+                ShakeDamageBeat(wave);
                 foreach (var ev in wave)
                 {
                     int ownerPid = ev.Subject?.Snapshot?.PlayerId ?? (ev.PlayerId >= 0 ? ev.PlayerId : 1);
                     long sid = ev.Subject?.EntityId ?? -1;
                     int dmg = ev.Amount;
                     Vector2 c = CenterOf(ev.Subject, ownerPid);
-                    if (sid >= 0) c += _anims.MotionOf(sid).LayoutOffset;
-                    _vfx.PlayDamage(c, dmg);
+                    PlayDamageEvent(ev, c, ReferenceEquals(ev, dominantDamage));
                     if (dmg > 0) SpawnDamageFloat(c, dmg, false);
                     if (sid >= 0) _anims.PlayHitShake(sid);
 
@@ -2111,34 +2533,239 @@ public partial class BattleScreenRoot : Control
                 }
                 ApplyMotionsToWidgets();
             })
-            .Wait(0.42f));
+            .Wait(Mathf.Max(0.42f, AbilityDamageDuration(dominantDamage))));
     }
 
-    private void EnqueueEvent(VmEvent ev, HashSet<long> ephemeralIds = null)
+    private bool IsFollowerEntryEvent(VmEvent ev)
+    {
+        if (ev.Kind != CoreEvent.OnEnterField || ev.Subject is not { } s || s.EntityId < 0
+            || s.Snapshot?.Zone != ZoneRef.Board) return false;
+        var def = s.Snapshot.Def ?? _ctrl.State.CardDefOf(s.Snapshot.CardId);
+        return def?.Kind == ShadowverseFan.KernelV3.Ast.CardKind.Follower ||
+            BattleFxProfiles.ManualAmuletEntry(def)!=null;
+    }
+
+    private static bool SameUninterruptedEntryRun(List<VmEvent> raw, VmEvent previous, VmEvent next)
+    {
+        if (previous.Subject?.EntityId == next.Subject?.EntityId) return false;
+        int a = raw.IndexOf(previous), b = raw.IndexOf(next);
+        if (a < 0 || b <= a) return false;
+        // Only paired entry bookkeeping may cross the grouping boundary.
+        // Abilities, attacks, death and any new action remain hard barriers.
+        int owner = next.Subject?.Snapshot?.PlayerId ?? next.PlayerId;
+        for (int i = a + 1; i < b; i++)
+        {
+            var e = raw[i];
+            if (e.Kind == CoreEvent.OnSummon && e.Subject?.EntityId == previous.Subject?.EntityId) continue;
+            if ((e.Kind == CoreEvent.OnRallyCount || (e.Kind == CoreEvent.OnCounterChange
+                    && string.Equals(e.CounterName, "rally", StringComparison.OrdinalIgnoreCase)))
+                && (e.PlayerId == owner || e.Subject?.Snapshot?.PlayerId == owner)) continue;
+            return false;
+        }
+        return true;
+    }
+
+    private sealed record VisualEntry(EntityRef Subject, int PlayerId, EntryFxProfile Profile);
+
+    private void EnqueueFollowerEntries(IReadOnlyList<VmEvent> events)
+    {
+        var entries = new List<VisualEntry>();
+        foreach (var ev in events)
+        {
+            if (ev.Subject is not { } s || s.EntityId < 0) continue;
+            int pid = s.Snapshot?.PlayerId ?? ev.PlayerId;
+            if (pid is < 0 or > 1) continue;
+            var def = s.Snapshot?.Def ?? _ctrl.State.CardDefOf(s.Snapshot?.CardId ?? 0);
+            var fx = _shotEntryProfiles is { Count: > 0 } ? _shotEntryProfiles.Dequeue() : BattleFxProfiles.Entry(def,_ctrl.State.Pool?.PoolId);
+            _pendingEnterIds.Add(s.EntityId);
+            if (!_visualRows[pid].Contains(s.EntityId))
+                _anims.PrepareEnter(s.EntityId, BoardUnitWidget.UnitH);
+            entries.Add(new VisualEntry(s, pid, fx));
+        }
+        // A fullscreen is a true ordering barrier. Only adjacent locals in the
+        // same uninterrupted native entry run may play in parallel.
+        var locals = new List<VisualEntry>();
+        void Flush()
+        {
+            if (locals.Count == 0) return;
+            QueueLocalEntryRun(locals.ToArray());
+            locals.Clear();
+        }
+        foreach (var entry in entries)
+        {
+            if (!entry.Profile.FullScreen) { locals.Add(entry); continue; }
+            Flush();
+            QueueFullscreenEntry(entry);
+        }
+        Flush();
+    }
+
+    private Dictionary<long, Vector2> PredictEntryCenters(IReadOnlyList<VisualEntry> entries)
+    {
+        var result = new Dictionary<long, Vector2>();
+        foreach (var side in entries.GroupBy(e => e.PlayerId))
+        {
+            int pid = side.Key;
+            var arriving = side.Select(e => (long)e.Subject.EntityId).ToHashSet();
+            var board = _ctrl.Board(pid).Take(5).Select(e => (long)e.EntityId).ToList();
+            var row = new List<long>(_visualRows[pid]);
+            bool IsStillPending(long id) => _pendingEnterIds.Contains(id) && !arriving.Contains(id);
+            row.RemoveAll(id => !_pendingLeaveIds.Contains(id) && (!board.Contains(id) || IsStillPending(id)));
+            for (int i = 0; i < board.Count; i++)
+            {
+                long id = board[i];
+                if (IsStillPending(id) || row.Contains(id)) continue;
+                int next = board.FindIndex(i + 1, row.Contains);
+                if (next < 0) row.Add(id);
+                else row.Insert(row.IndexOf(board[next]), id);
+            }
+            foreach (long id in arriving)
+                if (_pendingLeaveIds.Contains(id) && !row.Contains(id)) row.Add(id);
+            foreach (var e in side)
+            {
+                int index = row.IndexOf(e.Subject.EntityId);
+                result[e.Subject.EntityId] = index >= 0
+                    ? ComputeSlotTopLeft(pid, index, row.Count)
+                        + new Vector2(BoardUnitWidget.UnitW, BoardUnitWidget.UnitH) * .5f
+                    : CenterOf(e.Subject, pid);
+            }
+        }
+        return result;
+    }
+
+    private void RevealEntries(IReadOnlyList<VisualEntry> entries)
+    {
+        foreach (var e in entries) _pendingEnterIds.Remove(e.Subject.EntityId);
+        foreach (var side in entries.GroupBy(e => e.PlayerId))
+        {
+            int pid = side.Key;
+            var arriving = side.Select(e => (long)e.Subject.EntityId).ToHashSet();
+            foreach (long id in arriving)
+                if (_pendingLeaveIds.Contains(id) && !_visualRows[pid].Contains(id))
+                    _visualRows[pid].Add(id);
+            var offsets = new Dictionary<long, Vector2>();
+            foreach (var (id, target) in ComputeVisualSlotTargets(pid))
+            {
+                if (!_unitTops.TryGetValue(id, out var top)) continue;
+                if (arriving.Contains(id)) _anims.PinAtOldSlot(id, target, top);
+                else offsets[id] = target - top;
+            }
+            _anims.PlayLayoutReflowTo(offsets);
+        }
+        foreach (var entry in entries)
+            _anims.PlayEnter(entry.Subject.EntityId, BoardUnitWidget.UnitH);
+        if (_shotFxDiagnostics) GD.Print($"[vfx-shot] reveal group={entries.Count}");
+    }
+
+    private void QueueLocalEntryRun(VisualEntry[] entries)
+    {
+        float duration = entries.Max(e => e.Profile.Duration);
+        Dictionary<long, Vector2> centers = null;
+        bool revealed = false;
+        var visuals = new (EntryFxProfile profile, Vector2 center, float progress)[entries.Length];
+        _seq.Enqueue(new Seq().Then(new Anim(duration, Ease.Linear, t =>
+        {
+            if (centers == null)
+            {
+                centers = PredictEntryCenters(entries);
+                if (_shotFxDiagnostics) GD.Print($"[vfx-shot] local batch={entries.Length} duration={duration:F2} ids={string.Join(",", entries.Select(e => e.Profile.Template))}");
+            }
+            if (!revealed && t >= .45f) { revealed = true; RevealEntries(entries); }
+            for (int i = 0; i < entries.Length; i++)
+            {
+                var e = entries[i];
+                visuals[i] = (e.Profile, centers[e.Subject.EntityId], t);
+            }
+            _vfx?.DisplayLocalEntries(visuals);
+        }, () =>
+        {
+            if (!revealed) RevealEntries(entries);
+            _vfx?.DisplayLocalEntries(null);
+        })));
+    }
+
+    private void QueueFullscreenEntry(VisualEntry entry)
+    {
+        _cinematicEntryBatch.Add((entry.Subject.EntityId, entry.Subject.EntrySerial));
+        QueueFullscreenMovie(entry.Profile, () => RevealEntries(new[]{entry}), "follower");
+    }
+
+    // Native result callbacks are not a second cinematic for a source whose
+    // entry/cast already owns one. Unrelated sources still get their own FIFO
+    // movie. Batch-local sets must not suppress later activations of a follower.
+    private void QueueResultMovie(EntityRef? origin, string template, string source)
+    {
+        if(origin is {} entity)
+        {
+            var key=(entity.EntityId,entity.EntrySerial);
+            if(_cinematicSpellCasts.Contains(key) || _cinematicEntryBatch.Contains(key) ||
+                !_cinematicResultBatch.Add(key)) return;
+        }
+        QueueFullscreenMovie(new(template,new Color("FDE047"),new Color("A855F7"),1f,
+            BattleFxProfiles.DefaultEntryDuration(template),true),null,source);
+    }
+
+    // Both board entrance and spell cast use the same exclusive FIFO movie.
+    // A spell has no board-reveal callback: its normal native events remain
+    // queued behind the movie, never constructing an artificial board entity.
+    private void QueueFullscreenMovie(EntryFxProfile profile, Action reveal, string source)
+    {
+        bool revealed=false;
+        _seq.Enqueue(new Seq().MarkBlocking().Do(()=>
+        {
+            if(_shotFxDiagnostics)GD.Print($"[vfx-shot] full start={profile.Template} source={source}");
+            _fullEntryFx?.Begin(profile);
+        }).WaitWhile(()=>
+        {
+            if(_fullEntryFx==null)return false;
+            if(!revealed && _fullEntryFx.Progress>=.45f)
+            {
+                revealed=true;
+                if(reveal!=null)
+                {
+                    if(_shotFxDiagnostics)GD.Print($"[full-media] reveal template={profile.Template} progress={_fullEntryFx.Progress:F3} position={_fullEntryFx.MediaPosition:F3} video={_fullEntryFx.UsingVideo}");
+                    reveal();
+                }
+            }
+            return _fullEntryFx.Running;
+        }).Do(()=>
+        {
+            if(!revealed)reveal?.Invoke();
+            _fullEntryFx?.ClearFx();
+            if(_shotFxDiagnostics)GD.Print($"[vfx-shot] full end={profile.Template} decoder={_fullEntryFx?.DecoderActive??false}");
+        }));
+    }
+
+    private void EnqueueEvent(VmEvent ev)
     {
         int ownerPid = ev.Subject?.Snapshot?.PlayerId ?? (ev.PlayerId >= 0 ? ev.PlayerId : 1);
-        Vector2 center = CenterOf(ev.Subject, ownerPid);
         long sid = ev.Subject?.EntityId ?? -1;
 
-        bool hitBySuper = ev.KnockedBackBySuperEvolve || _lastHitBySuperEvolved;
 
         switch (ev.Kind)
         {
             case CoreEvent.OnAttack:
-            {
-                if (sid >= 0 && ev.Object != null)
-                {
-                    var subjRef = ev.Subject;
-                    var objRef = ev.Object;
-                    int atkPid = ownerPid;
-                    int defPid = objRef.Value.Snapshot?.PlayerId ?? (1 - ownerPid);
-
-                    _seq.Enqueue(new Seq()
-                        .Then(CreateAttackLungeAnim(sid, subjRef, atkPid, objRef, defPid))
-                        .Wait(0.26f));
-                }
+                if(sid>=0)_seq.Enqueue(new Seq().WaitWhile(()=>ProfileAttackPending)
+                    .Do(()=>{if(_profiledHoverId>=0)FinishCombatHoverPair(_profiledHoverId);})
+                    .WaitWhile(()=>_hoveringAttackers.Values.Any(h=>h.Returning)).Then(CreateAttackLift(sid,ev.Object)));
                 break;
-            }
+            case CoreEvent.OnCounterChange when ev.CounterName=="combat_clash":
+                EnqueueCombatCasts(ev,0);
+                break;
+            case CoreEvent.OnCounterChange when ev.CounterName=="combat_presentation_end":
+                _seq.Enqueue(NewCombatPresentationSeq().WaitWhile(()=>ProfileAttackPending)
+                    .Do(()=>FinishCombatHoverPair(sid))
+                    .WaitWhile(()=>_hoveringAttackers.Values.Any(h=>h.Returning)));
+                break;
+            case CoreEvent.OnCounterChange when ev.CounterName=="combat_exchange_end":
+                break; // non-groupable or split batch retains individual events
+            case CoreEvent.OnAfterAttack:
+                _seq.Enqueue(new Seq().WaitWhile(()=>ProfileHoverPending(sid)).Do(()=>
+                {
+                    if(_profiledHoverId==sid)FinishCombatHoverPair(sid);
+                    else if(!_pendingLeaveIds.Contains(sid))EndAttackHover(sid);
+                }));
+                break;
             case CoreEvent.OnDamaged:
             {
                 int dmg = ev.Amount;
@@ -2151,10 +2778,11 @@ public partial class BattleScreenRoot : Control
                     .Do(() =>
                     {
                         Vector2 c = CenterOf(ev.Subject, ownerPid);
-                        if (sid >= 0) c += _anims.MotionOf(sid).LayoutOffset;
-                        _vfx.PlayDamage(c, dmg);
+                        ShakeDamageAmount(dmg);
+                        PlayDamageEvent(ev, c);
                         if (dmg > 0) SpawnDamageFloat(c, dmg, false);
-                        if (sid >= 0) _anims.PlayHitShake(sid);
+                        if (sid >= 0 && ev.VisualAbilityDamage != false && !_hoveringAttackers.ContainsKey(sid))
+                            _anims.PlayHitShake(sid);
 
                         // 播到这一帧才销账：盾牌数字与伤害飘字同帧跳变。
                         if (sid >= 0 && dmg > 0)
@@ -2165,7 +2793,7 @@ public partial class BattleScreenRoot : Control
                             ApplyMotionsToWidgets();
                         }
                     })
-                    .Wait(0.36f));
+                    .Wait(Mathf.Max(0.36f, AbilityDamageDuration(ev))));
                 break;
             }
 
@@ -2181,7 +2809,6 @@ public partial class BattleScreenRoot : Control
                     .Do(() =>
                     {
                         Vector2 c = CenterOf(ev.Subject, ownerPid);
-                        if (sid >= 0) c += _anims.MotionOf(sid).LayoutOffset;
                         _vfx.PlayHeal(c, heal);
                         if (heal > 0) SpawnDamageFloat(c, heal, true);
 
@@ -2198,83 +2825,43 @@ public partial class BattleScreenRoot : Control
             }
 
             case CoreEvent.OnDestroy:
-            {
-                if (sid >= 0 && ev.Subject?.Snapshot?.Zone == ZoneRef.Board)
-                    EnsureDyingProxy(sid, ev.Subject);
-
-                if (hitBySuper && sid >= 0)
-                {
-                    Vector2 leaderCenter = LeaderCenterOf(ownerPid);
-
-                    // 超进化击飞演出：替身棋子高速撞向所属主战者 → 主战者处爆开紫金粒子与斩击 → 销毁替身
-                    _seq.Enqueue(new Seq()
-                        .Do(() =>
-                        {
-                            Vector2 curCenter = _unitTops.TryGetValue(sid, out var t0)
-                                ? t0 + _anims.MotionOf(sid).LayoutOffset + new Vector2(BoardUnitWidget.UnitW * 0.5f, BoardUnitWidget.UnitH * 0.5f)
-                                : center;
-                            _anims.PlayKnockToLeader(sid, leaderCenter - curCenter);
-                        })
-                        .Wait(0.34f)
-                        .Do(() =>
-                        {
-                            _vfx.PlayDestroy(leaderCenter);
-                            SpawnBurst(leaderCenter, 24, 165f, new Color("C084FC"), 0.65f);
-                            RemoveDyingProxy(sid);
-                        })
-                        .Wait(0.12f)
-                        // 飞走之后再让幸存者合拢。
-                        .Do(() => TriggerBoardReflow(ownerPid))
-                        .Wait(0.22f));
-                }
-                else
-                {
-                    // 普通破坏演出：在原座位碎裂成蓝白光点并缩小消散
-                    _seq.Enqueue(new Seq()
-                        .Do(() =>
-                        {
-                            Vector2 curCenter = (sid >= 0 && _unitTops.TryGetValue(sid, out var t0))
-                                ? t0 + _anims.MotionOf(sid).LayoutOffset + new Vector2(BoardUnitWidget.UnitW * 0.5f, BoardUnitWidget.UnitH * 0.5f)
-                                : center;
-                            _vfx.PlayDestroy(curCenter);
-                            SpawnBurst(curCenter, 22, 150f, new Color("93C5FD"), 0.65f);
-                            if (sid >= 0) _anims.PlayLeave(sid);
-                        })
-                        .Wait(0.26f)
-                        .Do(() =>
-                        {
-                            if (sid >= 0) RemoveDyingProxy(sid);
-                        })
-                        // 碎裂播完再合拢。
-                        .Do(() => TriggerBoardReflow(ownerPid))
-                        .Wait(0.22f));
-                }
-                break;
-            }
-
             case CoreEvent.OnBanish:
+            case CoreEvent.OnReturnToHand:
+            case CoreEvent.OnLeaveField:
             {
-                if (sid >= 0 && ev.Subject?.Snapshot?.Zone == ZoneRef.Board)
-                    EnsureDyingProxy(sid, ev.Subject);
-
-                _seq.Enqueue(new Seq()
-                    .Do(() =>
+                if (!_pendingLeaveIds.Contains(sid)) break;
+                bool knock = ev.Kind == CoreEvent.OnDestroy && ev.KnockedBackBySuperEvolve;
+                var leave = new Seq().WaitWhile(() => ProfileHoverPending(sid)).Do(()=>
+                {
+                    if(_shotFxDiagnostics)GD.Print($"[combat-show] departure-start id={sid} frame={Engine.GetProcessFrames()} knock={knock}");
+                    EndAttackHover(sid,leaving:true);
+                });
+                leave.Then(_anims.CreateDeparture(sid, knock, () =>
+                {
+                    var c = CenterOf(ev.Subject, ownerPid) + _anims.MotionOf(sid).Offset;
+                    if (knock) return LeaderCenterOf(ownerPid) - c;
+                    if (ev.Kind == CoreEvent.OnDestroy)
                     {
-                        Vector2 curCenter = (sid >= 0 && _unitTops.TryGetValue(sid, out var t0))
-                            ? t0 + _anims.MotionOf(sid).LayoutOffset + new Vector2(BoardUnitWidget.UnitW * 0.5f, BoardUnitWidget.UnitH * 0.5f)
-                            : center;
-                        _vfx.PlayBanish(curCenter);
-                        SpawnBurst(curCenter, 18, 140f, new Color("A78BFA"), 0.60f);
-                        if (sid >= 0) _anims.PlayLeave(sid);
-                    })
-                    .Wait(0.24f)
-                    .Do(() =>
+                        _vfx.PlayDestroy(c);
+                        SpawnBurst(c, 22, 150f, new Color("93C5FD"), 0.65f);
+                    }
+                    else if (ev.Kind == CoreEvent.OnBanish)
                     {
-                        if (sid >= 0) RemoveDyingProxy(sid);
-                    })
-                    // 放逐播完再合拢。
-                    .Do(() => TriggerBoardReflow(ownerPid))
-                    .Wait(0.22f));
+                        _vfx.PlayBanish(c);
+                        SpawnBurst(c, 18, 140f, new Color("A78BFA"), 0.60f);
+                    }
+                    else if (ev.Kind == CoreEvent.OnReturnToHand)
+                        return (ownerPid == _ctrl.MyPlayerId ? _handRect.GetCenter() : EnemyHandAnchor()) - c;
+                    return new Vector2(0f, -20f);
+                }));
+                if (knock)
+                    leave.Do(() =>
+                    {
+                        var leader = LeaderCenterOf(ownerPid);
+                        _vfx.PlayDestroy(leader);
+                        SpawnBurst(leader, 24, 165f, new Color("C084FC"), 0.65f);
+                    }).Wait(0.12f);
+                _seq.Enqueue(leave.Do(() => FinishDeparture(sid, ownerPid)).Wait(0.22f));
                 break;
             }
 
@@ -2289,6 +2876,15 @@ public partial class BattleScreenRoot : Control
                              ?? _ctrl.State.CardDefOf(ev.Subject?.Snapshot?.CardId ?? 0);
                 if (!isHumanLocalPlay && playedDef != null)
                     _seq.Enqueue(BuildEnemyPlayCardSeq(playedDef, fromAllySide: isAllyActor));
+                // TurnRunner emits a genuine spell OnPlay from Zone.None after
+                // payment and removal from hand. No movie for merely viewing or
+                // selecting the card, or for replaying a board ability.
+                if (ev.Subject is {} cast && cast.Snapshot?.Zone == ZoneRef.None &&
+                    BattleFxProfiles.Spell(playedDef,_ctrl.State.Pool?.PoolId) is {} spellFx)
+                {
+                    _cinematicSpellCasts.Add((cast.EntityId, cast.EntrySerial));
+                    QueueFullscreenMovie(spellFx, null, "spell");
+                }
                 break;
             }
             case CoreEvent.OnAbilityActivated:
@@ -2308,7 +2904,7 @@ public partial class BattleScreenRoot : Control
                             if (sid >= 0 && evSubj?.Snapshot?.Zone == ZoneRef.Board)
                             {
                                 _anims.PlayTriggerGlow(sid);
-                                Vector2 uc = CenterOf(evSubj, ownerPid) + _anims.MotionOf(sid).LayoutOffset;
+                                Vector2 uc = CenterOf(evSubj, ownerPid);
                                 _vfx.PlayFlagGlow(new Vector2(uc.X, uc.Y + BoardUnitWidget.UnitH * 0.5f - 12f));
                             }
                         })
@@ -2364,7 +2960,7 @@ public partial class BattleScreenRoot : Control
 
                     _seq.Enqueue(new Seq().Do(() =>
                     {
-                        var c = CenterOf(ev.Subject, ownerPid) + _anims.MotionOf(sid).LayoutOffset;
+                        var c = CenterOf(ev.Subject, ownerPid);
                         int kind = ev.Amount;
                         if (isBarrierGrant)
                         {
@@ -2438,26 +3034,25 @@ public partial class BattleScreenRoot : Control
                 if (string.Equals(cname, "extra_turn", StringComparison.OrdinalIgnoreCase) && ev.Amount > 0)
                 {
                     int extraCnt = ev.Amount;
-                    _seq.Enqueue(new Seq()
-                        .Do(() =>
-                        {
-                            Vector2 c = Size * 0.5f;
-                            _vfx.PlayDimensionShiftGate(c, extraCnt);
-                            SpawnBurst(c, 32, 220f, new Color("38BDF8"), 0.85f, -30f, 3.8f);
-                            SpawnBurst(c, 24, 180f, new Color("FDE047"), 0.75f, -40f, 3.2f);
-                        })
-                        .Wait(1.25f));
+                    // Preserve the real rule result without the legacy second
+                    // screen-wide overlay. The gate stays reserved for its named cards.
+                    QueueResultMovie(ev.Subject, "full_rift", "extra-turn-result");
+                    int recipient = ev.PlayerId >= 0 ? ev.PlayerId : ownerPid;
+                    _seq.Enqueue(new Seq().Do(() =>
+                    {
+                        _vfx.PlayExtraTurnNotice(LeaderCenterOf(recipient), extraCnt);
+                        if (_shotFxDiagnostics) GD.Print($"[gate-fixture] extra-turn presentation=notice amount={extraCnt}");
+                    }).Wait(.45f));
                 }
                 else if (string.Equals(cname, "special_win", StringComparison.OrdinalIgnoreCase))
                 {
-                    _seq.Enqueue(new Seq()
-                        .Do(() =>
-                        {
-                            Vector2 c = Size * 0.5f;
-                            _vfx.PlaySpecialWin(c);
-                            SpawnBurst(c, 36, 240f, new Color("FACC15"), 0.90f, -40f, 3.6f);
-                        })
-                        .Wait(1.10f));
+                    QueueResultMovie(ev.Subject, "full_cathedral", "special-win-result");
+                    int recipient = ev.PlayerId >= 0 ? ev.PlayerId : ownerPid;
+                    _seq.Enqueue(new Seq().Do(() =>
+                    {
+                        _vfx.PlaySpecialWinNotice(LeaderCenterOf(recipient));
+                        if(_shotFxDiagnostics)GD.Print("[legacy-movie-proof] special-win presentation=notice");
+                    }).Wait(.45f));
                 }
                 else if (string.Equals(cname, "replace_deck", StringComparison.OrdinalIgnoreCase))
                 {
@@ -2524,30 +3119,24 @@ public partial class BattleScreenRoot : Control
                     break;
                 }
 
-                // 入队瞬间先将随从设为隐身预备态（Alpha = 0）并记入待入场集合，
-                // 让同排旧随从先钉在原位，等到真正轮到本段入场时再一边滑开让位一边现身！
-                // 若该随从在本批次内入场后又立刻离场（如久苑爆能强化），先在独立槽位建视觉替身再演入场！
-                bool isEphemeral = sid >= 0 && ephemeralIds != null && ephemeralIds.Contains(sid);
-                if (isEphemeral)
-                    EnsureDyingProxy(sid, ev.Subject);
-                if (sid >= 0)
-                {
-                    _pendingEnterIds.Add(sid);
+                if (sid < 0) break;
+                _pendingEnterIds.Add(sid);
+                // 同一张牌回手后立即重打时，让旧替身先完成离场。
+                if (!_visualRows[ownerPid].Contains(sid))
                     _anims.PrepareEnter(sid, BoardUnitWidget.UnitH);
-                }
 
                 _seq.Enqueue(new Seq()
                     .Do(() =>
                     {
-                        if (sid >= 0) _pendingEnterIds.Remove(sid);
-                        TriggerBoardReflow(ownerPid);
+                        _pendingEnterIds.Remove(sid);
+                        TriggerBoardReflow(ownerPid, sid);
                         Vector2 c = CenterOf(ev.Subject, ownerPid);
                         _vfx.PlayEnterField(c);
                         SpawnBurst(c + new Vector2(0f, BoardUnitWidget.UnitH * 0.4f),
                                    12, 95f, new Color("A5B4FC"), 0.45f, -40f, 2.6f);
-                        if (sid >= 0) _anims.PlayEnter(sid, BoardUnitWidget.UnitH);
+                        _anims.PlayEnter(sid, BoardUnitWidget.UnitH);
                     })
-                    .Wait(0.24f));
+                    .Wait(0.28f));
                 break;
             }
 
@@ -2647,54 +3236,143 @@ public partial class BattleScreenRoot : Control
             // 一旦进入队列，IsInputBlocked 立即为 true，玩家必须等待进化动画播完才能继续操作！
             case CoreEvent.OnEvolve:
                 // 后端已结算 +2/+2，但翻面动画还排在队列里。
-                // 先挂进「未播进化」账本，棋子保持进化前的外框与身材。
+                // 先挂进「未播进化」账本，棋子保持进化前的外框与身材，直到高空翻转正中瞬间才变身！
                 if (sid >= 0) _pendingEvolveVisual.Add(sid);
+                bool isManualEvo = ev.IsManualEvolve;
 
                 _seq.Enqueue(new Seq()
                     .MarkBlocking(true)
                     .Do(() =>
                     {
-                        // 192 号文档 3-A：CenterOf 给的是**新槽位**中心，
-                        // 但进化动画第 0 帧棋子还停在旧槽位（LayoutOffset 未走完），
-                        // 不补这份偏移，金色光柱会劈在旁边的空地上。
-                        Vector2 c = CenterOf(ev.Subject, ownerPid)
-                                   + (sid >= 0 ? _anims.MotionOf(sid).LayoutOffset : Vector2.Zero);
-                        _vfx.PlayEvolve(c, false);
-                        SpawnBurst(c, 26, 170f, new Color("F59E0B"), 0.65f, -30f, 3.2f);
+                        // 仅「手动进化」播放主战者进化动画/视频；能力效果自动进化只播随从棋子自身进化动画
+                        float leaderDur = isManualEvo ? TriggerLeaderEvolveCutIn(ownerPid, isSuper: false) : 0f;
+                        float totalDur = leaderDur > 0.65f ? leaderDur : 0.72f;
                         if (sid >= 0)
                         {
-                            // 翻面开始的这一刻才切换成进化态：金框与身材同帧到位。
-                            _pendingEvolveVisual.Remove(sid);
+                            _evolvingElevatedIds.Add(sid);
                             ApplyMotionsToWidgets();
-                            bool hasPendingEnter = _ctrl != null && _ctrl.Board(ownerPid).Any(u => _pendingEnterIds.Contains(u.EntityId));
-                            _anims.PlayEvolve(sid, false, keepPinnedLayout: hasPendingEnter);
+                            _anims.PlayEvolve(
+                                sid,
+                                super: false,
+                                duration: totalDur,
+                                onFlipMidpoint: () =>
+                                {
+                                    Vector2 c = CenterOf(ev.Subject, ownerPid);
+                                    _vfx.PlayEvolve(c, false);
+                                    SpawnBurst(c, 28, 180f, new Color("F59E0B"), 0.70f, -30f, 3.4f);
+                                    _pendingEvolveVisual.Remove(sid);
+                                    ApplyMotionsToWidgets();
+                                },
+                                onFinished: () =>
+                                {
+                                    _pendingEvolveVisual.Remove(sid);
+                                    _evolvingElevatedIds.Remove(sid);
+                                    ApplyMotionsToWidgets();
+                                });
+                        }
+                        else
+                        {
+                            Vector2 c = CenterOf(ev.Subject, ownerPid);
+                            _vfx.PlayEvolve(c, false);
+                            SpawnBurst(c, 26, 170f, new Color("F59E0B"), 0.65f, -30f, 3.2f);
                         }
                     })
-                    .Wait(0.58f));
+                    .WaitWhile(() => (sid >= 0 && _anims.IsTrackRunning(sid))
+                                     || (_leaderEvolveOverlay != null
+                                         && GodotObject.IsInstanceValid(_leaderEvolveOverlay)
+                                         && _leaderEvolveOverlay.IsPlaying)));
                 break;
 
             case CoreEvent.OnSuperEvolve:
                 if (sid >= 0) _pendingEvolveVisual.Add(sid);
+                bool isManualSuperEvo = ev.IsManualEvolve;
 
                 _seq.Enqueue(new Seq()
                     .MarkBlocking(true)
                     .Do(() =>
                     {
-                        Vector2 c = CenterOf(ev.Subject, ownerPid)
-                                   + (sid >= 0 ? _anims.MotionOf(sid).LayoutOffset : Vector2.Zero);
-                        _vfx.PlayEvolve(c, true);
-                        SpawnBurst(c, 32, 200f, new Color("C084FC"), 0.70f, -40f, 3.5f);
+                        // 仅「手动超进化」播放主战者进化动画/视频；能力效果自动超进化只播随从棋子自身动画
+                        float leaderDur = isManualSuperEvo ? TriggerLeaderEvolveCutIn(ownerPid, isSuper: true) : 0f;
+                        float totalDur = leaderDur > 0.65f ? leaderDur : 0.78f;
                         if (sid >= 0)
                         {
-                            _pendingEvolveVisual.Remove(sid);
+                            _evolvingElevatedIds.Add(sid);
                             ApplyMotionsToWidgets();
-                            bool hasPendingEnter = _ctrl != null && _ctrl.Board(ownerPid).Any(u => _pendingEnterIds.Contains(u.EntityId));
-                            _anims.PlayEvolve(sid, true, keepPinnedLayout: hasPendingEnter);
+                            _anims.PlayEvolve(
+                                sid,
+                                super: true,
+                                duration: totalDur,
+                                onFlipMidpoint: () =>
+                                {
+                                    Vector2 c = CenterOf(ev.Subject, ownerPid);
+                                    _vfx.PlayEvolve(c, true);
+                                    SpawnBurst(c, 34, 210f, new Color("C084FC"), 0.75f, -40f, 3.6f);
+                                    _pendingEvolveVisual.Remove(sid);
+                                    ApplyMotionsToWidgets();
+                                },
+                                onFinished: () =>
+                                {
+                                    _pendingEvolveVisual.Remove(sid);
+                                    _evolvingElevatedIds.Remove(sid);
+                                    ApplyMotionsToWidgets();
+                                });
+                        }
+                        else
+                        {
+                            Vector2 c = CenterOf(ev.Subject, ownerPid);
+                            _vfx.PlayEvolve(c, true);
+                            SpawnBurst(c, 32, 200f, new Color("C084FC"), 0.70f, -40f, 3.5f);
                         }
                     })
-                    .Wait(0.58f));
+                    .WaitWhile(() => (sid >= 0 && _anims.IsTrackRunning(sid))
+                                     || (_leaderEvolveOverlay != null
+                                         && GodotObject.IsInstanceValid(_leaderEvolveOverlay)
+                                         && _leaderEvolveOverlay.IsPlaying)));
                 break;
         }
+    }
+
+    /// <summary>供实机截图自检：手动触发一次主战者进化全屏演出并快进到中段关键帧。</summary>
+    // Explicit DevShot-only native engine gate. Never fabricate an evolution event:
+    // use the existing director fixture and normal controller entry point.
+    internal void NativeLeaderEvolveForShot(bool super)
+    {
+        if (_ctrl == null || !_ctrl.IsDirectorMode || _ctrl.IsInMulligan) { GetTree().Quit(3);return; }
+        int seat = _ctrl.State.ActivePlayer;
+        var e = _ctrl.Board(seat).FirstOrDefault(x=>super ? _ctrl.Runner.Turns.CanSuperEvolve(seat,x) : _ctrl.Runner.Turns.CanEvolve(seat,x));
+        if(e==null || !_ctrl.TryEvolve(e,super) || !e.IsEvolved || (super && !e.IsSuperEvolved))
+        {
+            GD.PushError("[leader-native-proof] FAIL actual legal evolution");
+            GetTree().Quit(3);return;
+        }
+        GD.Print($"[leader-native-proof] PASS seat={seat} id={e.EntityId} super={super}");
+        Rebuild();
+    }
+
+    public void PreviewLeaderEvolveForShot(int playerId = 0, float seekSeconds = 1.0f)
+    {
+        TriggerLeaderEvolveCutIn(playerId, isSuper: false, commitEvolution:false);
+        if (_leaderEvolveOverlay != null && IsInstanceValid(_leaderEvolveOverlay) && seekSeconds > 0f)
+        {
+            int steps = Math.Max(1, (int)(seekSeconds / 0.05f));
+            for (int i = 0; i < steps; i++)
+                _leaderEvolveOverlay._Process(0.05);
+        }
+    }
+
+    /// <summary>与随从进化动画同帧并发触发主战者全屏进化演出，返回演出总时长（秒）。</summary>
+    private float TriggerLeaderEvolveCutIn(int playerId, bool isSuper, bool commitEvolution=true)
+    {
+        if (_leaderEvolveOverlay == null || !IsInstanceValid(_leaderEvolveOverlay) || _ctrl == null)
+            return 0f;
+        if (playerId is not (0 or 1)) return 0f;
+
+        string charId = _ctrl.LeaderCharacterIdOf(playerId);
+        if (string.IsNullOrWhiteSpace(charId)) return 0f;
+
+        bool isEnemy = playerId != _ctrl.MyPlayerId;
+        var medallion = isEnemy ? _foeLeader : _allyLeader;
+        return _leaderEvolveOverlay.Play(charId, isSuper, isEnemy, medallion,commitEvolution);
     }
 
     /// <summary>敌方手牌区中心（顶部约 (265,4) 起的一排牌背）。</summary>
@@ -2705,162 +3383,309 @@ public partial class BattleScreenRoot : Control
         return new Vector2(265f * sx, 48f * (vp.Y / 720f));
     }
 
-    /// <summary>
-    /// 敌方出牌：一张牌背从敌方手牌区微微抬起并放大。
-    ///
-    /// 敌方手牌是盖着的，所以用牌背表现；停 1 秒由外层 Seq.Wait 负责。
-    /// </summary>
-    /// <summary>
-    /// 在顶层 _overlayLayer 上创建攻击冲撞替身。
-    ///
-    /// 为什么不用原座位的棋子直接位移：
-    /// 攻击者可能在这一击里被打死，RebuildBoards 会当场把它的控件删掉，
-    /// 等动画播到时场上已经没有那个控件了 —— 表现就是「对着空气播」。
-    /// 另外 _boardFoe 的层级在主战者与手牌之下，往下冲撞会钻到别的东西背面。
-    /// 因此在 ZIndex 62 的浮层上另起一个替身，无论生死敌我都稳定可见。
-    ///
-    /// 三段：后仰蓄力 -> 高速俯冲 -> 弹回原位。
-    /// </summary>
-    private Anim CreateAttackLungeAnim(
-        long atkId, EntityRef? atkRef, int atkPid,
-        EntityRef? defRef, int defPid)
+    // 浮层只负责冲撞姿态，槽位、触发光效和伤害账本每帧取最新值。
+    // Work in the same logical coordinates as ComputeSlotTopLeft and
+    // DrawSetTransform. Normal board separation is 176 while UnitH is 147.4;
+    // a fixed 30px lift plus 12% zoom crosses the opposing row even before
+    // ready/evolve outlines are considered. Reserve an explicit 5px air gap.
+    private const float AttackAirGap = 5f;
+    private float OpposingOutlineEdge(BoardUnitWidget actor, bool upper, bool includeIdle = true)
     {
-        BoardUnitWidget actor = null;
-        Vector2 startTopLeft = Vector2.Zero;
-        Vector2 initialLift = Vector2.Zero;
-        float initialScale = 1f;
-        Vector2 targetDelta = Vector2.Zero;
-        bool hitFired = false;
-
-        void SetStationaryVisible(bool vis)
+        if (actor?.Entity == null || !_unitTops.TryGetValue(actor.Entity.EntityId,out var actorTop))
+            return upper ? float.PositiveInfinity : float.NegativeInfinity;
+        int other = 1 - actor.Entity.PlayerId;
+        float edge = upper ? float.PositiveInfinity : float.NegativeInfinity;
+        var actorMotion=_anims.MotionOf(actor.Entity.EntityId);
+        float actorCenter=actorTop.X+BoardUnitWidget.UnitW*.5f+actorMotion.LayoutOffset.X;
+        float actorHalf=(BoardUnitWidget.UnitW*.5f+actor.OutlinePaddingX())
+            * Mathf.Abs(actor.Scale.X)*1.045f;
+        var foes = other == _ctrl.MyPlayerId ? _boardAlly : _boardFoe;
+        foreach (var original in BoardUnitsOf(foes).Concat(_dyingProxies.Values))
         {
-            // 只隐藏绘制，绝不改 Visible：
-            // HBoxContainer 见到子节点不可见会立刻把其余兄弟挤压重排，
-            // 表现就是「一个随从攻击，其他随从瞬间位移」。
-            foreach (var wd in BoardUnitsOf(_boardAlly).Concat(BoardUnitsOf(_boardFoe)))
-                if (wd.Entity != null && wd.Entity.EntityId == atkId) wd.SuppressDraw = !vis;
-            if (_dyingProxies.TryGetValue(atkId, out var dp) && IsInstanceValid(dp))
-                dp.SuppressDraw = !vis;
+            if (original.Entity == null || original.Entity.PlayerId != other ||
+                !_unitTops.TryGetValue(original.Entity.EntityId, out var top)) continue;
+            long peerId=original.Entity.EntityId;
+            var mo=_anims.MotionOf(peerId);
+            if(mo.Alpha<=.001f)continue;
+            void Consider(BoardUnitWidget w,Vector2 offset,float scale)
+            {
+                float cx=top.X+BoardUnitWidget.UnitW*.5f+offset.X+mo.LayoutOffset.X;
+                float hx=(BoardUnitWidget.UnitW*.5f+w.OutlinePaddingX())*Mathf.Abs(scale*w.Scale.X);
+                if(Mathf.Abs(cx-actorCenter)>actorHalf+hx)return;
+                var pad=w.OutlinePaddingY();
+                float center=top.Y+BoardUnitWidget.UnitH*.5f+offset.Y+mo.LayoutOffset.Y;
+                float sy=Mathf.Abs(scale*w.Scale.Y);
+                float y=upper?center-(BoardUnitWidget.UnitH*.5f+pad.X)*sy:
+                    center+(BoardUnitWidget.UnitH*.5f+pad.Y)*sy;
+                edge=upper?Mathf.Min(edge,y):Mathf.Max(edge,y);
+            }
+            if(_hoveringAttackers.TryGetValue(peerId,out var peer))
+            {
+                Consider(peer.Actor,peer.Offset,peer.Scale);
+                // Never depend on the opposite floating actor staying lifted:
+                // its eventual base pose must also be clear.
+                if(includeIdle)Consider(original,Vector2.Zero,1f);
+            }
+            else Consider(original,mo.Offset,mo.Scale);
         }
+        return edge;
+    }
 
-        return new Anim(0.34f, Ease.Linear, v =>
+    private (float lift, float scale) SafeRisePose(BoardUnitWidget actor, float requestedLift, float requestedScale)
+    {
+        if (actor?.Entity == null || !_unitTops.TryGetValue(actor.Entity.EntityId, out var top))
+            return (requestedLift, requestedScale);
+        bool upper = actor.Entity.PlayerId != _ctrl.MyPlayerId;
+        var motion = _anims.MotionOf(actor.Entity.EntityId);
+        float center = top.Y + BoardUnitWidget.UnitH * .5f + motion.LayoutOffset.Y;
+        var pad = actor.OutlinePaddingY();
+        float half = (BoardUnitWidget.UnitH * .5f + (upper ? pad.Y : pad.X)) * Mathf.Abs(actor.Scale.Y);
+        float edge = OpposingOutlineEdge(actor, upper);
+        // Moving visually up takes the upper attacker away from the other row.
+        // For the lower attacker use available space before zooming; prefer
+        // lift rather than zoom where both would not fit.
+        float room = upper ? edge - center + requestedLift - AttackAirGap
+                           : center - edge - AttackAirGap;
+        if (float.IsInfinity(room)) return (requestedLift, requestedScale);
+        float lift = upper ? requestedLift : Mathf.Clamp(room - half, 0f, requestedLift);
+        float scale = Mathf.Clamp((room - (upper ? 0f : lift)) / Mathf.Max(half, .01f), .70f, requestedScale);
+        return (lift, scale);
+    }
+
+    private (float lift, float scale) SafeAimPose(long id, float lift, float scale)
+    {
+        var widget = BoardUnitsOf(_boardAlly).Concat(BoardUnitsOf(_boardFoe))
+            .FirstOrDefault(w => w.Entity?.EntityId == id);
+        return SafeRisePose(widget, lift, scale);
+    }
+
+    private float HoverOutlineGap(AttackHover hover, long id)
+    {
+        if (hover?.Actor?.Entity == null || !_unitTops.TryGetValue(id, out var top)) return float.NaN;
+        var w = hover.Actor;
+        bool upper = w.Entity.PlayerId != _ctrl.MyPlayerId;
+        var mo = _anims.MotionOf(id);
+        float center = top.Y + BoardUnitWidget.UnitH * .5f + mo.LayoutOffset.Y + hover.Offset.Y;
+        var pad = w.OutlinePaddingY();
+        float extent = (BoardUnitWidget.UnitH * .5f + (upper ? pad.Y : pad.X))
+            * Mathf.Abs(hover.Scale * w.Scale.Y);
+        float edge = OpposingOutlineEdge(w, upper, includeIdle:false);
+        return upper ? edge - (center + extent) : (center - extent) - edge;
+    }
+
+    // OnAttack is emitted only for a confirmed native attack, and its Object
+    // is the actual chosen target. One shared easing clock lifts the two
+    // pieces before any attack VFX begins. A drag without confirmation does
+    // not lift an opponent, and a leader never gets a piece actor.
+    private Anim CreateAttackLift(long id, EntityRef? defender)
+    {
+        AttackHover hover=null, defending=null;
+        long defenderId=-1;
+        return new Anim(.14f,Ease.OutCubic,v=>
         {
-            if (actor == null)
+            if(hover==null)
             {
-                // 第一帧才建节点：入队时建会让多段动画同时抢同一个位置。
-                RuntimeEntity ent = null;
-                if (!_lastBoardEntities.TryGetValue(atkId, out ent) && atkRef?.Snapshot != null)
-                {
-                    var sn = atkRef.Value.Snapshot;
-                    var df = sn.Def ?? _ctrl.State.CardDefOf(sn.CardId);
-                    if (df != null)
-                    {
-                        ent = new RuntimeEntity
-                        {
-                            EntityId = sn.EntityId,
-                            EntrySerial = sn.EntrySerial,
-                            Def = df,
-                            PlayerId = sn.PlayerId,
-                            Attack = sn.Attack,
-                            Life = Math.Max(1, sn.Life),
-                            MaxLife = sn.MaxLife,
-                            Cost = sn.Cost,
-                            IsEvolved = sn.IsEvolved,
-                            IsSuperEvolved = sn.IsSuperEvolved,
-                        };
-                    }
-                }
-                if (ent?.Def == null || _overlayLayer == null) return;
-
-                var curMotion = _anims.MotionOf(atkId);
-                Vector2 atkLayout = curMotion.LayoutOffset;
-                initialLift = curMotion.Offset;
-                initialScale = Mathf.Max(1f, curMotion.Scale);
-                long defId = defRef?.EntityId ?? -1;
-                Vector2 defLayout = (defId >= 0 && defRef?.Snapshot?.Zone == ZoneRef.Board)
-                    ? _anims.MotionOf(defId).LayoutOffset : Vector2.Zero;
-                Vector2 atkCenter = CenterOf(atkRef, atkPid) + atkLayout;
-                Vector2 defCenter = CenterOf(defRef, defPid) + defLayout;
-                startTopLeft = (_unitTops.TryGetValue(atkId, out var tl)
-                    ? tl
-                    : atkCenter - atkLayout - new Vector2(BoardUnitWidget.UnitW * 0.5f,
-                                                          BoardUnitWidget.UnitH * 0.5f)) + atkLayout;
-                targetDelta = defCenter - atkCenter;
-
-                actor = new BoardUnitWidget();
-                actor.Setup(ent, false, false);
-                actor.VisualLifeOffset = _pendingLifeDelta.GetValueOrDefault(atkId, 0);
-                actor.MouseFilter = MouseFilterEnum.Ignore;
-                actor.Position = startTopLeft + initialLift;
-                actor.Scale = new Vector2(initialScale, initialScale);
-                actor.ZIndex = 62;
+                if(_overlayLayer==null || !_unitTops.ContainsKey(id) || _hoveringAttackers.ContainsKey(id))return;
+                var entity=_dyingProxies.TryGetValue(id,out var proxy)?proxy.Entity:_lastBoardEntities.GetValueOrDefault(id);
+                if(entity?.Def==null)return;
+                var start=_anims.MotionOf(id);
+                _anims.ClearAimingPeak(id);
+                var actor=new BoardUnitWidget{ZIndex=62};
+                actor.Setup(entity,false,false);
+                actor.MouseFilter=MouseFilterEnum.Ignore;
                 _overlayLayer.AddChild(actor);
-
-                _hiddenAttackingIds.Add(atkId);
-                SetStationaryVisible(false);
-            }
-
-            if (!IsInstanceValid(actor)) return;
-
-            // 攻击中途若发生板面重排，实时跟随攻击者当前视觉槽位，确保落地像素与本体严丝合缝
-            if (_unitTops.TryGetValue(atkId, out var liveTop))
-                startTopLeft = liveTop + _anims.MotionOf(atkId).LayoutOffset;
-
-            Vector2 offset;
-            float scale;
-            var dir = targetDelta.Length() > 0.01f ? targetDelta.Normalized() : Vector2.Zero;
-            if (v < 0.25f)
-            {
-                float k = Ease.OutQuad(v / 0.25f);
-                offset = initialLift.Lerp(initialLift - dir * 18f, k);
-                scale = Mathf.Lerp(initialScale, 1.12f, k);
-            }
-            else if (v < 0.52f)
-            {
-                float k = Ease.InQuad((v - 0.25f) / 0.27f);
-                Vector2 windup = initialLift - dir * 18f;
-                offset = windup.Lerp(targetDelta * 0.84f, k);
-                scale = 1.12f + 0.06f * k;
-            }
-            else
-            {
-                if (!hitFired)
+                var peak=SafeRisePose(actor,12f,1.035f);
+                var initial=SafeRisePose(actor,Mathf.Clamp(-start.Offset.Y,0f,12f),Mathf.Clamp(start.Scale,.70f,1.035f));
+                hover=new AttackHover{Actor=actor,Offset=new Vector2(0,-initial.lift),Scale=initial.scale,
+                    StartOffset=new Vector2(0,-initial.lift),StartScale=initial.scale,
+                    GoalOffset=new Vector2(0,-peak.lift),GoalScale=peak.scale};
+                _hoveringAttackers[id]=hover;
+                _profiledHoverId=id;
+                _profiledDefenderId=-1;
+                defending=CreateDefenderHover(defender);
+                defenderId=_profiledDefenderId;
+                if(_shotFxDiagnostics)
                 {
-                    hitFired = true;
-                    long defId = defRef?.EntityId ?? -1;
-                    Vector2 atkC = CenterOf(atkRef, atkPid) + _anims.MotionOf(atkId).LayoutOffset;
-                    Vector2 defC = CenterOf(defRef, defPid)
-                        + ((defId >= 0 && defRef?.Snapshot?.Zone == ZoneRef.Board)
-                            ? _anims.MotionOf(defId).LayoutOffset : Vector2.Zero);
-                    _vfx?.PlayAttackLunge(null, atkC, defC);
+                    LogAttackHover("paired-lift-start",id);
+                    if(defending!=null)LogAttackHover("paired-lift-start",defenderId);
                 }
-                float k = Ease.OutCubic((v - 0.52f) / 0.48f);
-                offset = targetDelta * (0.84f * (1f - k));
-                scale = 1.18f - 0.18f * k;
             }
-
-            // 194 号文档 缺陷 1：冲锋这 0.34 秒里必须实时同步视觉账本。
-            //
-            // 早先只在创建时设了一次 VisualLifeOffset，
-            // 之后 _pendingLifeDelta 变了替身棋子也不刷新 ——
-            // 表现为血量显示滞后，撞上去那一刻才突然跳到正确值。
-            if (actor != null && IsInstanceValid(actor))
+            hover.Offset=hover.StartOffset.Lerp(hover.GoalOffset,v);
+            hover.Scale=Mathf.Lerp(hover.StartScale,hover.GoalScale,v);
+            if(defending!=null)
             {
-                actor.VisualLifeOffset = _pendingLifeDelta.GetValueOrDefault(atkId, 0);
-                actor.VisualAttackOffset = _pendingAtkDelta.GetValueOrDefault(atkId, 0);
+                defending.Offset=defending.StartOffset.Lerp(defending.GoalOffset,v);
+                defending.Scale=Mathf.Lerp(defending.StartScale,defending.GoalScale,v);
             }
-
-            actor.Position = startTopLeft + offset;
-            actor.Scale = new Vector2(scale, scale);
-        }, () =>
+            if(_shotFxDiagnostics)
+            {
+                LogAttackHover("paired-lift-step",id);
+                if(defending!=null)LogAttackHover("paired-lift-step",defenderId);
+            }
+        },()=>
         {
-            if (actor != null && IsInstanceValid(actor)) actor.QueueFree();
-            _hiddenAttackingIds.Remove(atkId);
-            _anims.ClearAimingPeak(atkId);
-            SetStationaryVisible(true);
-            // 立刻把 ClearAimingPeak 后的 (0,0,Scale=1) 同步到本体控件，杜绝当帧本体还在浮空位闪一下再瞬移落回
-            ApplyMotionsToWidgets();
+            if(!_shotFxDiagnostics)return;
+            if(hover!=null)LogAttackHover("paired-lift-peak",id);
+            if(defending!=null)LogAttackHover("paired-lift-peak",defenderId);
         });
+    }
+
+    private ShadowverseFan.KernelV3.Ast.CardDef CombatFxDef(EntityRef? entity)
+        => entity?.Snapshot?.Def ?? _lastBoardEntities.GetValueOrDefault(entity?.EntityId??-1)?.Def
+            ?? _ctrl.State.CardDefOf(entity?.Snapshot?.CardId??0);
+
+    private void EnqueueCombatCasts(VmEvent clash,int actualCounter)
+    {
+        long id=clash.Subject?.EntityId??-1;
+        if(id<0)return;
+        int owner=clash.Subject?.Snapshot?.PlayerId??(clash.PlayerId>=0?clash.PlayerId:1);
+        var outgoing=_shotAttackProfile??BattleFxProfiles.Attack(CombatFxDef(clash.Subject),_ctrl.State.Pool?.PoolId);
+        bool counter=clash.Object?.EntityId>=0 && clash.Object?.Snapshot?.Zone!=ZoneRef.Leader
+            && (clash.SecondaryAmount>0 || actualCounter>0);
+        var seq=NewCombatPresentationSeq().WaitWhile(()=>ProfileAttackPending)
+            .Do(()=>
+            {
+                if(_profiledHoverId>=0 && _profiledHoverId!=id)FinishCombatHoverPair(_profiledHoverId);
+                if(_shotFxDiagnostics)GD.Print($"[combat-show] exchange frame={Engine.GetProcessFrames()} attack={clash.Amount} rawCounter={clash.SecondaryAmount} actualCounter={actualCounter} visualCounter={counter}");
+            })
+            .WaitWhile(()=>_hoveringAttackers.Values.Any(h=>h.Returning))
+            .ThenIf(()=>!_hoveringAttackers.ContainsKey(id),CreateAttackLift(id,clash.Object))
+            .Then(CreateProfiledAttackAnim(clash.Subject,clash.Object,owner,outgoing,false))
+            .WaitWhile(()=>ProfileAttackPending);
+        if(counter)
+        {
+            // Defender's own deterministic template and palette, not the
+            // initiator's selected fixture/override profile.
+            var incoming=BattleFxProfiles.Attack(CombatFxDef(clash.Object),_ctrl.State.Pool?.PoolId);
+            seq.Then(CreateProfiledAttackAnim(clash.Object,clash.Subject,1-owner,incoming,true))
+                .WaitWhile(()=>ProfileAttackPending);
+        }
+        _seq.Enqueue(seq);
+    }
+
+    private Anim CreateProfiledAttackAnim(EntityRef? source,EntityRef? defender,int ownerPid,AttackFxProfile fx,bool retaliation)
+    {
+        fx=BattleFxProfiles.PresentationAttack(fx);
+        long id=source?.EntityId??-1, targetId=defender?.EntityId??-1;
+        bool started=false;
+        Vector2 origin=Vector2.Zero,target=Vector2.Zero;
+        string role=retaliation?"counter":"attack";
+        return new Anim(Mathf.Max(.1f,fx.Duration*.65f),Ease.Linear,progress=>
+        {
+            if(!started)
+            {
+                started=true;
+                origin=CenterOf(source,ownerPid);
+                target=CenterOf(defender,1-ownerPid);
+                if(_shotFxDiagnostics)
+                {
+                    _shotCombatRole=role;
+                    GD.Print($"[combat-show] cast-start role={role} frame={Engine.GetProcessFrames()} template={fx.Template} source={origin} target={target} primary={fx.Primary} secondary={fx.Secondary}");
+                    LogAttackHover(retaliation?"counter-cast-start":"cast-start",id);
+                    if(targetId>=0)LogAttackHover(retaliation?"counter-target":"cast-start-defender",targetId);
+                }
+            }
+            _vfx?.DisplayAttack(fx,origin,target,progress*.65f);
+        },()=>
+        {
+            if(_shotFxDiagnostics)GD.Print($"[combat-show] contact role={role} frame={Engine.GetProcessFrames()}");
+            void CompleteTail()
+            {
+                if(_shotFxDiagnostics)GD.Print($"[combat-show] tail-finished role={role} frame={Engine.GetProcessFrames()}");
+                // No release here. Both actors remain raised through the
+                // actual result beat and real death presentation.
+            }
+            if(_vfx==null)CompleteTail();
+            else _vfx.FinishAttackImpact(CompleteTail);
+        });
+    }
+
+    private void FinishCombatHoverPair(long id)
+    {
+        if(id<0||_profiledHoverId!=id)return;
+        long defender=_profiledDefenderId;
+        _profiledHoverId=_profiledDefenderId=-1;
+        if(_shotFxDiagnostics)GD.Print($"[combat-show] presentation-end frame={Engine.GetProcessFrames()} attacker={id} defender={defender}");
+        if(!_pendingLeaveIds.Contains(id))EndAttackHover(id);
+        if(defender>=0&&!_pendingLeaveIds.Contains(defender))EndAttackHover(defender);
+    }
+
+    private AttackHover CreateDefenderHover(EntityRef? defender)
+    {
+        long id=defender?.EntityId??-1;
+        if(id<0 || _overlayLayer==null || !_unitTops.ContainsKey(id) || _hoveringAttackers.ContainsKey(id))return null;
+        var e=_dyingProxies.TryGetValue(id,out var proxy)?proxy.Entity:_lastBoardEntities.GetValueOrDefault(id);
+        if(e?.Def==null || e.Def.Kind!=ShadowverseFan.KernelV3.Ast.CardKind.Follower)return null;
+        var start=_anims.MotionOf(id);
+        _anims.ClearAimingPeak(id);
+        var actor=new BoardUnitWidget{ZIndex=61};
+        actor.Setup(e,false,false);
+        actor.MouseFilter=MouseFilterEnum.Ignore;
+        _overlayLayer.AddChild(actor);
+        var peak=SafeRisePose(actor,12f,1.035f);
+        var initial=SafeRisePose(actor,Mathf.Clamp(-start.Offset.Y,0f,12f),Mathf.Clamp(start.Scale,.70f,1.035f));
+        var h=new AttackHover{Actor=actor,Defender=true,Offset=new Vector2(0,-initial.lift),
+            Scale=initial.scale,StartOffset=new Vector2(0,-initial.lift),StartScale=initial.scale,
+            GoalOffset=new Vector2(0,-peak.lift),GoalScale=peak.scale};
+        _hoveringAttackers[id]=h;
+        _profiledDefenderId=id;
+        return h;
+    }
+
+    // Hold presentation ownership through the entire return. A concurrent hit
+    // shake or track reset can no longer cause an instantaneous snap.
+    private void StepHoverMotions(float dt)
+    {
+        if(_hoveringAttackers.Count==0)return;
+        var moving=_hoveringAttackers.Where(kv=>kv.Value.Returning).ToArray();
+        // Advance both simultaneously before checking a real rendered frame.
+        foreach(var (_,h) in moving)
+        {
+            h.MotionElapsed+=dt;
+            float norm=Mathf.Clamp(h.MotionElapsed/.24f,0f,1f);
+            float progress=Ease.InOutCubic(norm);
+            h.Offset=h.StartOffset.Lerp(h.GoalOffset,progress);
+            h.Scale=Mathf.Lerp(h.StartScale,h.GoalScale,progress);
+        }
+        foreach(var (id,h) in moving)
+        {
+            if(_shotFxDiagnostics)LogAttackHover("return-step",id);
+            if(h.MotionElapsed<.24f)continue;
+            if(_shotFxDiagnostics)LogAttackHover("return-complete",id);
+            RemoveHover(id,h,leaving:false);
+        }
+    }
+
+    private void LogAttackHover(string phase, long id)
+    {
+        bool active = _hoveringAttackers.TryGetValue(id, out var hover);
+        GD.Print($"[vfx-shot] hover={phase} frame={Engine.GetProcessFrames()} id={id} active={active} offsetX={hover?.Offset.X ?? 0f:F2} offsetY={hover?.Offset.Y ?? 0f:F2} scale={hover?.Scale ?? 1f:F2} fx={ProfileAttackPending}");
+        if (active) GD.Print($"[hover-clearance] phase={phase} role={(hover.Defender?"defender":"attacker")} id={id} owner={hover.Actor.Entity.PlayerId} perspective={_ctrl.MyPlayerId} gap={HoverOutlineGap(hover,id):F2} own={_ctrl.Board(_ctrl.MyPlayerId).Count} foe={_ctrl.Board(1-_ctrl.MyPlayerId).Count}");
+    }
+
+    private void EndAttackHover(long id, bool leaving = false)
+    {
+        if (ProfileHoverPending(id) || !_hoveringAttackers.TryGetValue(id,out var h))return;
+        if(leaving){RemoveHover(id,h,leaving:true);return;}
+        if(h.Returning || _pendingLeaveIds.Contains(id))return;
+        h.Returning=true;
+        h.MotionElapsed=0;
+        h.StartOffset=h.Offset;
+        h.StartScale=h.Scale;
+        h.GoalOffset=Vector2.Zero;
+        var normal=BoardUnitsOf(_boardAlly).Concat(BoardUnitsOf(_boardFoe))
+            .FirstOrDefault(w=>w.Entity?.EntityId==id);
+        h.GoalScale=normal?.Scale.Y??1f;
+        if(_shotFxDiagnostics)LogAttackHover("return-start",id);
+    }
+
+    private void RemoveHover(long id,AttackHover h,bool leaving)
+    {
+        if(!_hoveringAttackers.Remove(id))return;
+        if(_shotFxDiagnostics)GD.Print($"[vfx-shot] hover=release frame={Engine.GetProcessFrames()} id={id} offsetY={h.Offset.Y:F2} fx={ProfileAttackPending} leaving={leaving}");
+        if(IsInstanceValid(h.Actor)){h.Actor.Hide();h.Actor.QueueFree();}
+        _anims.ClearAimingPeak(id);
+        if(leaving)_anims.ReleaseHover(id,h.Offset,h.Scale,true);
     }
 
     /// <summary>
@@ -3038,7 +3863,7 @@ public partial class BattleScreenRoot : Control
         var vp = GetEffectiveViewportSize();
         var card = new PanelContainer();
         card.AddThemeStyleboxOverride("panel", SvWbTheme.MakePanelBox(
-            new Color("1A2438"), SvWbTheme.AccentCyan, 8, 2, 10));
+            SvWbTheme.BgHover, SvWbTheme.AccentCyan, 8, 2, 10));
         card.Size = new Vector2(64, 88);
         var from = new Vector2(vp.X + 20f, vp.Y - 124f);
         var to = new Vector2(vp.X - 160f, vp.Y - 110f);
@@ -3068,8 +3893,9 @@ public partial class BattleScreenRoot : Control
     /// <summary>返回棋子包含 LayoutOffset 后的真实可见全局矩形（不改写 HBoxContainer 的 Position）。</summary>
     private static Rect2 VisualGlobalRect(BoardUnitWidget w)
     {
+        if (w.SuppressDraw || w.Motion.Alpha <= 0.001f) return default;
         var r = w.GetGlobalRect();
-        r.Position += w.Motion.LayoutOffset;
+        r.Position += w.Motion.LayoutOffset + w.Motion.Offset;
         return r;
     }
 
@@ -3093,17 +3919,34 @@ public partial class BattleScreenRoot : Control
 
     private void ApplyMotionsToWidgets()
     {
+        using var frameTrace=BattleFrameTrace.Measure("frame.applyMotions");
         ApplyMotionsIn(_boardAlly);
         ApplyMotionsIn(_boardFoe);
 
-        foreach (var kv in _dyingProxies)
+        foreach (var (id, proxy) in _dyingProxies)
         {
-            if (IsInstanceValid(kv.Value))
-            {
-                kv.Value.ApplyMotion(_anims.MotionOf(kv.Key));
-                kv.Value.VisualLifeOffset = _pendingLifeDelta.GetValueOrDefault(kv.Key, 0);
-                kv.Value.HideEvolveVisual = _pendingEvolveVisual.Contains(kv.Key);
-            }
+            if (!IsInstanceValid(proxy)) continue;
+            proxy.SuppressDraw = _hoveringAttackers.ContainsKey(id);
+            SyncUnitMotion(proxy, id, _anims.MotionOf(id));
+        }
+        foreach (var (id, hover) in _hoveringAttackers)
+        {
+            if (!IsInstanceValid(hover.Actor) || !_unitTops.TryGetValue(id, out var top)) continue;
+            var motion = _anims.MotionOf(id);
+            hover.Actor.Position = top + motion.LayoutOffset + hover.Offset;
+            motion.LayoutOffset = Vector2.Zero;
+            // Retaliatory hit shake belongs to the damage presentation, not
+            // the hovering attacker. The actor's pose stays fixed until tail.
+            motion.Offset = Vector2.Zero;
+            motion.Scale = hover.Scale;
+            SyncUnitMotion(hover.Actor, id, motion);
+        }
+
+        if (_attacker != null && _field.IsDraggingAttack && _unitCenters.TryGetValue(_attacker.EntityId, out var center))
+        {
+            var motion = _anims.MotionOf(_attacker.EntityId);
+            _field.AttackDragStart = center + motion.LayoutOffset + motion.Offset;
+            _field.QueueRedraw();
         }
 
         // 主战者的盾牌同样要延后跳变
@@ -3121,21 +3964,34 @@ public partial class BattleScreenRoot : Control
         foreach (var w in BoardUnitsOf(container))
         {
             if (w.Entity == null) continue;
-            w.ApplyMotion(_anims.MotionOf(w.Entity.EntityId));
+            long id = w.Entity.EntityId;
+            w.SuppressDraw = _hoveringAttackers.ContainsKey(id) || _dyingProxies.ContainsKey(id);
+            SyncUnitMotion(w, id, _anims.MotionOf(id));
+            var filter = w.SuppressDraw || w.Motion.Alpha <= 0.001f ? MouseFilterEnum.Ignore : MouseFilterEnum.Stop;
+            if (w.MouseFilter != filter) w.MouseFilter = filter;
+        }
+    }
 
-            // 视觉血量 / 进化延迟：账本上是「已扣但未播」的部分
-            w.VisualAttackOffset = _pendingAtkDelta.GetValueOrDefault(w.Entity.EntityId, 0);
-            w.VisualLifeOffset = _pendingLifeDelta.GetValueOrDefault(w.Entity.EntityId, 0);
-            w.HideEvolveVisual = _pendingEvolveVisual.Contains(w.Entity.EntityId);
-            w.HideBarrierVisual = _pendingBarrierVisual.Contains(w.Entity.EntityId);
+    private void SyncUnitMotion(BoardUnitWidget widget, long id, UnitMotion motion)
+    {
+        widget.ApplyMotion(motion);
+        widget.VisualAttackOffset = _pendingAtkDelta.GetValueOrDefault(id);
+        widget.VisualLifeOffset = _pendingLifeDelta.GetValueOrDefault(id);
+        widget.HideEvolveVisual = _pendingEvolveVisual.Contains(id);
+        widget.HideBarrierVisual = _pendingBarrierVisual.Contains(id);
+        widget.ForceBarrierVisual = _pendingCombatBarrierBreak.ContainsKey(id);
 
-            // 不再用控件的实时坐标回写 _unitTops / _unitCenters。
-            //
-            // RebuildBoards 刚把棋子塞进 HBoxContainer 的同一帧里，
-            // Godot 还没排版，所有 w.GlobalPosition 都是 (0,0)/(容器左上角)，
-            // 这一段会把 ComputeSlotTopLeft 算出的确定坐标全覆盖成容器原点 ——
-            // 攻击动画据此算出的位移就变成从屏幕左上角飞出去。
-            // 坐标一律只信 ComputeSlotTopLeft。
+        // 进化中的随从棋子临时提升到绝对 ZIndex=110，严格位于主战进化层(95)之上
+        bool elevated = _evolvingElevatedIds.Contains(id);
+        if (elevated)
+        {
+            widget.ZAsRelative = false;
+            widget.ZIndex = 110;
+        }
+        else if (!widget.ZAsRelative && widget.ZIndex == 110)
+        {
+            widget.ZAsRelative = true;
+            widget.ZIndex = 0;
         }
     }
 
@@ -3204,7 +4060,7 @@ public partial class BattleScreenRoot : Control
         // 敌方主战者
         if (_foeLeader != null)
         {
-            int lid = _ctrl.State?.Players[1].Leader?.EntityId ?? -1;
+            int lid = _foeLeader.Leader?.EntityId ?? -1;
             bool isLegal = legal != null && legal.Contains(lid);
             bool hover = hoverLeader;
             string reason = null;
@@ -3212,7 +4068,7 @@ public partial class BattleScreenRoot : Control
             {
                 try
                 {
-                    _ctrl.Runner.Combat.CanAttack(_attacker, _ctrl.State.Players[1].Leader, out string why);
+                    _ctrl.Runner.Combat.CanAttack(_attacker, _foeLeader.Leader, out string why);
                     reason = why;
                 }
                 catch { reason = "不可攻击"; }
@@ -3261,7 +4117,6 @@ public partial class BattleScreenRoot : Control
         if (foeLeader != null && legal.Contains(foeLeader.EntityId)
             && _foeLeader.GetGlobalRect().HasPoint(screenPos))
         {
-            _lastHitBySuperEvolved = atk.IsSuperEvolved;
             if (IsRemote)
             {
                 _anims.HoldAimingPeak(atk.EntityId);
@@ -3284,7 +4139,6 @@ public partial class BattleScreenRoot : Control
             if (!VisualGlobalRect(w).HasPoint(screenPos)) continue;
             if (!legal.Contains(w.Entity.EntityId)) continue;
 
-            _lastHitBySuperEvolved = atk.IsSuperEvolved;
             if (IsRemote)
             {
                 _anims.HoldAimingPeak(atk.EntityId);
@@ -3309,6 +4163,19 @@ public partial class BattleScreenRoot : Control
     private readonly List<CardVisualWidget> _handWidgets = new();
     private Control _handTray;
 
+    private void EnqueueCrestPulses(IEnumerable<VmEvent> events)
+    {
+        var activated = events.Where(e => e.Kind == CoreEvent.OnAbilityActivated
+                && e.Subject?.Snapshot?.Zone == ZoneRef.CrestArea)
+            .Select(e => e.Subject.Value)
+            .GroupBy(s => (s.EntityId, s.EntrySerial)).Select(g => g.First()).ToArray();
+        if (activated.Length == 0) return;
+        _seq.Enqueue(new Seq().Do(() =>
+        {
+            foreach (var source in activated) _field?.PulseCrest(source);
+        }).Wait(.08f));
+    }
+
     private bool IsCrestEvent(VmEvent ev)
     {
         if (ev.Subject == null) return false;
@@ -3325,6 +4192,7 @@ public partial class BattleScreenRoot : Control
 
     private void RebuildHand()
     {
+        using var frameTrace=BattleFrameTrace.Measure("rebuild.hand");
         if (_handLayer == null || _ctrl == null) return;
 
         var hand = _ctrl.Hand(_ctrl.MyPlayerId)
@@ -3412,6 +4280,7 @@ public partial class BattleScreenRoot : Control
     /// </summary>
     private void LayoutHandWidgetsOnly()
     {
+        using var frameTrace=BattleFrameTrace.Measure("frame.handLayout");
         if (_handLayer == null || _ctrl == null) return;
 
         var hand = _ctrl.Hand(_ctrl.MyPlayerId)
@@ -3424,8 +4293,11 @@ public partial class BattleScreenRoot : Control
 
         // 手牌尺寸与距窗口底部距离（HandTrayBottomGap = 8px）保持恒定，不随窗口宽度纵向膨胀。
         float t = Ease.OutCubic(Mathf.Clamp(_handAnim, 0f, 1f));
-        float cardW = Mathf.Lerp(88f, 138f, t);
-        float cardH = Mathf.Lerp(116f, 182f, t);
+        // Like the original hand, expansion is an intentional foreground
+        // interaction. Do not clamp it to the idle leader's free space.
+        // Keep the refreshed card-frame scale in both states.
+        float cardW = Mathf.Lerp(96f, 146f, t);
+        float cardH = Mathf.Lerp(126f, 193f, t);
 
         // 手牌托盘固定在**右下角、能量点面板正下方**，右边界贴窗口内边距。
         // ⚠ 绝不能用「指令栏左边缘」当右边界：那会把整块手牌向左推 240px，
@@ -3436,6 +4308,12 @@ public partial class BattleScreenRoot : Control
         float rightEdge = vp.X - 14f;
 
         float minLeft = Mathf.Lerp(750f, 420f, t) * sx;
+        if (_allyLeader != null && IsInstanceValid(_allyLeader))
+        {
+            float idleLeft = Mathf.Max(750f * sx, _allyLeader.Position.X
+                + _allyLeader.Size.X * _allyLeader.DisplayScale + 12f);
+            minLeft = Mathf.Lerp(idleLeft, 420f * sx, t);
+        }
         float maxTrayW = Mathf.Max(220f, rightEdge - minLeft);
 
         float idealStep = cardW + Mathf.Lerp(4f, 6f, t);
@@ -3523,17 +4401,42 @@ public partial class BattleScreenRoot : Control
         }
     }
 
-    /// <summary>
-    /// 离场动画播完后调用：让本侧所有被钉在旧槽位的幸存者滑到新槽位。
-    ///
-    /// 必须等 RemoveDyingProxy 之后 —— 先看着阵亡者碎裂/击飞播完，
-    /// 再让剩下的随从合拢，这才是「先离场、后重排」的观感。
-    /// </summary>
-    private void TriggerBoardReflow(int playerId)
+    private Dictionary<long, Vector2> ComputeVisualSlotTargets(int playerId)
     {
-        if (_ctrl == null || _anims == null) return;
-        var ids = _ctrl.Board(playerId).Take(5).Select(e => (long)e.EntityId).ToList();
-        _anims.PlayLayoutReflow(ids);
+        var row = _visualRows[playerId];
+        var board = _ctrl.Board(playerId).Take(5).Select(e => (long)e.EntityId).ToList();
+        // 离场者保留原来的相对顺序。待入场者不占位，短命随从也能在两段演出之间占位。
+        row.RemoveAll(id => !_pendingLeaveIds.Contains(id) && (!board.Contains(id) || _pendingEnterIds.Contains(id)));
+        for (int i = 0; i < board.Count; i++)
+        {
+            var id = board[i];
+            if (_pendingEnterIds.Contains(id) || row.Contains(id)) continue;
+            int next = board.FindIndex(i + 1, row.Contains);
+            if (next < 0) row.Add(id);
+            else row.Insert(row.IndexOf(board[next]), id);
+        }
+
+        var targets = new Dictionary<long, Vector2>();
+        for (int i = 0; i < row.Count; i++)
+            targets[row[i]] = ComputeSlotTopLeft(playerId, i, row.Count);
+        return targets;
+    }
+
+    private void TriggerBoardReflow(int playerId, long enteringId = -1)
+    {
+        var row = _visualRows[playerId];
+        if (enteringId >= 0 && _pendingLeaveIds.Contains(enteringId) && !row.Contains(enteringId))
+            row.Add(enteringId);
+        var offsets = new Dictionary<long, Vector2>();
+        foreach (var (id, target) in ComputeVisualSlotTargets(playerId))
+        {
+            if (!_unitTops.TryGetValue(id, out var top)) continue;
+            if (id == enteringId)
+                _anims.PinAtOldSlot(id, target, top);
+            else
+                offsets[id] = target - top;
+        }
+        _anims.PlayLayoutReflowTo(offsets);
     }
 
     /// <summary>该点是否落在某个合法候选（棋子 / 主战者）上。</summary>
@@ -3547,7 +4450,7 @@ public partial class BattleScreenRoot : Control
             foreach (var w in BoardUnitsOf(_boardAlly).Concat(BoardUnitsOf(_boardFoe)))
             {
                 if (w.Entity == null || w.Entity.EntityId != id) continue;
-                if (w.GetGlobalRect().HasPoint(at)) return true;
+                if (VisualGlobalRect(w).HasPoint(at)) return true;
             }
             if (_allyLeader?.Leader?.EntityId == id
                 && _allyLeader.GetGlobalRect().HasPoint(at)) return true;
@@ -3569,9 +4472,13 @@ public partial class BattleScreenRoot : Control
     /// </summary>
     private RuntimeEntity HitTestHandCard(Vector2 at)
     {
-        foreach (var (rect, card) in _handHitRects)
+        // Later siblings draw above earlier cards. Hit the actual visible
+        // topmost widget, not the first obscured target rectangle.
+        for (int i = Math.Min(_handHitRects.Count, _handWidgets.Count) - 1; i >= 0; --i)
         {
-            if (rect.HasPoint(at)) return card;
+            var widget = _handWidgets[i];
+            if (IsInstanceValid(widget) && widget.IsVisibleInTree() && widget.GetGlobalRect().HasPoint(at))
+                return _handHitRects[i].Card;
         }
         return null;
     }
@@ -3595,10 +4502,10 @@ public partial class BattleScreenRoot : Control
 
         if (_boardAlly != null)
             foreach (var w in BoardUnitsOf(_boardAlly))
-                if (IsInstanceValid(w) && w.GetGlobalRect().HasPoint(globalPos)) return true;
+                if (IsInstanceValid(w) && VisualGlobalRect(w).HasPoint(globalPos)) return true;
         if (_boardFoe != null)
             foreach (var w in BoardUnitsOf(_boardFoe))
-                if (IsInstanceValid(w) && w.GetGlobalRect().HasPoint(globalPos)) return true;
+                if (IsInstanceValid(w) && VisualGlobalRect(w).HasPoint(globalPos)) return true;
 
         // 双方主战者：点它会打开详情面板，不该同时把手牌收起来。
         if (_allyLeader != null && IsInstanceValid(_allyLeader)
@@ -3610,14 +4517,14 @@ public partial class BattleScreenRoot : Control
         // 否则每局开头 5 个空槽各自一块 44px 的死区，点哪儿都不收手牌。
         var sz = GetEffectiveViewportSize();
         var allyCenters = BattlefieldCanvas.GetAllyCrestCenters(sz);
-        var allyCrests = _ctrl?.Crests(0);
+        var allyCrests = _ctrl?.Crests(_ctrl.MyPlayerId);
         for (int i = 0; i < allyCenters.Length && allyCrests != null && i < allyCrests.Count; i++)
-            if (allyCrests[i] != null && globalPos.DistanceTo(allyCenters[i]) <= 22f) return true;
+            if (allyCrests[i] != null && globalPos.DistanceTo(allyCenters[i]) <= BattlefieldCanvas.CrestHitRadius) return true;
 
         var foeCenters = BattlefieldCanvas.GetEnemyCrestCenters(sz);
-        var foeCrests = _ctrl?.Crests(1);
+        var foeCrests = _ctrl?.Crests(1 - _ctrl.MyPlayerId);
         for (int i = 0; i < foeCenters.Length && foeCrests != null && i < foeCrests.Count; i++)
-            if (foeCrests[i] != null && globalPos.DistanceTo(foeCenters[i]) <= 22f) return true;
+            if (foeCrests[i] != null && globalPos.DistanceTo(foeCenters[i]) <= BattlefieldCanvas.CrestHitRadius) return true;
 
         return false;
     }
@@ -3644,6 +4551,8 @@ public partial class BattleScreenRoot : Control
             && _pageBtn.GetGlobalRect().HasPoint(globalPos)) return true;
         if (_menuBtn != null && IsInstanceValid(_menuBtn)
             && _menuBtn.GetGlobalRect().HasPoint(globalPos)) return true;
+        if (_backdropModeBtn != null && IsInstanceValid(_backdropModeBtn)
+            && _backdropModeBtn.GetGlobalRect().HasPoint(globalPos)) return true;
         // 豁免 3：正在拖拽攻击，或点在场上单位/纹章/手牌上
         if (_attacker != null) return true;
         if (IsPointOnAnyCardOrUnit(globalPos)) return true;
@@ -3654,6 +4563,7 @@ public partial class BattleScreenRoot : Control
 
     public override void _Input(InputEvent @event)
     {
+        if (_ctrl?.IsInMulligan == true) return;
         // 死亡/重排动画期间，存活随从由 LayoutOffset 视觉滞留在旧位置：
         // 在 _Input 阶段按 VisualGlobalRect 优先命中屏幕上看到的随从并完整驱动拖拽攻击，
         // 避免 Godot 按未偏移的 HBoxContainer 槽位点空或误点到隔壁随从。
@@ -3916,9 +4826,14 @@ public partial class BattleScreenRoot : Control
 
     private static void DrawPageIcon(Control host)
     {
+        if (SunCourt.FlowArt("06_log_book") is {} book)
+        {
+            SunCourt.Plaque(host, new Rect2(4, 4, 44, 44), SunCourt.Ink, SunCourt.Gold);
+            host.DrawTextureRect(book, new Rect2(9, 9, 34, 34), false);
+            return;
+        }
         var rect = new Rect2(14f, 12f, 24f, 28f);
-        host.DrawRect(new Rect2(4f, 4f, 44f, 44f), new Color(0.06f, 0.09f, 0.16f, 0.9f));
-        host.DrawRect(new Rect2(4f, 4f, 44f, 44f), new Color("D4AF37"), false, 1.5f);
+        SunCourt.Plaque(host, new Rect2(4, 4, 44, 44), SunCourt.Ink, SunCourt.Gold);
 
         Vector2[] page =
         {
@@ -3949,8 +4864,7 @@ public partial class BattleScreenRoot : Control
 
     private static void DrawMenuIcon(Control host)
     {
-        host.DrawRect(new Rect2(4f, 4f, 44f, 44f), new Color(0.06f, 0.09f, 0.16f, 0.9f));
-        host.DrawRect(new Rect2(4f, 4f, 44f, 44f), new Color("D4AF37"), false, 1.5f);
+        SunCourt.Plaque(host, new Rect2(4, 4, 44, 44), SunCourt.Ink, SunCourt.Gold);
         for (int i = 0; i < 3; i++)
         {
             float y = 19f + i * 7f;
@@ -3958,9 +4872,43 @@ public partial class BattleScreenRoot : Control
         }
     }
 
+    private void ResetBoardAnimations()
+    {
+        _seq.Clear();
+        _seqBusyElapsed = 0;
+        _vfx?.ClearProfileEffects();
+        _battleBackdrop?.ClearDamageImpact();
+        _profiledHoverId = _profiledDefenderId = -1;
+        _fullEntryFx?.ClearFx();
+        _anims.ClearAll();
+        foreach (var hover in _hoveringAttackers.Values)
+            if (IsInstanceValid(hover.Actor)) hover.Actor.QueueFree();
+        foreach (var proxy in _dyingProxies.Values)
+            if (IsInstanceValid(proxy)) proxy.QueueFree();
+        _hoveringAttackers.Clear();
+        _dyingProxies.Clear();
+        foreach (var row in _visualRows) row.Clear();
+        _pendingLeaveIds.Clear();
+        _pendingEnterIds.Clear();
+        _cinematicSpellCasts.Clear();
+        _cinematicEntryBatch.Clear();
+        _cinematicResultBatch.Clear();
+        _pendingDrawIds.Clear();
+        _pendingLifeDelta.Clear();
+        _pendingAtkDelta.Clear();
+        _pendingEvolveVisual.Clear();
+        _evolvingElevatedIds.Clear();
+        _pendingBarrierVisual.Clear();
+        _pendingCombatBarrierBreak.Clear();
+        _unitTops.Clear();
+        _unitCenters.Clear();
+        _lastBoardEntities.Clear();
+    }
+
     private void RestartMatch()
     {
-        var prevAiMode = _ctrl?.RequestedAiMode ?? OpponentAiMode.OmegaFast;
+        bool director = _ctrl?.IsDirectorMode == true;
+        var prevAiMode = _ctrl?.RequestedAiMode ?? OpponentAiMode.V10PureNeural;
         Resized -= LayoutBattlefield;
         foreach (Node ch in GetChildren())
         {
@@ -3972,6 +4920,7 @@ public partial class BattleScreenRoot : Control
         _result = null;
         _infoModal = null;
         _replayBar = null;
+        _directorBar = null;
         _godHandLayer = null;
         _handTray = null;
         _handWidgets.Clear();
@@ -3985,25 +4934,15 @@ public partial class BattleScreenRoot : Control
         _handAnim = 0f;
         _aiTimer = 0;
         _lastEventIdx = 0;
-        _unitCenters.Clear();
-        _unitTops.Clear();
-        _lastBoardEntities.Clear();
-        _pendingLifeDelta.Clear();
-        _pendingAtkDelta.Clear();
-        _pendingEvolveVisual.Clear();
-        _pendingEnterIds.Clear();
-        _pendingDrawIds.Clear();
-        _pendingBarrierVisual.Clear();
+        ResetBoardAnimations();
         _handVisualPos.Clear();
         _handTargetPos.Clear();
         _aiThinkTask = null;
         _aiThinkElapsed = 0;
-        _dyingProxies.Clear();
-        _hiddenAttackingIds.Clear();
-        _anims.ClearAll();
-        _seq.Clear();
 
-        Boot(_store, _myDeck, _foeDeck, firstPlayer: System.Random.Shared.Next(2), aiMode: prevAiMode);
+        int first = System.Random.Shared.Next(2);
+        if (director) BootDirector(_store, _myDeck, _foeDeck, first);
+        else Boot(_store, _myDeck, _foeDeck, firstPlayer: first, aiMode: prevAiMode);
     }
 
     /// <summary>
@@ -4012,6 +4951,20 @@ public partial class BattleScreenRoot : Control
     /// _Input 会先于弹窗内的按钮执行，把手牌收掉。
     /// </summary>
     private BattleInfoModal _infoModal;
+
+    public void OpenInfoModalForShot() => OpenInfoModal();
+
+    // Screenshot-only layout preview of the real result widget. Never assign a
+    // match winner, alter the rules, or persist a result/replay for this preview.
+    public void OpenResultPreviewForShot(bool victory)
+    {
+        if (_ctrl == null) return;
+        if (_result != null && IsInstanceValid(_result)) return;
+        var preview = new MatchResultOverlay();
+        AddChild(preview);
+        preview.Setup(victory, _ctrl.State.PlayerTurnNumber(_ctrl.State.ActivePlayer));
+        GD.Print("[DevShot] real result widget: layout preview, not a played match result");
+    }
 
     private void OpenInfoModal()
     {
@@ -4023,6 +4976,1564 @@ public partial class BattleScreenRoot : Control
     }
 
     // ---------------------------------------------------------------- 布局与截图辅助
+
+    // DevShot-only isolated real-native combat/entry fixtures. Profile overrides
+    // select demo colors/templates, never alter card rules or real assignments.
+    private async void VerifyDamageImpactForShot(int before,int expected,int max)
+    {
+        var sw=System.Diagnostics.Stopwatch.StartNew();
+        while(sw.Elapsed.TotalSeconds<12&&(_seq.Busy||sw.Elapsed.TotalSeconds<.65||_battleBackdrop.ImpactActive))
+            await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);
+        int actual=_battleBackdrop.ImpactShakeCount-before;
+        if(_seq.Busy||_battleBackdrop.ImpactActive||_battleBackdrop.ImpactOffset!=Vector2.Zero||
+            actual!=expected||(expected>0&&_battleBackdrop.LastImpactDamage!=max))
+        {GD.PushError($"[damage-impact-proof] FAIL expected={expected} actual={actual} max={max}");GetTree().Quit(3);return;}
+        GD.Print($"[damage-impact-proof] PASS native results expected={expected} actual={actual} max={max} tailOffset={_battleBackdrop.ImpactOffset} frame={Engine.GetProcessFrames()}");
+        GetTree().Quit(0);
+    }
+
+    public void RunVfxForShot(string mode)
+    {
+        void Missing(string reason)
+        {
+            GD.PushError("[vfx-shot] MISSING " + reason);
+            GetTree().Quit(3);
+        }
+        var st = _ctrl?.State;
+        if (st == null || !_ctrl.IsDirectorMode) { Missing("director state"); return; }
+        if (_ctrl.IsInMulligan) _ctrl.ConfirmPlayerMulligan(Array.Empty<RuntimeEntity>());
+        if (_ctrl.IsInMulligan) _ctrl.ConfirmPlayerMulligan(Array.Empty<RuntimeEntity>());
+        if (_ctrl.IsInMulligan || st.ActivePlayer != 0) { Missing("active seat"); return; }
+        _ctrl.SyncDirectorActivePerspective();
+        st.TurnNumber = 7;
+        st.WriteCounter(0, st.Schema.Counter("max_pp"), 10);
+        st.WriteCounter(0, st.Schema.Counter("pp"), 7);
+        _shotFxDiagnostics = true;
+        if (Array.Exists(OS.GetCmdlineUserArgs(), a => a == "--vfx-perf"))
+        {
+            DisplayServer.WindowSetVsyncMode(DisplayServer.VSyncMode.Disabled);
+            Engine.MaxFps=0;
+            SetBattleBackdropForShot(0);
+        }
+        var parts = (mode ?? "").Split(':', 2);
+        string kind = parts[0], template = parts.Length == 2 ? parts[1] : "";
+        Color p = new("42D9FF"), q = new("F7DB81");
+        // VFX sample fixtures deliberately vary both cosmetic colors. Production
+        // keyword/hash assignment and color configuration are untouched.
+        (Color, Color) DemoColors(string t) => t switch
+        {
+            "throw_arrow" => (new Color("37C9FF"),new Color("EAF9FF")),
+            "beam_holy" => (new Color("A477FF"),new Color("FFD5F2")),
+            "fall_meteor" => (new Color("FF6D35"),new Color("FFF2A4")),
+            "arc_blade" => (new Color("28E5B3"),new Color("ADFFF1")),
+            "local_runes" => (new Color("8B78FF"),new Color("F7D381")),
+            "local_ripple" => (new Color("38B8F4"),new Color("D9F9FF")),
+            _ => (p,q)
+        };
+        AttackFxProfile AttackDemo(string t)
+        {
+            var (a,b)=DemoColors(t); return new(t,a,b,1.05f,.65f);
+        }
+        EntryFxProfile EntryDemo(string t)
+        {
+            var (a,b)=DemoColors(t);
+            return new(t,a,b,1.05f,BattleFxProfiles.IsFullTemplate(t)?BattleFxProfiles.DefaultEntryDuration(t):.60f,
+                t.StartsWith("full_", StringComparison.Ordinal));
+        }
+        if(kind=="keyword-read-proof")
+        {
+            RunKeywordReadProofForShot();return;
+        }
+        if(kind=="high-cost-full-map")
+        {
+            int all=0,high=0,oldFull=0,added=0,lowUnchanged=0,tokens=0,manualLocal=0,violations=0,legacyFullChanged=0;
+            foreach(var pool in _store.PoolRuntimes.OrderBy(p=>p.Key))
+            {
+                int poolHigh=0,poolAdded=0,poolOld=0,poolTokens=0,poolNonHigh=0;
+                foreach(var d in pool.Value.AllCards.Values.OrderBy(d=>d.CardId))
+                {
+                    all++;
+                    var old=BattleFxProfiles.AutomaticEntryBeforeHighCost(d);
+                    var current=BattleFxProfiles.AutomaticEntry(d);
+                    if(old.FullScreen && !old.Equals(current)) { legacyFullChanged++; violations++; }
+                    if(!BattleFxProfiles.RequiresFullEntry(d))
+                    {
+                        if(!old.Equals(current))violations++; else { lowUnchanged++; poolNonHigh++; }
+                        continue;
+                    }
+                    poolHigh++;high++;if(d.IsToken){poolTokens++;tokens++;}
+                    if(old.FullScreen){poolOld++;oldFull++;}else {poolAdded++;added++; if(current.Template=="full_gate")violations++;}
+                    if(!current.FullScreen || !BattleFxProfiles.IsFullTemplate(current.Template))violations++;
+                    var effective=BattleFxProfiles.Entry(d,pool.Key);
+                    bool manual=DiyFxProfiles.Get(d.PackId,d.CardId).Entry is {FullScreen:false};
+                    if(!effective.FullScreen){if(manual)manualLocal++;else violations++;}
+                    string name=(d.NameChs??d.Name??"").Replace('\t',' ').Replace('\n',' ');
+                    GD.Print($"[high-cost-row]\t{pool.Key}\t{d.CardId}\t{d.BaseCost}\t{d.IsToken}\t{old.Template}\t{old.FullScreen}\t{current.Template}\t{effective.Template}\t{effective.FullScreen}\t{manual}\t{name}");
+                }
+                GD.Print($"[high-cost-pool] pool={pool.Key} high={poolHigh} existing={poolOld} added={poolAdded} tokens={poolTokens} unchangedNonHigh={poolNonHigh}");
+            }
+            GD.Print($"[high-cost-map] checked={all} high={high} existing={oldFull} added={added} tokens={tokens} unchangedNonHigh={lowUnchanged} legacyFullChanged={legacyFullChanged} explicitDiyLocal={manualLocal} violations={violations}");
+            if(high==0||violations!=0){Missing("high cost default map violation");return;}
+            GD.Print("[high-cost-map] PASS all high-cost follower defaults; prior full and other profiles unchanged");
+            GetTree().Quit(0);return;
+        }
+        if(kind=="full-media-inventory")
+        {
+            foreach(string id in BattleFxProfiles.FullTemplates)
+            {
+                string path=FullscreenEntryFxLayer.MediaPath(id);
+                if(path==null || !ResourceLoader.Exists(path) || ResourceLoader.Load<VideoStream>(path)==null)
+                { Missing("embedded fullscreen video "+id);return; }
+                GD.Print($"[full-media-inventory] embedded {id}");
+            }
+            GD.Print($"[full-media-inventory] PASS count={BattleFxProfiles.FullTemplates.Count}");
+            return;
+        }
+        if(kind=="legacy-extra" || kind=="legacy-special-win-one")
+        {
+            // Only the unmatched extra-turn fixture needs an in-memory resultCard;
+            // current official extra-turn spell is already covered by the gated movie.
+            bool win=kind=="legacy-special-win-one";
+            int id=win?118334010:2147000000;
+            if(!win)st.RegisterCard(new ShadowverseFan.KernelV3.Ast.CardDef
+            {
+                CardId=id,Name="Temporary extra turn probe",Kind=ShadowverseFan.KernelV3.Ast.CardKind.Spell,BaseCost=0,
+                Abilities=new[]{new ShadowverseFan.KernelV3.Ast.AbilityDef
+                {
+                    Trigger=ShadowverseFan.KernelV3.Ast.TriggerSpec.Of(CoreEvent.OnPlay),
+                    Body=new ShadowverseFan.KernelV3.Ast.EffectNode[]{
+                        new ShadowverseFan.KernelV3.Ast.GrantExtraTurnNode{Count=ShadowverseFan.KernelV3.Ast.NumExpr.Const(2)}}
+                }}
+            });
+            var resultCard=st.SpawnCard(id,ZoneRef.Hand,0);
+            if(resultCard?.Def==null || BattleFxProfiles.Spell(resultCard.Def)!=null){Missing("unmatched result resultCard");return;}
+            if(win)st.WriteEntityCounter(resultCard,st.Schema.Counter("spellboost"),50);
+            _lastEventIdx=st.EventLog.Count;ResetBoardAnimations();Rebuild();
+            int resultStart=st.EventLog.Count,extra=st.Players[0].PendingExtraTurns;
+            if(!_ctrl.TryPlayCard(resultCard,out var reason)){Missing("result native play "+reason);return;}
+            var result=st.EventLog.Skip(resultStart).Where(e=>e.Kind==CoreEvent.OnCounterChange &&
+                e.CounterName==(win?"special_win":"extra_turn") && e.Subject?.EntityId==resultCard.EntityId).ToArray();
+            if(result.Length!=1 || (win?st.Winner()!=0:st.Players[0].PendingExtraTurns!=extra+2))
+            {Missing($"native result event={result.Length} winner={st.Winner()} extra={st.Players[0].PendingExtraTurns}");return;}
+            Rebuild();
+            GD.Print($"[legacy-movie-proof] PASS native kind={kind} subject={resultCard.EntityId} winner={st.Winner()} extra={st.Players[0].PendingExtraTurns}");
+            return;
+        }
+        if(kind=="high-entry"||kind=="high-entry-one")
+        {
+            if(!int.TryParse(template,out int chosen)){Missing("high-cost card ID");return;}
+            var highCard=st.SpawnCard(chosen,ZoneRef.Hand,0);
+            if(highCard?.Def==null||!BattleFxProfiles.RequiresFullEntry(highCard.Def)||highCard.Def.BaseCost>10){Missing("legal high-cost follower missing");return;}
+            var old=BattleFxProfiles.AutomaticEntryBeforeHighCost(highCard.Def);
+            var actual=BattleFxProfiles.Entry(highCard.Def,st.Pool?.PoolId);
+            if(old.FullScreen||!actual.FullScreen||actual.Template=="full_gate"){Missing("new high-cost entry contract");return;}
+            st.WriteCounter(0,st.Schema.Counter("pp"),10);
+            _lastEventIdx=st.EventLog.Count;ResetBoardAnimations();Rebuild();
+            int highBefore=_ctrl.Board(0).Count,highStart=st.EventLog.Count;
+            bool highPlayed=_ctrl.TryPlayCard(highCard,out string highReason);
+            var highEntered=st.EventLog.Skip(highStart).Count(IsFollowerEntryEvent);
+            Rebuild();
+            if(!highPlayed||highEntered!=1||_ctrl.Board(0).Count!=highBefore+1||_ctrl.Runner.IsWaitingForInput){Missing($"high-cost legal entry {highReason}");return;}
+            int ppAfter=st.ReadCounter(0,st.Schema.Counter("pp"));
+            GD.Print($"[high-cost-entry] PASS real baseCost={highCard.Def.BaseCost} id={chosen} from={old.Template} to={actual.Template} entries={highEntered} ppRemaining={ppAfter}");
+            return;
+        }
+        if(kind=="auto-full-map")
+        {
+            foreach(var pool in _store.PoolRuntimes.OrderBy(p=>p.Key))
+            foreach(var d in pool.Value.AllCards.Values.OrderBy(d=>d.CardId))
+            {
+                var fx=d.Kind==ShadowverseFan.KernelV3.Ast.CardKind.Spell?BattleFxProfiles.AutomaticSpell(d):
+                    d.Kind==ShadowverseFan.KernelV3.Ast.CardKind.Follower?BattleFxProfiles.AutomaticEntry(d):null;
+                if(fx is {FullScreen:true} f)
+                    GD.Print($"[auto-full-map] pool={pool.Key} id={d.CardId} template={f.Template} name={d.NameChs??d.Name}");
+            }
+            GD.Print("[auto-full-map] PASS compiled default map");
+            return;
+        }
+        if(kind=="diy-native")
+        {
+            if(!int.TryParse(template,out int chosenId)){Missing("DIY card ID");return;}
+            var diyCard=st.SpawnCard(chosenId,ZoneRef.Hand,0);
+            if(diyCard?.Def==null){Missing("DIY card");return;}
+            var draft=DiyFxProfiles.Get(diyCard.Def.PackId,chosenId);
+            if(draft.Attack==null&&draft.Entry==null){Missing("DIY saved profile not loaded");return;}
+            diyCard.Cost=Math.Min(diyCard.Cost,7);
+            _lastEventIdx=st.EventLog.Count;ResetBoardAnimations();Rebuild();
+            RunDiyNativeProbe(diyCard,draft,st.EventLog.Count);
+            return;
+        }
+        if (kind is "gate-one" or "gate-two")
+        {
+            // Test only, real compiled CardDef and native payment/OnPlay/entry.
+            // Establish an affordable hand cost to simulate prior discounts,
+            // not a fake event or a synthetic profile.
+            if (!int.TryParse(template, out int cardId1)) { Missing("gate fixture card ID"); return; }
+            var actual = st.CardDefOf(cardId1);
+            if (actual == null) { Missing("gate fixture definition"); return; }
+            bool spell = actual.Kind == ShadowverseFan.KernelV3.Ast.CardKind.Spell;
+            var profile = spell ? BattleFxProfiles.Spell(actual) : BattleFxProfiles.Entry(actual);
+            var gates = _store.PoolRuntimes[kind == "gate-one" ? "一代" : "二代"].AllCards.Values.Where(d => d.Kind == ShadowverseFan.KernelV3.Ast.CardKind.Spell
+                ? BattleFxProfiles.Spell(d)?.Template == "full_gate"
+                : d.Kind == ShadowverseFan.KernelV3.Ast.CardKind.Follower && BattleFxProfiles.Entry(d).Template == "full_gate")
+                .Select(d => d.CardId).OrderBy(id => id).ToArray();
+            int[] gateExpected = kind == "gate-one" ? [101334020,103341010,116341010] : [10134310,11134120];
+            if (!gates.SequenceEqual(gateExpected)) { Missing("gate mapping " + string.Join(",", gates)); return; }
+            GD.Print($"[gate-fixture] actual compiled gate IDs={string.Join(",", gates)}");
+            var gatePlayed = st.SpawnCard(cardId1, ZoneRef.Hand, 0);
+            if (gatePlayed == null) { Missing("gate hand entity"); return; }
+            gatePlayed.Cost = Math.Min(gatePlayed.Cost, 7);
+            _lastEventIdx = st.EventLog.Count; ResetBoardAnimations(); Rebuild();
+            int n = st.EventLog.Count, gateBefore = _ctrl.Board(0).Count;
+            int extra = st.Players[0].PendingExtraTurns;
+            if (!_ctrl.TryPlayCard(gatePlayed, out var reason)) { Missing("native gate play: " + reason); return; }
+            var evs = st.EventLog.Skip(n).ToArray();
+            int entries = evs.Count(e => IsFollowerEntryEvent(e) && e.Subject?.EntityId == gatePlayed.EntityId);
+            var play = evs.Where(e => e.Kind == CoreEvent.OnPlay && e.Subject?.EntityId == gatePlayed.EntityId).ToArray();
+            if (play.Length != 1 || entries != (spell ? 0 : 1) ||
+                (spell && (play[0].Subject?.Snapshot?.Zone != ZoneRef.None || gatePlayed.Zone != ZoneRef.Cemetery || _ctrl.Board(0).Count != gateBefore)) ||
+                (cardId1 == 101334020 && st.Players[0].PendingExtraTurns != extra + 1) ||
+                (cardId1 == 10134310 && st.ReadCounter(0,st.Schema.Counter("pp")) != 10) ||
+                _ctrl.Runner.IsWaitingForInput)
+            { Missing($"gate native result spell={spell} play={play.Length} entries={entries} zone={gatePlayed.Zone}"); return; }
+            Rebuild();
+            GD.Print($"[gate-fixture] PASS id={cardId1} template={profile?.Template??"none"} spell={spell} board={gateBefore}->{_ctrl.Board(0).Count} zone={gatePlayed.Zone} extra={st.Players[0].PendingExtraTurns} pp={st.ReadCounter(0,st.Schema.Counter("pp"))}");
+            return;
+        }
+        if (kind is "ability-damage" or "ability-wave" or "ability-mixed")
+        {
+            int[] boundary = [0, 4, 5, 9, 10, 14, 15, 19, 20, 99];
+            if (!boundary.Select(AbilityDamageFxLibrary.Tier).SequenceEqual(new[] { 0,0,1,1,2,2,3,3,4,4 }))
+            { Missing("damage tier boundary"); return; }
+            // Native damage resolver fixture: real source/target entities and the
+            // real amount/cap pipeline, with no synthetic visual event injection.
+            if (kind == "ability-damage")
+            {
+                bool immune=template=="shake-immune",barrier=template=="shake-barrier";
+                bool shakeProbe=immune||barrier||template.StartsWith("shake-",StringComparison.Ordinal);
+                string amountText=immune||barrier?"20":shakeProbe?template.Substring(6):template;
+                if (!int.TryParse(amountText, out int amount) || amount < 0 || amount > 35)
+                { Missing("fixture amount 0..35"); return; }
+                var sourceCard = st.SpawnCard(10132310, ZoneRef.Hand, 0);
+                var targetCard = st.SpawnCard(10001130, ZoneRef.Board, 1);
+                if (sourceCard == null || targetCard == null) { Missing("damage fixture cards"); return; }
+                targetCard.MaxLife = targetCard.Life = 40;
+                if(immune)targetCard.Keywords.Add(st.Schema.Keyword("immune_damage"));
+                if(barrier)targetCard.Keywords.Add(st.Schema.Keyword("barrier"));
+                int impactsBefore=_battleBackdrop.ImpactShakeCount;
+                _lastEventIdx = st.EventLog.Count; ResetBoardAnimations(); Rebuild();
+                int n0 = st.EventLog.Count;
+                st.ApplyDamage(targetCard, amount, 0, ShadowverseFan.KernelV3.Ast.DamageSourceMask.Ability, sourceCard);
+                var damage = st.EventLog.Skip(n0).Where(e => e.Kind == CoreEvent.OnDamaged).ToList();
+                if(immune||barrier)
+                {
+                    if(damage.Any(e=>e.Amount>0)||targetCard.Life!=40)
+                    {Missing("native blocked damage contract");return;}
+                    Rebuild();VerifyDamageImpactForShot(impactsBefore,0,0);return;
+                }
+                if (amount == 0 && damage.Count == 0)
+                {
+                    GD.Print("[ability-fixture] zero event suppressed by native rules; no synthetic VFX");
+                    Rebuild(); return;
+                }
+                if (damage.Count != 1 || damage[0].Amount != amount || damage[0].VisualAbilityDamage != true || targetCard.Life != 40 - amount)
+                { Missing("native ability damage contract"); return; }
+                Rebuild(); GD.Print($"[ability-fixture] PASS actual resolver amount={amount} life=40->{targetCard.Life}");
+                if(shakeProbe)VerifyDamageImpactForShot(impactsBefore,amount>=7?1:0,amount);
+                return;
+            }
+            if (kind == "ability-wave")
+            {
+                var spell = st.SpawnCard(10132310, ZoneRef.Hand, 0);
+                if (spell == null) { Missing("actual proof spell"); return; }
+                for (int i = 0; i < 3; i++)
+                {
+                    var victim = st.SpawnCard(10001130, ZoneRef.Board, 1);
+                    if (victim == null) { Missing("actual area victim"); return; }
+                    victim.MaxLife = victim.Life = 10;
+                }
+                st.WriteCounter(0, st.Schema.Counter("earth_sigil"), 5);
+                _lastEventIdx = st.EventLog.Count; ResetBoardAnimations(); Rebuild();
+                int n0 = st.EventLog.Count;
+                if (!_ctrl.TryPlayCard(spell, out var reason) || _ctrl.EffectivePendingChoice?.Kind != ChoiceKind.SelectMode)
+                { Missing("actual spell choice: " + reason); return; }
+                _ctrl.SubmitChoice(_ctrl.EffectivePendingChoice.ChoiceId, 2);
+                var damage = st.EventLog.Skip(n0).Where(e => e.Kind == CoreEvent.OnDamaged).ToList();
+                if (damage.Count != 3 || damage.Any(e => e.Amount != 4 || e.VisualAbilityDamage != true)
+                    || st.ReadCounter(0, st.Schema.Counter("earth_sigil")) != 2)
+                { Missing("native spell area/payment contract"); return; }
+                Rebuild(); GD.Print("[ability-fixture] PASS real Proof mode3, 3 x 4 damage, sigil 5->2"); return;
+            }
+            var source = st.SpawnCard(10544110, ZoneRef.Board, 0);
+            if (source == null) { Missing("real end-turn mixed source"); return; }
+            for (int i = 0; i < 2; i++)
+            {
+                var victim = st.SpawnCard(10001130, ZoneRef.Board, 1);
+                if (victim == null) { Missing("mixed victim"); return; }
+                victim.MaxLife = victim.Life = 20;
+            }
+            _ctrl.Leader(0).Life = 10;
+            _lastEventIdx = st.EventLog.Count; ResetBoardAnimations(); Rebuild();
+            int mixedImpactsBefore=_battleBackdrop.ImpactShakeCount;
+            int startMixed = st.EventLog.Count;
+            _ctrl.Runner.EndTurn();
+            var eventsMixed = st.EventLog.Skip(startMixed).ToList();
+            var hits = eventsMixed.Where(e => e.Kind == CoreEvent.OnDamaged).ToList();
+            if (hits.Count != 2 || hits.Any(e => e.Amount != 8 || e.VisualAbilityDamage != true)
+                || eventsMixed.Count(e => e.Kind == CoreEvent.OnHealed && e.Amount == 8) != 1)
+            { Missing("native mixed periodic damage/heal contract"); return; }
+            Rebuild(); GD.Print("[ability-fixture] PASS real end-turn, 2 x 8 damage plus 8 heal");
+            if(template=="shake")VerifyDamageImpactForShot(mixedImpactsBefore,1,8);
+            return;
+        }
+        if (kind == "earth-rite-text")
+        {
+            // Exercise the real loaded proofCard and actual mode-choice panel.
+            var proofCard = st.SpawnCard(10132310, ZoneRef.Hand, 0);
+            if (proofCard == null) { Missing("earth rite proofCard 10132310"); return; }
+            st.WriteCounter(0, st.Schema.Counter("earth_sigil"), 5);
+            var modes = proofCard.Def.Abilities.SelectMany(a => a.Body)
+                .OfType<ShadowverseFan.KernelV3.Ast.BranchModeNode>().SingleOrDefault();
+            if (modes == null || modes.Options.Count != 3 || modes.Options[2].Count != 1
+                || modes.Options[2][0] is not ShadowverseFan.KernelV3.Ast.ConditionalNode pay
+                || pay.Then[0] is not ShadowverseFan.KernelV3.Ast.ModifyCounterNode { Op: ShadowverseFan.KernelV3.Ast.CounterOp.SpendEarthRite } cost
+                || cost.Delta.Value != 3)
+            { Missing("proofCard's real spend AST"); return; }
+            var legacy = new ShadowverseFan.KernelV3.Lang.ChineseCardPrinter(_store.Catalog.Glossary);
+            string prior = legacy.PrintNodes(modes.Options[2]);
+            string first = _store.CardPrinter.PrintNodes(modes.Options[0]);
+            string third = _store.CardPrinter.PrintNodes(modes.Options[2]);
+            string full = _store.CardPrinter.PrintCardBody(proofCard.Def);
+            if (!prior.Contains("获得3层【土之印】")
+                || !first.Contains("获得4层【土之印】")
+                || !third.StartsWith("【土之秘术3】", StringComparison.Ordinal)
+                || third.Contains("获得") || full.Contains("获得3层【土之印】"))
+            { Missing($"display mismatch old={prior} first={first} third={third} full={full}"); return; }
+            GD.Print($"[earth-render] legacy={prior} option1={first} option3={third}");
+            _lastEventIdx = st.EventLog.Count;
+            ResetBoardAnimations(); Rebuild();
+            if (!_ctrl.TryPlayCard(proofCard, out var reason) || _ctrl.EffectivePendingChoice?.Kind != ChoiceKind.SelectMode
+                || _ctrl.GetPendingBranchModeNode()?.Options.Count != 3)
+            { Missing("actual mode choice: " + reason); return; }
+            Rebuild();
+            GD.Print("[earth-render] PASS real pending UI, no mode selected; engine AST SpendEarthRite(3), legacy exporter retained");
+            return;
+        }
+        if (kind == "albert-overflow")
+        {
+            // Real native enhanced card, manual super evolution, then actual
+            // user mouse input. Set only starting scene HP/PP/SEP.
+            st.WriteCounter(0,st.Schema.Counter("pp"),10);
+            st.WriteCounter(0,st.Schema.Counter("sep"),2);
+            var albert=st.SpawnCard(11124110,ZoneRef.Hand,0);
+            if(albert==null||!_ctrl.TryPlayCard(albert,out _)||_ctrl.Board(0).Count!=3||
+               st.ReadCounter(0,st.Schema.Counter("pp"))!=1||!_ctrl.TryEvolve(albert,true)||!albert.IsSuperEvolved)
+            {Missing("Albert native enhance9 + manual super evolve");return;}
+            int power=albert.Attack;
+            var opponents=new List<RuntimeEntity>();
+            for(int i=0;i<4;i++)
+            {
+                var unit=st.SpawnCard(10001130,ZoneRef.Board,1);
+                if(unit==null){Missing("Albert fixture enemy");return;}
+                int hp=power*2+5;
+                if(i==1)hp=template=="sweep"?power:template=="combat"?power+1:power*2+5;
+                else if(i==0||template=="multi")hp=power;
+                unit.MaxLife=unit.Life=hp;
+                opponents.Add(unit);
+            }
+            _lastEventIdx=st.EventLog.Count;ResetBoardAnimations();Rebuild();
+            RunAlbertOverflowProbe(albert,opponents,st.EventLog.Count,template,power,_ctrl.Leader(1).Life);
+            return;
+        }
+        if (kind == "precontrol")
+        {
+            bool counter = template.StartsWith("counter", StringComparison.Ordinal);
+            _shotLegacyCombatBlocking = template.EndsWith("-legacy", StringComparison.Ordinal);
+            var allies = new List<RuntimeEntity>();
+            var foes = new List<RuntimeEntity>();
+            for(int i=0;i<5;i++)
+            {
+                var ally=st.SpawnCard(10001110,ZoneRef.Board,0);
+                var foe=st.SpawnCard(10001130,ZoneRef.Board,1);
+                if(ally==null || foe==null){Missing("precontrol full-board entities");return;}
+                ally.EnteredTurn=st.PlayerTurnNumber(0)-1;
+                ally.MaxLife=ally.Life=20;
+                foe.MaxLife=foe.Life=20;
+                foe.Attack=counter?4:0;
+                allies.Add(ally);foes.Add(foe);
+            }
+            _shotAttackProfile=AttackDemo("throw_arrow");
+            _lastEventIdx=st.EventLog.Count;ResetBoardAnimations();Rebuild();
+            RunPrecontrolProbe(allies[1],foes[1],allies[3],foes[3],st.EventLog.Count,counter,_shotLegacyCombatBlocking);
+            return;
+        }
+        if (kind is "attack" or "face" or "invalid" or "attack-full" or "attack-full-upper" or "attack-full-drag" or "attack-lethal-defender" or "attack-both-die" or "attack-zero-counter" or "attack-counter-barrier" or "attack-drain" or "attack-shake-counter")
+        {
+            bool dense = kind.StartsWith("attack-full", StringComparison.Ordinal);
+            bool upper = kind == "attack-full-upper";
+            if (dense)
+            {
+                for (int i=0;i<2;i++)
+                {
+                    var ally = st.SpawnCard(10001110, ZoneRef.Board, 0);
+                    var foe = st.SpawnCard(10001130, ZoneRef.Board, 1);
+                    if (ally == null || foe == null) { Missing("full board prefix"); return; }
+                    ally.EnteredTurn = st.PlayerTurnNumber(0)-1;
+                    // Include the evolved border/crown in the real footprint.
+                    foe.IsSuperEvolved = (i==1);
+                }
+            }
+            var attacker = st.SpawnCard(10001110, ZoneRef.Board, 0);
+            var defender = kind == "face" ? _ctrl.Leader(1) : st.SpawnCard(10001130, ZoneRef.Board, 1);
+            if (dense && attacker != null && defender != null)
+            {
+                attacker.MaxLife = attacker.Life = 20;
+                defender.MaxLife = defender.Life = 20;
+                for (int i=0;i<2;i++)
+                {
+                    var ally = st.SpawnCard(10001110, ZoneRef.Board, 0);
+                    var foe = st.SpawnCard(10001130, ZoneRef.Board, 1);
+                    if (ally == null || foe == null) { Missing("full board suffix"); return; }
+                    ally.EnteredTurn = st.PlayerTurnNumber(0)-1;
+                    foe.IsSuperEvolved = (i==0);
+                }
+                if (upper) _ctrl.DirectorTogglePerspective();
+                if (_ctrl.Board(0).Count!=5 || _ctrl.Board(1).Count!=5)
+                { Missing("full board size"); return; }
+            }
+            if (attacker == null || defender == null) { Missing("real cards"); return; }
+            if(kind=="attack-lethal-defender"){attacker.MaxLife=attacker.Life=20;defender.MaxLife=defender.Life=1;}
+            if(kind=="attack-both-die"){attacker.MaxLife=attacker.Life=1;defender.MaxLife=defender.Life=1;}
+            if(kind is "attack-zero-counter" or "attack-counter-barrier" or "attack-drain")
+            {
+                attacker.MaxLife=attacker.Life=20;defender.MaxLife=defender.Life=20;
+                if(kind=="attack-zero-counter")defender.Attack=0;
+                if(kind=="attack-counter-barrier")attacker.Keywords.Add(st.Schema.Keyword("barrier"));
+                if(kind=="attack-drain")
+                {
+                    attacker.Keywords.Add(st.Schema.Keyword("drain"));
+                    _ctrl.Leader(0).Life=10;
+                }
+            }
+            if(kind=="attack-shake-counter")
+            {
+                attacker.MaxLife=attacker.Life=20;defender.MaxLife=defender.Life=20;
+                attacker.Attack=6;defender.Attack=7;
+            }
+            int combatImpactsBefore=_battleBackdrop.ImpactShakeCount;
+            attacker.EnteredTurn = st.PlayerTurnNumber(0) - 1;
+            _lastEventIdx = st.EventLog.Count;
+            ResetBoardAnimations();
+            Rebuild();
+            if (!string.IsNullOrEmpty(template)) _shotAttackProfile = AttackDemo(template);
+            int old = st.EventLog.Count;
+            int life = defender.Life;
+            var target = kind == "invalid" ? _ctrl.Leader(1) : defender;
+            if(kind=="attack-full-drag"){RunFullBoardAttackDragProbe(attacker,defender,old,life);return;}
+            string reason = "";
+            bool ok;
+            if (upper)
+            {
+                // Real engine call with spectator orientation reversed; the UI
+                // controller ordinarily allows only the perspective player's input.
+                ok = _ctrl.Runner.Combat.CanAttack(attacker, target, out reason);
+                if (ok) _ctrl.Runner.Attack(attacker, target);
+            }
+            else ok = _ctrl.TryAttack(attacker, target, out reason);
+            var events = st.EventLog.Skip(old).ToList();
+            int clash = events.Count(e => e.Kind == CoreEvent.OnCounterChange && e.CounterName == "combat_clash");
+            int dmg = events.Count(e => e.Kind == CoreEvent.OnDamaged);
+            var exchange=events.FirstOrDefault(e=>IsCombatFence(e,"combat_exchange_end"));
+            if(exchange!=null)
+                GD.Print($"[combat-fixture] native kind={kind} outgoing={exchange.Amount} retaliation={exchange.SecondaryAmount} deaths={events.Count(e=>e.Kind==CoreEvent.OnDestroy)} heals={events.Count(e=>e.Kind==CoreEvent.OnHealed)} barriers={events.Count(e=>e.Kind==CoreEvent.OnKeywordModified&&e.CounterName=="barrier"&&e.Amount==-1)} attackerHp={attacker.Life} targetHp={defender.Life}");
+            Rebuild();
+            if (kind == "invalid")
+            {
+                if (ok || clash != 0) { Missing("illegal ward bypass unexpectedly accepted"); return; }
+                GD.Print("[vfx-shot] PASS invalid attack rejected without clash");
+            }
+            else
+            {
+                if (!ok || clash != 1 || dmg == 0 || defender.Life >= life)
+                { Missing($"real attack ok={ok} clash={clash} damage={dmg} reason={reason}"); return; }
+                GD.Print($"[vfx-shot] PASS real {kind} clash={clash} damageEvents={dmg} targetHp={life}->{defender.Life}");
+                if(kind=="attack-shake-counter")
+                {
+                    if(exchange==null||exchange.Amount!=6||exchange.SecondaryAmount!=7)
+                    {Missing("native counter threshold contract");return;}
+                    VerifyDamageImpactForShot(combatImpactsBefore,1,7);
+                }
+            }
+            return;
+        }
+        bool multiple = kind is "local-many" or "full-many" or "full-three" or "full-extended-three" or "full-extended-other-three" or "mixed";
+        if (!multiple && kind != "entry") { Missing("unknown fixture"); return; }
+        int cardId = multiple ? 10211310 : 10001120;
+        var card = st.SpawnCard(cardId, ZoneRef.Hand, 0);
+        if (card == null) { Missing("real entry card"); return; }
+        _shotEntryProfiles = kind switch
+        {
+            "local-many" => new Queue<EntryFxProfile>(new[] { EntryDemo("local_ripple"), EntryDemo("local_clockwork"), EntryDemo("local_star_rift") }),
+            "full-many" => new Queue<EntryFxProfile>(new[] { EntryDemo("full_gate"), EntryDemo("full_rift"), EntryDemo("local_ripple") }),
+            "full-three" => new Queue<EntryFxProfile>(new[] { EntryDemo("full_eclipse"), EntryDemo("full_grimoire"), EntryDemo("full_dragon_storm") }),
+            "full-extended-three" => new Queue<EntryFxProfile>(new[] { EntryDemo("full_aurora"), EntryDemo("full_sigil_forge"), EntryDemo("full_phoenix") }),
+            "full-extended-other-three" => new Queue<EntryFxProfile>(new[] { EntryDemo("full_tidal_maelstrom"), EntryDemo("full_crystal_bloom"), EntryDemo("full_sword_ascension") }),
+            "mixed" => new Queue<EntryFxProfile>(new[] { EntryDemo("local_ripple"), EntryDemo("full_gate"), EntryDemo("local_holy") }),
+            _ => new Queue<EntryFxProfile>(new[] { EntryDemo(string.IsNullOrEmpty(template) ? "local_ripple" : template) })
+        };
+        _lastEventIdx = st.EventLog.Count;
+        ResetBoardAnimations();
+        Rebuild();
+        int start = st.EventLog.Count, before = _ctrl.Board(0).Count;
+        bool atmosphereBench=kind is ("full-extended-three" or "full-extended-other-three")&&Array.Exists(OS.GetCmdlineUserArgs(),a=>a=="--full-atmosphere-bench");
+        if(atmosphereBench && Array.Exists(OS.GetCmdlineUserArgs(),a=>a=="--full-double-decode-bench"))
+        {
+            RunDoubleDecodeForShot(card,start,before);return;
+        }
+        if(atmosphereBench)
+        {
+            DisplayServer.WindowSetVsyncMode(DisplayServer.VSyncMode.Disabled);Engine.MaxFps=0;
+            SetBattleBackdropForShot(0);_battleBackdrop.SetMotionEnabled(false,persist:false);
+            BattleFrameTrace.Start();
+        }
+        bool played = _ctrl.Runner.PlayCard(card);
+        var entered = st.EventLog.Skip(start).Where(e => IsFollowerEntryEvent(e)).ToList();
+        GD.Print("[vfx-shot] raw " + string.Join(" ", st.EventLog.Skip(start).Select(e =>
+            $"{e.Kind}:{e.CounterName}:{e.Subject?.EntityId}:{e.PlayerId}")));
+        Rebuild();
+        int expected = multiple ? 3 : 1;
+        if (!played || entered.Count != expected || _ctrl.Board(0).Count != before + expected || _ctrl.Runner.IsWaitingForInput)
+        { Missing($"real entry played={played} entered={entered.Count} board={_ctrl.Board(0).Count}"); return; }
+        GD.Print($"[vfx-shot] PASS real summon events={entered.Count} board={before}->{_ctrl.Board(0).Count}");
+        if(atmosphereBench)FinishAtmosphereBenchForShot();
+    }
+
+    private void RunKeywordReadProofForShot()
+    {
+        try
+        {
+            var st=_ctrl.State;var schema=st.Schema;
+            var words=new[]{"barrier","ward","ambush","intimidate","aura","immune_effects","immune_effects_except_stats",
+                "immune_damage","immune_ability_damage","immune_combat_damage","bane","drain","free_evolve","free_super_evolve",
+                "max_attacks_per_turn","damage_cap"};
+            var ordinary=st.SpawnCard(10001120,ZoneRef.Board,0);
+            var foe=st.SpawnCard(10001110,ZoneRef.Board,1);
+            if(ordinary==null||foe==null)throw new InvalidOperationException("real baseline card definition");
+            var subjects=new List<RuntimeEntity>{ordinary,foe};int checks=0;
+            void Check(string phase,bool expected)
+            {
+                bool direct=BoardKeywordReadGuard.CanReadDirect(st);
+                if(direct!=expected)throw new InvalidOperationException($"{phase}: guard={direct} expected={expected}");
+                int positive=0,damageMods=0;
+                foreach(var e in subjects)
+                {
+                    foreach(var word in words)
+                    {
+                        var key=schema.Keyword(word);
+                        bool actual=st.HasEffectiveKeyword(e,key),display=BoardKeywordReadGuard.Has(st,e,key,direct);
+                        checks++;if(actual)positive++;
+                        if(actual!=display)throw new InvalidOperationException($"{phase}: {e.Def.CardId} {word} mismatch");
+                    }
+                    // The shortcut may skip this enumeration only when its
+                    // actual native result is empty for every current subject.
+                    damageMods+=st.QueryDamageModifiers(e).Count();
+                }
+                if(direct&&damageMods!=0)throw new InvalidOperationException("direct read suppressed real modifier");
+                GD.Print($"[keyword-read-proof] phase={phase} direct={direct} subjects={subjects.Count} words={words.Length} positive={positive} nativeDamageMods={damageMods} activeGrants={st.GrantedAbilities.Count}");
+            }
+            Check("ordinary-real",true);
+            if(!st.HasEffectiveKeyword(ordinary,schema.Keyword("ward")))throw new InvalidOperationException("real ward control missing");
+            var aura=st.SpawnCard(10123110,ZoneRef.Board,0);var shield=st.SpawnCard(10401110,ZoneRef.Board,1);
+            if(aura==null||shield==null)throw new InvalidOperationException("actual printed aura cards missing");
+            subjects.Add(aura);subjects.Add(shield);
+            var realAura=aura.Def.Abilities.FirstOrDefault(ab=>ab.Trigger?.Event==CoreEvent.PassiveAura);
+            if(realAura==null||!st.HasEffectiveKeyword(aura,schema.Keyword("max_attacks_per_turn")))
+                throw new InvalidOperationException("real printed passive multihit missing");
+            Check("printed-real-aura",false);
+            aura.IsSilenced=true;shield.IsSilenced=true;
+            Check("silenced-only-aura",true);
+            st.GrantAbility(ordinary,realAura);
+            if(!st.HasEffectiveKeyword(ordinary,schema.Keyword("max_attacks_per_turn")))
+                throw new InvalidOperationException("real granted passive positive missing");
+            Check("granted-real-aura",false);
+            st.ClearGrantedAbilities(ordinary);
+            Check("grant-cleared",true);
+            var lastWords=ordinary.Def.Abilities.FirstOrDefault(ab=>ab.Trigger?.Event==CoreEvent.OnDestroy);
+            if(lastWords==null)throw new InvalidOperationException("real nonpassive grant control missing");
+            st.GrantAbility(ordinary,lastWords);
+            Check("nonpassive-grant-ignored",true);
+            st.ClearGrantedAbilities(ordinary);
+            Check("nonpassive-cleared",true);
+            var hand=st.SpawnCard(10002120,ZoneRef.Hand,0);
+            if(hand==null)throw new InvalidOperationException("actual hand control missing");
+            st.GrantAbility(hand,realAura);
+            Check("hand-source-ignored",true); // engine never considers this source zone for an aura.
+            st.ClearGrantedAbilities(hand);
+            var leader=st.Players[0].Leader;
+            if(leader==null)throw new InvalidOperationException("actual public leader missing");
+            st.GrantAbility(leader,realAura);
+            if(!st.HasEffectiveKeyword(leader,schema.Keyword("max_attacks_per_turn")))throw new InvalidOperationException("actual public leader grant not effective");
+            Check("leader-passive-grant",false);
+            st.ClearGrantedAbilities(leader);
+            Check("leader-grant-cleared",true);
+            var balth=st.CardDefOf(10153140);
+            if(balth?.CrestDef==null)throw new InvalidOperationException("actual source crest definition missing");
+            var crest=st.GainCrest(balth.CardId,balth.Name,0,balth.CrestDef);
+            if(crest==null||crest.Zone!=ZoneRef.CrestArea)throw new InvalidOperationException("actual native crest creation failed");
+            subjects.Add(crest);Check("ordinary-real-crest",true);
+            st.GrantAbility(crest,realAura);
+            if(!st.HasEffectiveKeyword(crest,schema.Keyword("max_attacks_per_turn")))throw new InvalidOperationException("actual public crest grant not effective");
+            Check("crest-passive-grant",false);
+            st.ClearGrantedAbilities(crest);Check("crest-grant-cleared",true);
+            GD.Print($"[keyword-read-proof] PASS nativeEquals={checks} actualCards=10001120,10001110,10123110,10401110 plus actual public crest");GetTree().Quit(0);
+        }
+        catch(Exception ex){GD.PushError("[keyword-read-proof] FAIL "+ex.Message);GetTree().Quit(3);}
+    }
+
+    // Test-only controlled three-cinematic interval. Do not alter either
+    // stream. Both actual stream clocks must advance to prove overlap.
+    private async void RunDoubleDecodeForShot(RuntimeEntity card,int eventStart,int boardBefore)
+    {
+        async System.Threading.Tasks.Task Frame()=>await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);
+        try
+        {
+            bool moving=!Array.Exists(OS.GetCmdlineUserArgs(),a=>a=="--static-double-decode-control");
+            DisplayServer.WindowSetVsyncMode(DisplayServer.VSyncMode.Disabled);Engine.MaxFps=0;
+            SetBattleBackdropForShot(0);_battleBackdrop.SetMotionEnabled(moving,persist:false);
+            var warm=System.Diagnostics.Stopwatch.StartNew();
+            while(warm.Elapsed.TotalSeconds<.6||moving&&(!_battleBackdrop.VideoReady||_battleBackdrop.VideoPosition<.6))
+            {
+                if(warm.Elapsed.TotalSeconds>3)throw new InvalidOperationException("controlled backdrop did not warm");
+                await Frame();
+            }
+            var clock=System.Diagnostics.Stopwatch.StartNew();
+            var proc=System.Diagnostics.Process.GetCurrentProcess();var cpuStart=proc.TotalProcessorTime;long rssStart=proc.WorkingSet64;
+            var counts=new int[4];var both=new int[4];var bgAdv=new double[4];var movieAdv=new double[4];
+            var intervals=new double[4,4096];double prevSec=clock.Elapsed.TotalSeconds;
+            double prevBg=_battleBackdrop.VideoPosition,prevMovie=_fullEntryFx.MediaPosition;int prevPhase=3;
+            bool prevMovieActive=false,prevBgReady=_battleBackdrop.VideoReady;
+            BattleFrameTrace.Start();
+            bool played=_ctrl.Runner.PlayCard(card);
+            var entered=_ctrl.State.EventLog.Skip(eventStart).Where(e=>IsFollowerEntryEvent(e)).ToList();
+            Rebuild();
+            if(!played||entered.Count!=3||_ctrl.Board(0).Count!=boardBefore+3||_ctrl.Runner.IsWaitingForInput)
+                throw new InvalidOperationException("controlled actual summon failed");
+            GD.Print("[double-decode] PASS real summon=3");
+            double doneAt=-1;
+            do
+            {
+                await Frame();double now=clock.Elapsed.TotalSeconds;
+                if(now>16)throw new InvalidOperationException("controlled trilogy did not finish");
+                double bg=_battleBackdrop.VideoPosition,mov=_fullEntryFx.MediaPosition;
+                bool movieActive=_fullEntryFx.UsingVideo&&_fullEntryFx.DecoderActive;
+                bool bgReady=_battleBackdrop.VideoReady;
+                int phase=movieActive?(_fullEntryFx.Progress<.12f?0:_fullEntryFx.Progress<=.78f?1:2):3;
+                if(counts[prevPhase]>=4096)throw new InvalidOperationException("controlled trace ring limit");
+                intervals[prevPhase,counts[prevPhase]++]=(now-prevSec)*1000;
+                if(bgReady&&prevBgReady&&movieActive&&prevMovieActive&&bg>=prevBg&&mov>=prevMovie&&phase==prevPhase)
+                {both[phase]++;bgAdv[phase]+=bg-prevBg;movieAdv[phase]+=mov-prevMovie;}
+                prevSec=now;prevBg=bg;prevMovie=mov;prevPhase=phase;prevMovieActive=movieActive;prevBgReady=bgReady;
+                if(!_seq.Busy&&!_fullEntryFx.Running&&!_fullEntryFx.DecoderActive&&doneAt<0)doneAt=now;
+            }while(doneAt<0||clock.Elapsed.TotalSeconds-doneAt<.5);
+            string summary=BattleFrameTrace.StopAndReport(moving?"double-decode-dynamic":"double-decode-static");
+            proc.Refresh();GD.Print(summary);
+            for(int phase=0;phase<4;phase++)
+            {
+                var values=new double[counts[phase]];for(int i=0;i<values.Length;i++)values[i]=intervals[phase,i];Array.Sort(values);
+                double Q(double q)=>values.Length==0?0:values[Math.Clamp((int)Math.Ceiling(values.Length*q)-1,0,values.Length-1)];
+                GD.Print($"[double-decode] moving={moving} phase={phase} count={values.Length} bothActiveIntervals={both[phase]} bgAdvance={bgAdv[phase]:F3} fullAdvance={movieAdv[phase]:F3} p95Ms={Q(.95):F3} p99Ms={Q(.99):F3} maxMs={Q(1):F3}");
+            }
+            if(moving&&(both[1]<20||bgAdv[1]<4||movieAdv[1]<4))throw new InvalidOperationException("two progressing actual video players not proven");
+            if(!moving&&both[1]!=0)throw new InvalidOperationException("static backdrop decoded");
+            GD.Print($"[double-decode] PASS moving={moving} elapsed={clock.Elapsed.TotalSeconds:F3} cpu={(proc.TotalProcessorTime-cpuStart).TotalSeconds:F3} rssStart={rssStart} rssEnd={proc.WorkingSet64}");
+            GetTree().Quit(0);
+        }
+        catch(Exception ex){GD.PushError("[double-decode] FAIL "+ex.Message);GetTree().Quit(3);}
+    }
+
+    private async void FinishAtmosphereBenchForShot()
+    {
+        try
+        {
+            var timer=System.Diagnostics.Stopwatch.StartNew();
+            await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);
+            while(_seq.Busy&&timer.Elapsed.TotalSeconds<14)await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);
+            if(_seq.Busy||_fullEntryFx.Running||_fullEntryFx.DecoderActive)
+                throw new InvalidOperationException("three actual fullscreen events did not finish");
+            GD.Print(BattleFrameTrace.StopAndReport("three-fullscreen-actual"));
+            GD.Print($"[full-atmosphere-bench] PASS serial three actual reveals elapsed={timer.Elapsed.TotalSeconds:F3}");
+            GetTree().Quit(0);
+        }
+        catch(Exception ex){GD.PushError("[full-atmosphere-bench] FAIL "+ex.Message);GetTree().Quit(3);}
+    }
+
+    // Actual Godot GUI mouse dispatch with physical-window coordinate conversion,
+    // rather than a synthetic damage or direct call to TryAttack.
+    private async void RunFullBoardAttackDragProbe(RuntimeEntity attacker,RuntimeEntity defender,int old,int hp)
+    {
+        async System.Threading.Tasks.Task Frames(int n)
+        {
+            for(int i=0;i<n;i++)await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);
+        }
+        Vector2 ToWindow(Vector2 v)=>GetViewport().GetFinalTransform()*v;
+        void Move(Vector2 pos,bool pressed)
+        {
+            pos=ToWindow(pos);
+            Input.ParseInputEvent(new InputEventMouseMotion{Position=pos,GlobalPosition=pos,
+                ButtonMask=pressed?MouseButtonMask.Left:(MouseButtonMask)0});
+            Input.FlushBufferedEvents();
+        }
+        void Button(Vector2 pos,bool pressed)
+        {
+            pos=ToWindow(pos);
+            Input.ParseInputEvent(new InputEventMouseButton{Position=pos,GlobalPosition=pos,
+                ButtonIndex=MouseButton.Left,Pressed=pressed,ButtonMask=pressed?MouseButtonMask.Left:(MouseButtonMask)0});
+            Input.FlushBufferedEvents();
+        }
+        try
+        {
+            await Frames(5);
+            bool trace=Array.Exists(OS.GetCmdlineUserArgs(),a=>a=="--trace-vfx-rebuild");
+            if(trace)BattleFrameTrace.Start();
+            var source=BoardUnitsOf(_boardAlly).First(w=>w.Entity.EntityId==attacker.EntityId);
+            var target=BoardUnitsOf(_boardFoe).First(w=>w.Entity.EntityId==defender.EntityId);
+            Vector2 a=VisualGlobalRect(source).GetCenter(),d=VisualGlobalRect(target).GetCenter();
+            Move(a,false);Button(a,true);await Frames(1);
+            Move(a.Lerp(d,.30f),true);await Frames(3);
+            Move(d,true);await Frames(3);Button(d,false);await Frames(2);
+            var events=_ctrl.State.EventLog.Skip(old).ToList();
+            int clash=events.Count(e=>e.Kind==CoreEvent.OnCounterChange&&e.CounterName=="combat_clash");
+            int damage=events.Count(e=>e.Kind==CoreEvent.OnDamaged);
+            if(clash!=1 || damage==0 || defender.Life>=hp)
+                throw new InvalidOperationException($"GUI attack clash={clash} damage={damage} hp={hp}->{defender.Life}");
+            GD.Print($"[vfx-shot] PASS real GUI drag full board clash={clash} damageEvents={damage} targetHp={hp}->{defender.Life}");
+            if(trace)
+            {
+                var watch=System.Diagnostics.Stopwatch.StartNew();
+                while((_seq.Busy||ProfileAttackPending||_hoveringAttackers.Count>0)&&watch.Elapsed.TotalSeconds<8)await Frames(1);
+                if(_seq.Busy||ProfileAttackPending||_hoveringAttackers.Count>0)
+                    throw new InvalidOperationException("real GUI attack diagnostic not settled");
+                GD.Print(BattleFrameTrace.StopAndReport("real-gui-full-board-attack-rebuild"));
+                GD.Print("[board-rebuild-probe] PASS real GUI attack and retaliation settled");GetTree().Quit(0);
+            }
+        }
+        catch(Exception e){GD.PushError("[vfx-shot] MISSING "+e.Message);GetTree().Quit(3);}
+    }
+
+    // Same real mouse input as normal BoardUnitWidget: hit-tested press,
+    // motion, target highlighting and release. No direct TryAttack in this probe.
+    private async void RunPrecontrolProbe(RuntimeEntity first,RuntimeEntity target1,
+        RuntimeEntity second,RuntimeEntity target2,int old,bool counter,bool legacy)
+    {
+        async System.Threading.Tasks.Task Frames(int n)
+        {for(int i=0;i<n;i++)await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);}
+        Vector2 ToWindow(Vector2 v)=>GetViewport().GetFinalTransform()*v;
+        void Move(Vector2 pos,bool pressed)
+        {
+            pos=ToWindow(pos);
+            Input.ParseInputEvent(new InputEventMouseMotion{Position=pos,GlobalPosition=pos,
+                ButtonMask=pressed?MouseButtonMask.Left:(MouseButtonMask)0});
+            Input.FlushBufferedEvents();
+        }
+        void Button(Vector2 pos,bool pressed)
+        {
+            pos=ToWindow(pos);
+            Input.ParseInputEvent(new InputEventMouseButton{Position=pos,GlobalPosition=pos,
+                ButtonIndex=MouseButton.Left,Pressed=pressed,ButtonMask=pressed?MouseButtonMask.Left:(MouseButtonMask)0});
+            Input.FlushBufferedEvents();
+        }
+        Vector2 At(RuntimeEntity e,bool ally)=>VisualGlobalRect(BoardUnitsOf(ally?_boardAlly:_boardFoe)
+            .First(w=>w.Entity?.EntityId==e.EntityId)).GetCenter();
+        int Clashes()=>_ctrl.State.EventLog.Skip(old).Count(e=>IsCombatFence(e,"combat_clash"));
+        try
+        {
+            await Frames(6);
+            var a=At(first,true);var d=At(target1,false);
+            Move(a,false);Button(a,true);await Frames(1);
+            Move(a.Lerp(d,.30f),true);await Frames(2);
+            Move(d,true);await Frames(2);Button(d,false);await Frames(2);
+            if(Clashes()!=1)throw new InvalidOperationException("first native GUI attack not accepted");
+            string phase=counter?"counter":"attack";
+            for(int i=0;i<75 && (!ProfileAttackPending||_shotCombatRole!=phase);i++)await Frames(1);
+            if(!ProfileAttackPending||_shotCombatRole!=phase)throw new InvalidOperationException("first actual cast phase not reached");
+            if(!_ctrl.CanAttackWith(second)||!_ctrl.LegalAttackTargets(second).Contains(target2.EntityId))
+                throw new InvalidOperationException("precontrol candidate not engine-legal");
+            bool blocked=IsInputBlocked;ulong started=Engine.GetProcessFrames();
+            a=At(second,true);d=At(target2,false);
+            Move(a,false);Button(a,true);await Frames(1);
+            Move(a.Lerp(d,.35f),true);await Frames(2);
+            Move(d,true);await Frames(1);
+            bool aiming=_attacker?.EntityId==second.EntityId&&_field.IsDraggingAttack;
+            bool stillFirst=ProfileAttackPending&&_profiledHoverId==first.EntityId;
+            ulong released=Engine.GetProcessFrames();
+            Button(d,false);await Frames(1);
+            int count=Clashes();
+            GD.Print($"[precontrol] legacy={legacy} phase={phase} blocked={blocked} aimed={aiming} firstStillPlaying={stillFirst} down={started} release={released} clashes={count} first={first.EntityId} second={second.EntityId} hp1={target1.Life} hp2={target2.Life}");
+            if(!stillFirst||blocked!=legacy||aiming==legacy||count!=(legacy?1:2))
+                throw new InvalidOperationException("GUI precontrol regression expectation failed");
+            for(int i=0;i<160&&(_seq.Busy||ProfileAttackPending||_hoveringAttackers.Count>0);i++)await Frames(1);
+            if(_seq.Busy||ProfileAttackPending||_hoveringAttackers.Count>0||_attacker!=null)
+                throw new InvalidOperationException("serial presentation did not settle");
+            if(!legacy && (target1.Life>=20||target2.Life>=20))throw new InvalidOperationException("native attack results missing");
+            GD.Print($"[precontrol] PASS legacy={legacy} phase={phase} settledFrame={Engine.GetProcessFrames()} clashes={Clashes()}");
+        }
+        catch(Exception e){GD.PushError("[vfx-shot] MISSING "+e.Message);GetTree().Quit(3);}
+    }
+
+    private async void RunAlbertOverflowProbe(RuntimeEntity albert,List<RuntimeEntity> opponents,int old,string mode,int power,int leaderBefore)
+    {
+        async System.Threading.Tasks.Task Frames(int n)
+        {for(int i=0;i<n;i++)await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);}
+        Vector2 At(RuntimeEntity e,bool ally)=>GetViewport().GetFinalTransform()*VisualGlobalRect(
+            BoardUnitsOf(ally?_boardAlly:_boardFoe).First(w=>w.Entity?.EntityId==e.EntityId)).GetCenter();
+        void Move(Vector2 p,bool pressed)
+        {Input.ParseInputEvent(new InputEventMouseMotion{Position=p,GlobalPosition=p,ButtonMask=pressed?MouseButtonMask.Left:(MouseButtonMask)0});Input.FlushBufferedEvents();}
+        void Button(Vector2 p,bool pressed)
+        {Input.ParseInputEvent(new InputEventMouseButton{Position=p,GlobalPosition=p,ButtonIndex=MouseButton.Left,
+            Pressed=pressed,ButtonMask=pressed?MouseButtonMask.Left:(MouseButtonMask)0});Input.FlushBufferedEvents();}
+        try
+        {
+            await Frames(6);
+            var target=opponents[1];
+            var a=At(albert,true);var d=At(target,false);
+            Move(a,false);Button(a,true);await Frames(1);
+            Move(a.Lerp(d,.30f),true);await Frames(2);Move(d,true);await Frames(2);Button(d,false);await Frames(2);
+            var evs=_ctrl.State.EventLog.Skip(old).ToArray();
+            var death=evs.Where(e=>e.Kind==CoreEvent.OnDestroy&&e.Subject?.Snapshot?.PlayerId==1).ToArray();
+            var knock=death.Where(e=>e.KnockedBackBySuperEvolve).Select(e=>e.Subject?.EntityId??-1).ToArray();
+            int[] expected=mode is "sweep" or "combat" ? [target.EntityId] : [];
+            int expectedDeaths=mode=="multi"?3:mode is "sweep" or "combat"?2:1;
+            var leader=_ctrl.Leader(1);
+            int leaderDamage=evs.Where(e=>e.Kind==CoreEvent.OnDamaged&&e.Subject?.EntityId==leader.EntityId).Sum(e=>e.Amount);
+            bool clash=evs.Any(e=>IsCombatFence(e,"combat_clash"));
+            var aoe=evs.Where(e=>e.Kind==CoreEvent.OnDamaged&&e.VisualAbilityDamage==true&&
+                opponents.Any(o=>o.EntityId==e.Subject?.EntityId)).ToArray();
+            GD.Print($"[albert-overflow] mode={mode} albert={albert.EntityId} target={target.EntityId} power={power} dead={string.Join(",",death.Select(e=>e.Subject?.EntityId))} knock={string.Join(",",knock)} leader={leaderBefore}->{leader.Life} leaderDamage={leaderDamage} clash={clash} aoe={aoe.Length}");
+            if(death.Length!=expectedDeaths||!knock.SequenceEqual(expected)||leaderBefore-leader.Life!=expected.Length||
+                leaderDamage!=expected.Length||clash!=(mode!="sweep")||aoe.Length!=4||
+                (target.Zone==ZoneRef.Cemetery)!=(expected.Length==1))
+                throw new InvalidOperationException("native Albert overflow target binding");
+            for(int i=0;i<180&&(_seq.Busy||ProfileAttackPending||_hoveringAttackers.Count>0);i++)await Frames(1);
+            if(_seq.Busy||ProfileAttackPending||_hoveringAttackers.Count>0)
+                throw new InvalidOperationException("Albert presentation did not settle");
+            GD.Print($"[albert-overflow] PASS mode={mode} target={target.EntityId} marked={string.Join(",",knock)}");
+        }
+        catch(Exception e){GD.PushError("[vfx-shot] MISSING "+e.Message);GetTree().Quit(3);}
+    }
+
+    private async void RunDiyNativeProbe(RuntimeEntity card,DiyVfxDraft draft,int start)
+    {
+        async System.Threading.Tasks.Task Frames(int n)
+        {for(int i=0;i<n;i++)await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);}
+        try
+        {
+            int initial=_ctrl.Board(0).Count;
+            if(!_ctrl.TryPlayCard(card,out string reason))throw new InvalidOperationException(reason);
+            Rebuild();
+            bool spell=card.Def.Kind==ShadowverseFan.KernelV3.Ast.CardKind.Spell;
+            bool native=_ctrl.State.EventLog.Skip(start).Any(e=>e.Kind==CoreEvent.OnPlay&&e.Subject?.EntityId==card.EntityId);
+            if(!native||_ctrl.Board(0).Count!=initial+(spell?0:1))throw new InvalidOperationException("actual DIY native play");
+            var actual=spell?BattleFxProfiles.Spell(card.Def,_ctrl.State.Pool?.PoolId):BattleFxProfiles.Entry(card.Def,_ctrl.State.Pool?.PoolId);
+            if(draft.Entry!=null&&actual?.Template!=draft.Entry?.Template)throw new InvalidOperationException("saved entry not used");
+            for(int i=0;i<240&&_seq.Busy;i++)await Frames(1);
+            if(_seq.Busy)throw new InvalidOperationException("DIY entry queue stuck");
+            if(draft.Attack is {} attack)
+            {
+                if(BattleFxProfiles.Attack(card.Def).Template!=attack.Template)throw new InvalidOperationException("saved attack not used");
+                var st=_ctrl.State;
+                card.EnteredTurn=st.PlayerTurnNumber(0)-1;
+                var foe=st.SpawnCard(10001130,ZoneRef.Board,1);
+                foe.Life=foe.MaxLife=20;
+                _lastEventIdx=st.EventLog.Count;ResetBoardAnimations();Rebuild();
+                int attackEventStart=st.EventLog.Count;
+                if(!_ctrl.TryAttack(card,foe,out reason))throw new InvalidOperationException("DIY real attack "+reason);
+                Rebuild();
+                for(int i=0;i<120&&_seq.Busy;i++)await Frames(1);
+                // Real starter is naturally zero-attack; do not invent foe
+                // damage. Require the actual combat and positive retaliation.
+                var combat=st.EventLog.Skip(attackEventStart).ToArray();
+                if(_seq.Busy||!combat.Any(e=>IsCombatFence(e,"combat_clash"))||
+                    !combat.Any(e=>e.Kind==CoreEvent.OnDamaged&&e.Amount>0))
+                    throw new InvalidOperationException("DIY real attack not resolved");
+            }
+            GD.Print($"[diy-vfx-native] PASS id={card.Def.CardId} entry={draft.Entry?.Template??"auto"} attack={draft.Attack?.Template??"auto"} spell={spell}");
+        }
+        catch(Exception ex){GD.PushError("[diy-vfx-native] FAIL "+ex.Message);GetTree().Quit(3);}
+    }
+
+    private static void DumpPrefetchLifecycleForShot()
+    {
+        if(!Array.Exists(OS.GetCmdlineUserArgs(),a=>a=="--art-prefetch-lifecycle"))return;
+        CardArtLoader.StopPrefetchLifecycleTrace();
+        var events=CardArtLoader.PrefetchLifecycleSnapshot();
+        foreach(var e in events) GD.Print($"[art-lifecycle] kind={e.Kind} png={e.Png} generation={e.Generation} reserved={e.ReservedBytes} ownBase={e.OwnDeckBase}");
+        GD.Print($"[art-lifecycle] summary events={events.Length} dropped={CardArtLoader.PrefetchLifecycleDroppedCount}");
+    }
+
+    internal async void RunBoardClipPrefetchProofForShot()
+    {
+        async System.Threading.Tasks.Task Frame()=>await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);
+        async System.Threading.Tasks.Task Drain()
+        {
+            var sw=System.Diagnostics.Stopwatch.StartNew();
+            while(CardArtLoader.PrefetchPending&&sw.Elapsed.TotalSeconds<12)await Frame();
+            if(CardArtLoader.PrefetchPending)throw new InvalidOperationException("board clip fixture did not drain");
+        }
+        const int variantId=10104110;int oldVariant=CardArtLoader.GetPreferredVariant(variantId);bool changedVariant=false;
+        try
+        {
+            await Frame();_startupCircleHints.Clear();BoardUnitWidget.PrepareBoardArtRaster();
+            if(!BoardUnitWidget.CanUsePreparedBoardClip())throw new InvalidOperationException("native pixel codec not admitted");
+            void Reset()
+            {
+                CardArtLoader.ClearCache();CardArtLoader.BeginBattlePrefetch();_artPrefetchOwned=true;
+                if(CardArtLoader.PreparedBoardClipCount!=0||CardArtLoader.PreparedBoardClipBytes!=0)
+                    throw new InvalidOperationException("clip generation not cleared");
+            }
+            string Pack(int id)=>_ctrl.State.CardDefOf(id)?.PackId??throw new InvalidOperationException("actual definition unavailable "+id);
+            void Queue(int id,bool evolved=false,bool urgent=false)
+            {
+                if(!CardArtLoader.QueuePrefetch(id,Pack(id),evolved,urgent,prepareBoardClip:true))throw new InvalidOperationException("real prefetch not accepted "+id);
+            }
+            Texture2D Texture(int id,bool evolved)=>evolved?(CardArtLoader.LoadEvolved(id,Pack(id))??CardArtLoader.Load(id,Pack(id))):CardArtLoader.Load(id,Pack(id));
+            int samples=0;
+            void Compare(int id,bool amulet,bool evolved)
+            {
+                var t=Texture(id,evolved);
+                using var prepared=CardArtLoader.TryTakePreparedBoardClip(id,t,amulet);
+                if(prepared==null||t==null)throw new InvalidOperationException("worker sidecar unavailable for actual image "+id);
+                using var gpu=t.GetImage();
+                using var decoded=gpu?.Duplicate() as Image;
+                if(decoded==null||decoded.IsEmpty())throw new InvalidOperationException("native readback unavailable "+id);
+                if(decoded.IsCompressed())decoded.Decompress();decoded.Convert(Image.Format.Rgba8);
+                using var reference=BoardUnitWidget.BuildBoardClipFromDecoded(decoded);
+                var legacy=BoardUnitWidget.CompareArtRasterForShot(id,amulet,evolved);
+                if(reference==null||!prepared.HasMipmaps()||!prepared.GetData().SequenceEqual(reference.GetData())||legacy is not { ByteExact:true })
+                    throw new InvalidOperationException("native source/raster mismatch "+id);
+                samples++;GD.Print($"[board-clip-proof] exact id={id} amulet={amulet} evolved={evolved} variant={CardArtLoader.GetPreferredVariant(id)} bytes={prepared.GetDataSize()} allMips=true");
+            }
+            Reset();Queue(10001110);Queue(10153120,evolved:true);Queue(10001210);Queue(10001130);
+            await Drain();
+            if(CardArtLoader.PreparedBoardClipCount!=4||CardArtLoader.PreparedBoardClipBytes>4L*1024*1024)
+                throw new InvalidOperationException($"actual clip prewarm count={CardArtLoader.PreparedBoardClipCount}");
+            Compare(10001110,false,false);Compare(10153120,false,true);
+            if(CardArtLoader.LoadEvolved(10001210,Pack(10001210))!=null)throw new InvalidOperationException("missing-evolved resource fallback fixture changed");
+            Compare(10001210,true,true); // resource fallback only; no amulet evolution simulated.
+            long taken0=CardArtLoader.PreparedBoardClipTakeCount,uploaded0=CardArtLoader.PreparedBoardClipUploadCount;
+            BattleFrameTrace.Start();await Frame();
+            var f=_ctrl.State.SpawnCard(10001130,ZoneRef.Board,0);
+            if(f==null)throw new InvalidOperationException("native board fixture card unavailable");
+            _lastEventIdx=_ctrl.State.EventLog.Count;ResetBoardAnimations();Rebuild();
+            for(int i=0;i<12;i++)await Frame();
+            string report=BattleFrameTrace.StopAndReport("actual-board-clip-upload");GD.Print(report);
+            if(CardArtLoader.PreparedBoardClipTakeCount-taken0!=1||CardArtLoader.PreparedBoardClipUploadCount-uploaded0!=1||
+                !report.Contains("name=art.boardPreparedUpload calls=",StringComparison.Ordinal)||report.Contains("name=art.boardGetData calls=",StringComparison.Ordinal)||
+                report.Contains("name=art.boardGpuReadback calls=",StringComparison.Ordinal))
+                throw new InvalidOperationException("actual board draw did not consume sidecar");
+            GD.Print("[board-clip-proof] real board draw preparedUpload=1 noMainGpuReadback=True noMainFullGetData=True");
+            // Existing actual alternate pair in the same isolated install.
+            CardArtLoader.SetPreferredVariant(variantId,3);changedVariant=true;Reset();Queue(variantId);Queue(variantId,evolved:true);await Drain();
+            Compare(variantId,false,false);Compare(variantId,false,true);
+            // Requeue another generation and ensure switching preference cannot
+            // use a stale prepared source/texture even when the old object lives.
+            Reset();Queue(variantId);await Drain();var stale=Texture(variantId,false);
+            if(stale==null||CardArtLoader.PreparedBoardClipCount!=1)throw new InvalidOperationException("variant stale fixture source missing");
+            CardArtLoader.SetPreferredVariant(variantId,0);
+            if(CardArtLoader.PreparedBoardClipCount!=0||CardArtLoader.PreparedBoardClipBytes!=0||CardArtLoader.TryTakePreparedBoardClip(variantId,stale,false)!=null)
+                throw new InvalidOperationException("stale alternate sidecar survived variant reset");
+            CardArtLoader.SetPreferredVariant(variantId,oldVariant);changedVariant=false;
+            Reset();Queue(10002120,urgent:true);await Drain();
+            if(CardArtLoader.PreparedBoardClipCount!=0||Texture(10002120,false)==null)
+                throw new InvalidOperationException("urgent base blocked by optional clip");
+            Reset();int queued=0;
+            foreach(var d in _store.Catalog.AllCards.Values.Where(d=>_ctrl.State.CardDefOf(d.CardId)!=null&&d.Kind is ShadowverseFan.KernelV3.Ast.CardKind.Follower or ShadowverseFan.KernelV3.Ast.CardKind.Amulet).OrderBy(d=>d.CardId))
+            {
+                if(CardArtLoader.QueuePrefetch(d.CardId,d.PackId,prepareBoardClip:true))queued++;
+                if(queued>=20)break;
+            }
+            await Drain();if(queued<12||CardArtLoader.PreparedBoardClipCount==0||CardArtLoader.PreparedBoardClipCount>8||CardArtLoader.PreparedBoardClipBytes>4L*1024*1024)
+                throw new InvalidOperationException("board clip ceiling fixture failed");
+            GD.Print($"[board-clip-proof] bounded actual queue={queued} clipCount={CardArtLoader.PreparedBoardClipCount} clipBytes={CardArtLoader.PreparedBoardClipBytes}");
+            CardArtLoader.EndBattlePrefetch();_artPrefetchOwned=false;
+            if(CardArtLoader.PreparedBoardClipCount!=0||CardArtLoader.PreparedBoardClipBytes!=0)throw new InvalidOperationException("clip teardown not empty");
+            DumpPrefetchLifecycleForShot();GD.Print($"[board-clip-proof] PASS samples={samples} exact allMips actualDraw=true altReset=true urgentBase=true capAndReset=true");GetTree().Quit(0);
+        }
+        catch(Exception ex){GD.PushError("[board-clip-proof] FAIL "+ex.Message);GetTree().Quit(3);}
+        finally{if(changedVariant)CardArtLoader.SetPreferredVariant(variantId,oldVariant);}
+    }
+
+    internal async void RunUrgentEvolvedArtProofForShot()
+    {
+        async System.Threading.Tasks.Task Frame()=>await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);
+        async System.Threading.Tasks.Task Drain()
+        {
+            var sw=System.Diagnostics.Stopwatch.StartNew();
+            while(CardArtLoader.PrefetchPending&&sw.Elapsed.TotalSeconds<8)await Frame();
+            if(CardArtLoader.PrefetchPending)throw new InvalidOperationException("urgent fixture did not drain");
+        }
+        try
+        {
+            await Frame();
+            const int id=10153120;
+            var def=_ctrl.State.CardDefOf(id);
+            if(def==null||!_myDeck.Cards.Any(c=>c.cardId==id))throw new InvalidOperationException("actual known 10153120 missing");
+            int art=def.ArtCardId>0?def.ArtCardId:def.CardId;
+            CardArtLoader.ClearCache();CardArtLoader.BeginBattlePrefetch();_artPrefetchOwned=true;
+            _startupCircleHints.Clear();
+            bool ownOnly=Array.Exists(OS.GetCmdlineUserArgs(),a=>a=="--art-own-only-proof");
+            const int baseId=10152110;
+            var baseDef=_ctrl.State.CardDefOf(baseId);
+            if(baseDef==null||!_myDeck.Cards.Any(c=>c.cardId==baseId))throw new InvalidOperationException("actual own base card unavailable");
+            int baseArt=baseDef.ArtCardId>0?baseDef.ArtCardId:baseDef.CardId;
+            if(!CardArtLoader.QueuePrefetch(baseArt,baseDef.PackId,ownDeckBase:true))throw new InvalidOperationException("actual own base prefetch missing");
+            var accepted=new List<(int id,string pack)>();
+            var candidates=_store.Catalog.AllCards.Values.Where(d=>_ctrl.State.CardDefOf(d.CardId)!=null)
+                .Select(d=>(id:d.ArtCardId>0?d.ArtCardId:d.CardId,pack:d.PackId)).Where(d=>d.id>0&&d.id!=art&&d.id!=baseArt)
+                .DistinctBy(d=>d.id).OrderBy(d=>d.id).Take(100);
+            foreach(var d in candidates)
+            {
+                if(CardArtLoader.QueuePrefetch(d.id,d.pack,false,ownDeckBase:ownOnly||accepted.Count<5))accepted.Add(d);
+                if(CardArtLoader.PrefetchDeferredCount>=8)break;
+            }
+            await Drain();
+            if(accepted.Count<16||CardArtLoader.PrefetchDeferredCount<4)
+                throw new InvalidOperationException("saturated actual PNG queue not reached");
+            var warmCard=accepted[0];var protectedCard=accepted[1];
+            var actualRef=CardArtLoader.Load(warmCard.id,warmCard.pack);
+            if(actualRef==null)throw new InvalidOperationException("baseline actual texture missing");
+            // Protect a second already uploaded (but not yet actually used)
+            // public texture; reclaim must not evict this or actualRef.
+            if(!CardArtLoader.QueuePrefetch(protectedCard.id,protectedCard.pack,urgent:true))throw new InvalidOperationException("protected public prep missing");
+            await Drain();
+            long normalDeferred=CardArtLoader.PrefetchDeferredAddedCount;
+            if(!CardArtLoader.QueuePrefetch(art,def.PackId,evolved:true)||CardArtLoader.PrefetchDeferredAddedCount<=normalDeferred)
+                throw new InvalidOperationException("actual evolved card was not deferred before priority");
+            long reclaimed0=CardArtLoader.PrefetchUrgentReclaimedCount,urgent0=CardArtLoader.PrefetchUrgentDeferredCount;
+            long ownReclaimed0=CardArtLoader.PrefetchUrgentReclaimedOwnDeckBaseCount,otherReclaimed0=CardArtLoader.PrefetchUrgentReclaimedOtherCount;
+            if(!CardArtLoader.QueuePrefetch(art,def.PackId,evolved:true,urgent:true))
+                throw new InvalidOperationException("urgent public evolved admission failed");
+            await Drain();
+            long reclaimed=CardArtLoader.PrefetchUrgentReclaimedCount-reclaimed0;
+            long ownReclaimed=CardArtLoader.PrefetchUrgentReclaimedOwnDeckBaseCount-ownReclaimed0;
+            long otherReclaimed=CardArtLoader.PrefetchUrgentReclaimedOtherCount-otherReclaimed0;
+            if(reclaimed<1||reclaimed>3||CardArtLoader.PrefetchUrgentDeferredCount<=urgent0||
+                ownReclaimed+otherReclaimed!=reclaimed||(!ownOnly&&(ownReclaimed!=0||otherReclaimed==0))||
+                (ownOnly&&(otherReclaimed!=0||ownReclaimed==0)))
+                throw new InvalidOperationException($"bounded priority tier reclaim failed: {reclaimed} own={ownReclaimed} other={otherReclaimed}");
+            if(CardArtLoader.PrefetchReservedBytes>96L*1024*1024||CardArtLoader.PreparedCircleBytes>3L*1024*1024)
+                throw new InvalidOperationException("prefetch memory cap exceeded");
+            BattleFrameTrace.Start();await Frame();
+            var evo=CardArtLoader.LoadEvolved(art,def.PackId);
+            var protectedTex=CardArtLoader.Load(protectedCard.id,protectedCard.pack);
+            var again=CardArtLoader.Load(warmCard.id,warmCard.pack);
+            // The actual natural-miss local base must still be warm when
+            // lower-tier victims suffice; the all-own control permits eviction.
+            var preservedBase=ownOnly?null:CardArtLoader.Load(baseArt,baseDef.PackId);
+            await Frame();await Frame();
+            string report=BattleFrameTrace.StopAndReport(ownOnly?"urgent-high-fallback":"urgent-own-base-retention");
+            GD.Print(report);
+            if(evo==null||protectedTex==null||(!ownOnly&&preservedBase==null)||!ReferenceEquals(actualRef,again)||
+                !report.Contains("name=art.prefetchHit calls=",StringComparison.Ordinal)||
+                report.Contains("name=art.decode calls=",StringComparison.Ordinal))
+                throw new InvalidOperationException("urgent/protected/actual textures failed demand without synchronous decode");
+            using var actual=evo.GetImage();
+            using var source=Image.LoadFromFile(System.IO.Path.Combine(ContentPaths.PackCardsDirectory(def.PackId),$"{art}_e.png"));
+            if(actual==null||source==null||source.IsEmpty())throw new InvalidOperationException("actual evolved art proof missing");
+            if(source.IsCompressed())source.Decompress();source.Convert(Image.Format.Rgba8);source.GenerateMipmaps();
+            if(!actual.HasMipmaps()||!actual.GetData().SequenceEqual(source.GetData()))
+                throw new InvalidOperationException("urgent route changed evolved texture pixels/mips");
+            CardArtLoader.EndBattlePrefetch();_artPrefetchOwned=false;
+            if(CardArtLoader.PrefetchReservedBytes!=0||CardArtLoader.PrefetchScheduledCount!=0||
+                CardArtLoader.PrefetchUrgentScheduledCount!=0||CardArtLoader.PreparedCircleCount!=0)
+                throw new InvalidOperationException("urgent generation reset failed");
+            DumpPrefetchLifecycleForShot();
+            GD.Print($"[art-urgent-proof] PASS real evolved={id} reclaimed={reclaimed} own={ownReclaimed} other={otherReclaimed} ownBase={baseId} ownOnly={ownOnly} sameRGBA+mips protectedNoDecode=True actualTexturePreserved=True reset=zero");
+            GetTree().Quit(0);
+        }
+        catch(Exception ex){GD.PushError("[art-urgent-proof] FAIL "+ex.Message);GetTree().Quit(3);}
+    }
+
+    internal async void RunCrestWarmProofForShot()
+    {
+        async System.Threading.Tasks.Task Frame()=>await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);
+        try
+        {
+            const int cardId=10153140;bool legacy=Array.Exists(OS.GetCmdlineUserArgs(),a=>a=="--legacy-startup-circle-warm");
+            if(!_myDeck.Cards.Any(c=>c.cardId==cardId))throw new InvalidOperationException("actual known Balth deck missing");
+            var def=_ctrl.State.CardDefOf(cardId);
+            if(def?.CrestDef==null)throw new InvalidOperationException("actual Balth crest definition missing");
+            int art=def.CrestDef.ArtCardId>0?def.CrestDef.ArtCardId:def.CrestDef.CardId;
+            CardArtLoader.ClearCache();CardArtLoader.BeginBattlePrefetch();_artPrefetchOwned=true;
+            // Simulate the actual source art already loaded by the opening
+            // hand. No hidden draw state; exact same texture remains cached.
+            if(CardArtLoader.Load(art)==null)throw new InvalidOperationException("source art not cached");
+            CardArtLoader.ClearCircleCache();ConfigureStartupCircleHints(new[]{def});
+            long warmBefore=CardArtLoader.StartupCircleWarmCount;
+            BattleFrameTrace.Start();
+            var sw=System.Diagnostics.Stopwatch.StartNew();
+            while(sw.Elapsed.TotalSeconds<.7)await Frame();
+            GD.Print(BattleFrameTrace.StopAndReport("crest-startup-idle"));
+            bool warmed=CardArtLoader.HasCircleForShot(art);
+            if(warmed==legacy||(!legacy&&CardArtLoader.StartupCircleWarmCount<=warmBefore))
+                throw new InvalidOperationException("startup cached-circle gate failed");
+            var st=_ctrl.State;
+            st.WriteCounter(0,st.Schema.Counter("pp"),7);
+            var card=st.SpawnCard(cardId,ZoneRef.Hand,0);
+            if(card==null)throw new InvalidOperationException("real Balth fixture");
+            _lastEventIdx=st.EventLog.Count;ResetBoardAnimations();Rebuild();
+            long coldBefore=CardArtLoader.CircleColdBuildCount,hitBefore=CardArtLoader.CircleCacheHitCount;
+            int prior=_ctrl.Crests(0).Count;
+            BattleFrameTrace.Start();await Frame();
+            if(!_ctrl.TryPlayCard(card,out string why))throw new InvalidOperationException("real visible legal crest play: "+why);
+            Rebuild();
+            sw.Restart();while((_seq.Busy||!CardArtLoader.HasCircleForShot(art))&&sw.Elapsed.TotalSeconds<5)await Frame();
+            for(int i=0;i<3;i++)await Frame();
+            GD.Print(BattleFrameTrace.StopAndReport("crest-native-entry"));
+            long cold=CardArtLoader.CircleColdBuildCount-coldBefore,hit=CardArtLoader.CircleCacheHitCount-hitBefore;
+            if(_seq.Busy||_ctrl.Crests(0).Count!=prior+1||!CardArtLoader.HasCircleForShot(art)||
+                (!legacy&&(cold!=0||hit<=0))||(legacy&&cold<1))
+                throw new InvalidOperationException($"native crest not exact legacy={legacy} cold={cold} hit={hit}");
+            GD.Print($"[crest-warm-proof] PASS native actual Balth card={cardId} legacy={legacy} startupWarmed={warmed} crest={prior}->{_ctrl.Crests(0).Count} duringActionCold={cold} cacheHits={hit}");
+            GetTree().Quit(0);
+        }
+        catch(Exception ex){GD.PushError("[crest-warm-proof] FAIL "+ex.Message);GetTree().Quit(3);}
+    }
+
+    internal async void RunArtDeferredProofForShot()
+    {
+        async System.Threading.Tasks.Task Frame()=>await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);
+        async System.Threading.Tasks.Task Drain()
+        {
+            var sw=System.Diagnostics.Stopwatch.StartNew();
+            while(CardArtLoader.PrefetchPending&&sw.Elapsed.TotalSeconds<8)await Frame();
+            if(CardArtLoader.PrefetchPending)throw new InvalidOperationException("runnable prefetch did not finish bounded wait");
+        }
+        try
+        {
+            await Frame();
+            // Pure static branch fixture: explicit two-layer references only;
+            // an arbitrary pool query containing an ID must not be predicted.
+            var synthetic=new Dictionary<int,ShadowverseFan.KernelV3.Ast.CardDef>();
+            foreach(int id in new[]{2,3,4,5,99})
+                synthetic[id]=new ShadowverseFan.KernelV3.Ast.CardDef{CardId=id,PackId="test"};
+            synthetic[2]=new ShadowverseFan.KernelV3.Ast.CardDef{CardId=2,PackId="test",Abilities=new[]{
+                new ShadowverseFan.KernelV3.Ast.AbilityDef{Body=new ShadowverseFan.KernelV3.Ast.EffectNode[]{
+                    new ShadowverseFan.KernelV3.Ast.TransformNode{IntoCardId=5}}}}};
+            var seed=new ShadowverseFan.KernelV3.Ast.CardDef{CardId=1,PackId="test",PlayVariants=new[]{
+                new ShadowverseFan.KernelV3.Ast.PlayVariant(4)},Abilities=new[]{new ShadowverseFan.KernelV3.Ast.AbilityDef{
+                Body=new ShadowverseFan.KernelV3.Ast.EffectNode[]{
+                new ShadowverseFan.KernelV3.Ast.SpawnCardNode{SourceKind=ShadowverseFan.KernelV3.Ast.CardSourceKind.CardId,CardId=2},
+                new ShadowverseFan.KernelV3.Ast.SpawnCardNode{SourceKind=ShadowverseFan.KernelV3.Ast.CardSourceKind.PoolQuery,CardId=99},
+                new ShadowverseFan.KernelV3.Ast.ConditionalNode{Then=new ShadowverseFan.KernelV3.Ast.EffectNode[]{
+                    new ShadowverseFan.KernelV3.Ast.SpawnCardNode{CardId=3}}}}}}};
+            var ids=PublicArtDependencies.Collect(new[]{seed},id=>synthetic.GetValueOrDefault(id)).Select(d=>d.CardId).OrderBy(x=>x).ToArray();
+            if(!ids.SequenceEqual(new[]{2,3,4,5}))throw new InvalidOperationException("static public branch proof differs");
+            var artifactDeck=_store.SavedDecks.FirstOrDefault(d=>d.Name?.Contains("造物鱼")==true);
+            if(artifactDeck==null)throw new InvalidOperationException("real artifact deck missing");
+            var artRoots=artifactDeck.Cards.Select(c=>_ctrl.State.CardDefOf(c.cardId)).Where(d=>d!=null).ToArray();
+            var artExtra=PublicArtDependencies.Collect(artRoots,id=>_ctrl.State.CardDefOf(id));
+            if(artExtra.Count==0||artExtra.Count>PublicArtDependencies.MaxExtra||!artExtra.Any(d=>d.IsToken))
+                throw new InvalidOperationException("real artifact explicit generated-art coverage missing");
+            GD.Print($"[art-deferred-proof] actual artifact deck known={artRoots.Length} public extra={artExtra.Count} ids={string.Join(",",artExtra.Select(d=>d.CardId))}, synthetic branches no dynamic pool pass");
+            CardArtLoader.ClearCache();CardArtLoader.BeginBattlePrefetch();_artPrefetchOwned=true;
+            long added0=CardArtLoader.PrefetchDeferredAddedCount,admitted0=CardArtLoader.PrefetchDeferredAdmittedCount,cancel0=CardArtLoader.PrefetchDeferredCancelledCount;
+            var accepted=new List<(int id,string pack)>();var deferred=new List<(int id,string pack)>();
+            var candidates=_store.Catalog.AllCards.Values.Where(d=>_ctrl.State.CardDefOf(d.CardId)!=null)
+                .Select(d=>(id:d.ArtCardId>0?d.ArtCardId:d.CardId,pack:d.PackId)).Where(d=>d.id>0)
+                .DistinctBy(d=>d.id).OrderBy(d=>d.id).Take(100);
+            foreach(var d in candidates)
+            {
+                long before=CardArtLoader.PrefetchDeferredAddedCount;
+                if(CardArtLoader.QueuePrefetch(d.id,d.pack,false))
+                {
+                    accepted.Add(d);
+                    if(CardArtLoader.PrefetchDeferredAddedCount>before)deferred.Add(d);
+                }
+                if(CardArtLoader.PrefetchReservedBytes>96L*1024*1024||CardArtLoader.PrefetchScheduledCount>128)
+                    throw new InvalidOperationException("prefetch cap exceeded");
+                if(deferred.Count>=10)break;
+            }
+            if(deferred.Count<4||accepted.Count<8)throw new InvalidOperationException("insufficient actual capacity coverage");
+            await Drain();
+            int blocked=CardArtLoader.PrefetchDeferredCount;long held=CardArtLoader.PrefetchReservedBytes;
+            if(blocked<=0)throw new InvalidOperationException("no real blocked metadata after initial upload");
+            // Last of real deferred items must still be blocked by FIFO; a
+            // direct demand removes it before synchronous decoding.
+            var last=deferred[^1];
+            long beforeCancel=CardArtLoader.PrefetchDeferredCancelledCount;
+            if(CardArtLoader.Load(last.id,last.pack)==null||CardArtLoader.PrefetchDeferredCancelledCount<=beforeCancel)
+                throw new InvalidOperationException("actual deferred demand cancellation missing");
+            long beforeAdmit=CardArtLoader.PrefetchDeferredAdmittedCount;
+            foreach(var d in accepted.Take(Math.Max(8,accepted.Count-deferred.Count)))
+            {
+                if(CardArtLoader.Load(d.id,d.pack)==null)throw new InvalidOperationException("real reserved texture missing");
+                await Frame();
+                if(CardArtLoader.PrefetchReservedBytes>96L*1024*1024)throw new InvalidOperationException("reserved overshoot");
+            }
+            await Drain();
+            long promoted=CardArtLoader.PrefetchDeferredAdmittedCount-beforeAdmit;
+            if(promoted<1)throw new InvalidOperationException("actual freed capacity did not admit backlog");
+            CardArtLoader.EndBattlePrefetch();_artPrefetchOwned=false;
+            if(CardArtLoader.PrefetchDeferredCount!=0||CardArtLoader.PrefetchScheduledCount!=0||CardArtLoader.PrefetchReservedBytes!=0||CardArtLoader.PreparedCircleCount!=0)
+                throw new InvalidOperationException("generation reset did not clear speculative metadata and images");
+            GD.Print($"[art-deferred-proof] PASS actual PNG candidates={accepted.Count} deferredAdded={CardArtLoader.PrefetchDeferredAddedCount-added0} initiallyBlocked={blocked} heldBytes={held} admitted={CardArtLoader.PrefetchDeferredAdmittedCount-admitted0} cancelled={CardArtLoader.PrefetchDeferredCancelledCount-cancel0} promotedAfterActualDemand={promoted} reset=zero");
+            GetTree().Quit(0);
+        }
+        catch(Exception ex){GD.PushError("[art-deferred-proof] FAIL "+ex.Message);GetTree().Quit(3);}
+    }
+
+    internal async void RunCircleArtProofForShot()
+    {
+        try
+        {
+            await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);
+            var icons=_store.Catalog.AllCards.Values.Where(d=>_ctrl.State.CardDefOf(d.CardId)!=null)
+                .OrderBy(d=>d.CardId).SelectMany(d=>new[]{d.CrestDef,d.FaithDef})
+                .Where(d=>d!=null).Where(d=>d.CardId>0||d.ArtCardId>0)
+                .DistinctBy(d=>(d.ArtCardId>0?d.ArtCardId:d.CardId)).Take(24).ToArray();
+            var deck=_myDeck.Cards.Select(x=>_ctrl.State.CardDefOf(x.cardId)).Where(d=>d!=null&&d.Kind==ShadowverseFan.KernelV3.Ast.CardKind.Follower)
+                .DistinctBy(d=>d.CardId).OrderBy(d=>d.CardId).Take(8).ToArray();
+            int samples=0,crestSamples=0,workerSamples=0;double before=0,after=0;
+            var items=icons.Select(d=>(def:d,evo:false,crest:true))
+                .Concat(deck.SelectMany(d=>new[]{(def:d,evo:false,crest:false),(def:d,evo:true,crest:false)}));
+            foreach(var item in items)
+            {
+                int art=item.def.ArtCardId>0?item.def.ArtCardId:item.def.CardId;
+                var result=CardArtLoader.CompareCircleArtForShot(art,item.evo);
+                if(!result.HasValue)continue;
+                var r=result.Value;
+                GD.Print($"[circle-art-check] id={item.def.CardId} art={art} crest={item.crest} evolved={item.evo} size={r.Width}x{r.Height} codec={r.CodecMode} baseDiff={r.BaseDifferingBytes} mipDiff={r.MipDifferingBytes} oldMs={r.LegacyRasterMs:F3} newMs={r.FastRasterMs:F3}");
+                if(!r.ByteExact)throw new InvalidOperationException($"circle byte difference for {item.def.CardId}");
+                var worker=CardArtLoader.CompareCircleWorkerSourceForShot(art,item.evo);
+                if(worker==false)throw new InvalidOperationException($"CPU/GPU source circle mismatch {item.def.CardId}");
+                if(worker==true)workerSamples++;
+                samples++;if(item.crest)crestSamples++;before+=r.LegacyRasterMs;after+=r.FastRasterMs;
+            }
+            if(samples<16||crestSamples<2||workerSamples<16)
+                throw new InvalidOperationException($"actual crest/CPU worker art coverage too small: {crestSamples}/{samples}/{workerSamples}");
+            GD.Print($"[circle-art-proof] PASS samples={samples} actualCrests={crestSamples} workerSourceExact={workerSamples} 96x96 feather=.8 base+mips exact oldMs={before:F3} fastMs={after:F3}");
+            var chosen=icons.Select(d=>(id:d.ArtCardId>0?d.ArtCardId:d.CardId,pack:d.PackId))
+                .Where(d=>d.id>0).DistinctBy(d=>d.id).Take(6).ToArray();
+            if(chosen.Length<4)throw new InvalidOperationException("actual crest prefetch sample missing");
+            CardArtLoader.ClearCache();CardArtLoader.ClearCircleCache();CardArtLoader.BeginBattlePrefetch();_artPrefetchOwned=true;
+            foreach(var d in chosen)CardArtLoader.QueuePrefetch(d.id,d.pack,false);
+            var warm=System.Diagnostics.Stopwatch.StartNew();
+            while(CardArtLoader.PrefetchPending&&warm.Elapsed.TotalSeconds<5)
+                await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);
+            int ready=CardArtLoader.PreparedCircleCount;
+            long hits=CardArtLoader.PreparedCircleTakeCount;
+            async System.Threading.Tasks.Task<List<Texture2D>> ReadCircles(string label)
+            {
+                var results=new List<Texture2D>();BattleFrameTrace.Start();
+                await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);
+                foreach(var d in chosen)
+                {
+                    var tex=CardArtLoader.LoadCircleCenter(d.id);
+                    if(tex==null)throw new InvalidOperationException("actual circle unavailable");
+                    results.Add(tex);
+                    await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);
+                }
+                await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);
+                GD.Print(BattleFrameTrace.StopAndReport(label));return results;
+            }
+            string[] HashCircleTextures(List<Texture2D> items)
+            {
+                var hashes=new List<string>();
+                foreach(var tex in items)
+                {
+                    using var img=tex.GetImage();
+                    if(img==null||!img.HasMipmaps()||img.GetWidth()!=96||img.GetHeight()!=96)
+                        throw new InvalidOperationException("actual crest texture quality missing");
+                    hashes.Add(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(img.GetData())));
+                }
+                return hashes.ToArray();
+            }
+            var preparedTextures=await ReadCircles("actual-crest-cpu-prepared");
+            long consumed=CardArtLoader.PreparedCircleTakeCount-hits;
+            if(consumed<4)throw new InvalidOperationException($"exact worker-source prepared hit coverage {consumed}/{chosen.Length}");
+            var preparedHashes=HashCircleTextures(preparedTextures);
+            CardArtLoader.EndBattlePrefetch();_artPrefetchOwned=false;CardArtLoader.ClearCircleCache();
+            var originalTextures=await ReadCircles("same-actual-crest-gpu-readback");
+            if(!preparedHashes.SequenceEqual(HashCircleTextures(originalTextures)))
+                throw new InvalidOperationException("actual GPU circle texture SHA mismatch");
+            GD.Print($"[circle-art-proof] PASS actual prepared source hits={consumed}/{chosen.Length} readyBefore={ready} sameTextureHashes={chosen.Length}");
+            GetTree().Quit(0);
+        }
+        catch(Exception ex){GD.PushError("[circle-art-proof] FAIL "+ex.Message);GetTree().Quit(3);}
+    }
+
+    internal async void RunArtPathProofForShot()
+    {
+        try
+        {
+            await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);
+            var defs=_myDeck.Cards.Select(x=>_ctrl.State.CardDefOf(x.cardId)).Where(d=>d!=null).DistinctBy(d=>d.CardId).OrderBy(d=>d.CardId).Take(12).ToArray();
+            if(defs.Length<8)throw new InvalidOperationException("actual deck missing");
+            int samples=0,found=0,miss=0;double eager=0,lazy=0,hitEager=0,hitLazy=0;
+            foreach(var d in defs)foreach(int variant in new[]{0,3,5,7,9})foreach(bool evo in new[]{false,true})
+            foreach(string pack in new[]{d.PackId,null})
+            {
+                int art=d.ArtCardId>0?d.ArtCardId:d.CardId;
+                var r=CardArtLoader.CompareArtPathForShot(art,variant,evo,pack,(samples&1)!=0);
+                if(!string.Equals(r.eager,r.lazy,StringComparison.Ordinal))
+                    throw new InvalidOperationException($"path mismatch: {d.CardId}/{variant}/{evo}");
+                samples++;eager+=r.eagerMs;lazy+=r.lazyMs;
+                if(r.eager==null)miss++;else{found++;hitEager+=r.eagerMs;hitLazy+=r.lazyMs;}
+            }
+            if(found<16||miss<16)throw new InvalidOperationException("path coverage inadequate");
+            GD.Print($"[art-path-proof] PASS identical actual file/missing resolution {samples} queries hits={found} missing={miss} eagerMs={eager:F3} lazyMs={lazy:F3} hitEagerMs={hitEager:F3} hitLazyMs={hitLazy:F3}");
+            GetTree().Quit(0);
+        }
+        catch(Exception ex){GD.PushError("[art-path-proof] FAIL "+ex.Message);GetTree().Quit(3);}
+    }
+
+    internal async void RunBoardRasterProofForShot()
+    {
+        async System.Threading.Tasks.Task Frame()=>await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);
+        try
+        {
+            await Frame();await Frame();
+            var watch=System.Diagnostics.Stopwatch.StartNew();
+            if(!BoardArtRasterizer.PrepareCodec())throw new InvalidOperationException("native RGBA8 codec unavailable; original path preserved");
+            var deck=_myDeck.Cards.Select(x=>_ctrl.State.CardDefOf(x.cardId)).Where(d=>d!=null&&d.Kind==ShadowverseFan.KernelV3.Ast.CardKind.Follower).DistinctBy(d=>d.CardId).OrderBy(d=>d.CardId).Take(12).ToArray();
+            var amulets=_store.Catalog.AllCards.Values.Where(d=>d.Kind==ShadowverseFan.KernelV3.Ast.CardKind.Amulet&&_ctrl.State.CardDefOf(d.CardId)!=null).OrderBy(d=>d.CardId).Take(4).ToArray();
+            if(deck.Length<6||amulets.Length<2)throw new InvalidOperationException("insufficient actual follower/amulet art");
+            int samples=0;double before=0,after=0;
+            foreach(var item in deck.SelectMany(d=>new[]{(def:d,amulet:false,evo:false),(def:d,amulet:false,evo:true)})
+                .Concat(amulets.Select(d=>(def:d,amulet:true,evo:false))))
+            {
+                var result=BoardUnitWidget.CompareArtRasterForShot(item.def.CardId,item.amulet,item.evo);
+                if(!result.HasValue)continue;
+                var r=result.Value;
+                GD.Print($"[board-raster-check] id={item.def.CardId} amulet={item.amulet} evolved={item.evo} size={r.Width}x{r.Height} codec={r.CodecMode} baseDiff={r.BaseDifferingBytes} mipDiff={r.MipDifferingBytes} oldMs={r.LegacyRasterMs:F3} newMs={r.FastRasterMs:F3}");
+                if(!r.ByteExact)throw new InvalidOperationException($"board art byte mismatch: {item.def.CardId} {r.FirstBaseDifference}/{r.FirstMipDifference}");
+                samples++;before+=r.LegacyRasterMs;after+=r.FastRasterMs;
+            }
+            if(samples<16)throw new InvalidOperationException("insufficient successful actual image pairs");
+            GD.Print($"[board-raster-proof] PASS samples={samples} SS=3 identical base+mips native oldMs={before:F3} fastMs={after:F3} elapsedMs={watch.Elapsed.TotalMilliseconds:F3}");
+            GetTree().Quit(0);
+        }
+        catch(Exception ex){GD.PushError("[board-raster-proof] FAIL "+ex.Message);GetTree().Quit(3);}
+    }
+
+    internal async void RunArtPrefetchProofForShot()
+    {
+        async System.Threading.Tasks.Task Frame()=>await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);
+        async System.Threading.Tasks.Task WaitWall(double seconds)
+        {
+            var sw=System.Diagnostics.Stopwatch.StartNew();
+            while(sw.Elapsed.TotalSeconds<seconds)await Frame();
+        }
+        try
+        {
+            DisplayServer.WindowSetVsyncMode(DisplayServer.VSyncMode.Disabled);Engine.MaxFps=0;
+            SetBattleBackdropForShot(0);_battleBackdrop.SetMotionEnabled(false,persist:false);
+            if(_artPrefetchOwned)CardArtLoader.EndBattlePrefetch();
+            _artPrefetchOwned=false;
+            var defs=_myDeck.Cards.Select(x=>_ctrl.State.CardDefOf(x.cardId)).Where(d=>d!=null)
+                .DistinctBy(d=>d.CardId).OrderBy(d=>d.CardId).Take(12).ToArray();
+            if(defs.Length<8)throw new InvalidOperationException("not enough actual deck art");
+            string[] HashTextures(List<Texture2D> textures)
+            {
+                var hashes=new List<string>();
+                foreach(var tex in textures)
+                {
+                    using var img=tex.GetImage();
+                    if(img==null||img.IsEmpty()||!img.HasMipmaps())
+                        throw new InvalidOperationException("actual full quality texture/mipmap missing");
+                    hashes.Add(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(img.GetData())));
+                }
+                return hashes.ToArray();
+            }
+            async System.Threading.Tasks.Task<List<Texture2D>> DisplayCards(string label)
+            {
+                var textures=new List<Texture2D>();BattleFrameTrace.Start();await Frame();
+                foreach(var d in defs)
+                {
+                    using(BattleFrameTrace.Measure("probe.artVisibility"))
+                    {
+                        int art=d.ArtCardId>0?d.ArtCardId:d.CardId;
+                        var tex=CardArtLoader.Load(art,d.PackId);
+                        if(tex==null)throw new InvalidOperationException("selected real card art unavailable");
+                        // Board and CardVisualWidget use two different pack
+                        // key forms. The exact same resolved PNG must share.
+                        var boardTexture=CardArtLoader.Load(art);
+                        if(!ReferenceEquals(tex,boardTexture))throw new InvalidOperationException("resolved-path dedup mismatch");
+                        textures.Add(tex);
+                    }
+                    await WaitWall(.055);
+                }
+                await WaitWall(.20);
+                GD.Print(BattleFrameTrace.StopAndReport(label));
+                return textures;
+            }
+            CardArtLoader.ClearCache();await WaitWall(.20);
+            var cold=await DisplayCards("same12.cold");
+            var coldHash=HashTextures(cold);cold.Clear();
+            CardArtLoader.ClearCache();CardArtLoader.BeginBattlePrefetch();_artPrefetchOwned=true;
+            BattleFrameTrace.Start();await Frame();
+            foreach(var d in defs)QueueVisibleArt(d,false);
+            await WaitWall(3);
+            GD.Print(BattleFrameTrace.StopAndReport("same12.prefetch-warmup"));
+            var warm=await DisplayCards("same12.prefetched");
+            var warmHash=HashTextures(warm);
+            if(!coldHash.SequenceEqual(warmHash))throw new InvalidOperationException("prefetch changed texture pixels");
+            GD.Print($"[art-prefetch-proof] PASS identical {defs.Length} full mipmapped textures SHA, shared explicit/implicit path; actual card IDs={string.Join(",",defs.Select(d=>d.CardId))}");
+            GetTree().Quit(0);
+        }
+        catch(Exception ex)
+        {
+            GD.Print(BattleFrameTrace.StopAndReport("art-proof-failed"));
+            GD.PushError("[art-prefetch-proof] FAIL "+ex.Message);GetTree().Quit(3);
+        }
+    }
+
+    internal async void RunFrameTraceForShot(bool active)
+    {
+        async System.Threading.Tasks.Task Frame()=>await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);
+        async System.Threading.Tasks.Task WaitWall(double seconds)
+        {
+            var sw=System.Diagnostics.Stopwatch.StartNew();
+            while(sw.Elapsed.TotalSeconds<seconds)await Frame();
+        }
+        try
+        {
+            DisplayServer.WindowSetVsyncMode(DisplayServer.VSyncMode.Disabled);
+            Engine.MaxFps=0;
+            SetBattleBackdropForShot(0);
+            if(!active)
+            {
+                bool crestBench=Array.Exists(OS.GetCmdlineUserArgs(),a=>a=="--trace-balth-crest");
+                if(crestBench)
+                {
+                    var st=_ctrl.State;var balth=st.CardDefOf(10153140);
+                    if(balth?.CrestDef==null)throw new InvalidOperationException("real countdown crest missing");
+                    var crest=st.GainCrest(balth.CardId,balth.Name,0,balth.CrestDef);
+                    if(crest==null||crest.Zone!=ZoneRef.CrestArea||_ctrl.Board(0).Count!=5||_ctrl.Board(1).Count!=5)
+                        throw new InvalidOperationException("controlled public crest/full board missing");
+                    _lastEventIdx=st.EventLog.Count;ResetBoardAnimations();Rebuild();
+                    GD.Print("[frame-crest-bench] actual Balth countdown crest and 5+5 board");
+                }
+                foreach(bool moving in crestBench?new[]{false}:new[]{false,true})
+                {
+                    _battleBackdrop.SetMotionEnabled(moving,persist:false);
+                    await WaitWall(1.5);
+                    BattleFrameTrace.Start();
+                    await WaitWall(crestBench?12:21);
+                    GD.Print(BattleFrameTrace.StopAndReport(crestBench?"full-board.crest":moving?"full-board.dynamic":"full-board.static"));
+                }
+            }
+            else
+            {
+                _battleBackdrop.SetMotionEnabled(true,persist:false);
+                await WaitWall(1);
+                int windows=1;
+                var winArg=Array.Find(OS.GetCmdlineUserArgs(),a=>a.StartsWith("--trace-windows=",StringComparison.Ordinal));
+                if(winArg!=null&&int.TryParse(winArg.Substring(16),out int chosen))windows=Math.Clamp(chosen,1,3);
+                int totalMoves=0;
+                for(int window=0;window<windows&&!_ctrl.IsFinished;window++)
+                {
+                BattleFrameTrace.Start();
+                var sw=System.Diagnostics.Stopwatch.StartNew();
+                int moves=0;
+                // Ordinary match controller, actual legal actions, including
+                // real card plays and the opponent's native turn. Optional
+                // consecutive bounded windows never restart the live match.
+                while(sw.Elapsed.TotalSeconds<35&&!_ctrl.IsFinished)
+                {
+                    if(_ctrl.IsMyTurn&&!_seq.Busy&&!IsInputBlocked)
+                    {
+                        using(BattleFrameTrace.Measure("probe.playerAction"))
+                        {
+                            RuntimeEntity candidate;
+                            using(BattleFrameTrace.Measure("probe.findLegalCandidate"))
+                                candidate=_ctrl.Hand(0).FirstOrDefault(c=>c.Def?.Kind==ShadowverseFan.KernelV3.Ast.CardKind.Follower&&
+                                    _ctrl.State.EffectiveCost(c)<=_ctrl.State.ReadCounter(0,_ctrl.State.Schema.Counter("pp"))&&_ctrl.Board(0).Count<5);
+                            bool played=false;
+                            if(candidate!=null)
+                                using(BattleFrameTrace.Measure("probe.tryPlayCallback"))
+                                    played=_ctrl.TryPlayCard(candidate,out _);
+                            if(played){moves++;Rebuild();}
+                            else
+                            {
+                                using(BattleFrameTrace.Measure("probe.endTurnCallback"))_ctrl.EndTurn();
+                                Rebuild();moves++;
+                            }
+                        }
+                    }
+                    await Frame();
+                }
+                GD.Print(BattleFrameTrace.StopAndReport(windows==1?"normal-action-and-opponent":$"normal-window-{window+1}"));
+                totalMoves+=moves;
+                GD.Print($"[frame-trace] active window={window+1}/{windows} moves={moves} turn={_ctrl.State.TurnNumber} totalMoves={totalMoves}");
+                }
+            }
+            DumpPrefetchLifecycleForShot();
+            GD.Print("[frame-trace] PASS actual game wall-clock capture, no movie/fixed fps");
+            GetTree().Quit(0);
+        }
+        catch(Exception ex)
+        {
+            GD.Print(BattleFrameTrace.StopAndReport("failed"));
+            GD.PushError("[frame-trace] FAIL "+ex.Message);GetTree().Quit(3);
+        }
+    }
+
+    public void RunFaithForShot(string mode)
+    {
+        void Missing(string reason)
+        {
+            GD.PushError("[faith-shot] MISSING " + reason);
+            GetTree().Quit(3);
+        }
+        var st = _ctrl?.State;
+        if (st == null || !_ctrl.IsDirectorMode) { Missing("director state"); return; }
+        if (_ctrl.IsInMulligan) _ctrl.ConfirmPlayerMulligan(Array.Empty<RuntimeEntity>());
+        if (_ctrl.IsInMulligan) _ctrl.ConfirmPlayerMulligan(Array.Empty<RuntimeEntity>());
+        if (_ctrl.IsInMulligan || st.ActivePlayer != 0) { Missing("playing seat 0"); return; }
+        _ctrl.SyncDirectorActivePerspective();
+        var faith = st.FindFaith(0);
+        if (faith == null || faith.Def?.ArtCardId != 10624120) { Missing("real Idmeta faith"); return; }
+
+        // Isolated screenshot starting conditions only; no fake ability events.
+        st.TurnNumber = 7;
+        st.WriteCounter(0, st.Schema.Counter("ep"), 2);
+        st.WriteCounter(0, st.Schema.Counter("sep"), 2);
+        st.WriteCounter(0, st.Schema.Counter("pp"), 3);
+        st.WriteCounter(0, st.Schema.Counter("faith"), 5);
+        var unit = st.SpawnCard(10624120, ZoneRef.Board, 0);
+        var enhance = st.SpawnCard(10621110, ZoneRef.Hand, 0);
+        if (unit == null || enhance == null || !_ctrl.Runner.Turns.CanEvolve(0, unit))
+        { Missing("legal evolve context"); return; }
+        _lastEventIdx = st.EventLog.Count;
+        ResetBoardAnimations();
+        Rebuild();
+        if (mode == "evolve-actions") { _actionPanel.ShowForEntity(unit); GD.Print("[faith-shot] PASS legal evolve controls"); return; }
+        if (mode == "faith-before") { _actionPanel.ShowForEntity(faith); GD.Print("[faith-shot] PASS initial faith=5"); return; }
+
+        var countBefore = st.GrantedCounterAbilities.Count;
+        if (!_ctrl.Runner.Evolve(unit, false) || _ctrl.Runner.IsWaitingForInput)
+        { Missing("real manual evolve"); return; }
+        var grants = st.GrantedCounterAbilities.Skip(countBefore).Where(g => g.playerId == 0 && g.ctr.Name == "faith").ToList();
+        if (grants.Count != 1 || st.ReadCounter(0, st.Schema.Counter("faith")) != 0)
+        { Missing("faith payment and real grant"); return; }
+        var grant = grants[0].ab;
+        GD.Print("[faith-shot] PASS manual evolve, real faith paid 5, attached=1");
+        Rebuild();
+        if (mode == "faith-attached") { _actionPanel.ShowForEntity(faith); return; }
+
+        int attack = unit.Attack, life = unit.Life;
+        if (!_ctrl.Runner.PlayCard(enhance) || _ctrl.Runner.IsWaitingForInput)
+        { Missing("real enhanced follower play"); return; }
+        var history = unit.EffectHistory.FirstOrDefault(h => ReferenceEquals(h.SourceAbility, grant)
+            && ReferenceEquals(h.SourceCard, faith.Def));
+        if (!enhance.PlayedWithEnhance || unit.Attack != attack + 1 || unit.Life != life + 1 || history == null)
+        { Missing("enhance +1/+1 or exact real faith instance history"); return; }
+        GD.Print("[faith-shot] PASS real enhancement, faith grant triggered, unit +1/+1, exact source instance");
+        Rebuild();
+        if (mode == "faith-source" && !_actionPanel.OpenFaithInfluenceForShot(unit, grant))
+            Missing("open precise source inspector");
+    }
 
     public void SpawnBadgeDemo()
     {
@@ -4044,8 +6555,7 @@ public partial class BattleScreenRoot : Control
 
         // 与 SpawnBoardDemo 同理：推游标必须在 Rebuild 之前。
         _lastEventIdx = _ctrl.State.EventLog.Count;
-        _seq.Clear();
-        _anims.ClearAll();
+        ResetBoardAnimations();
         Rebuild();
     }
 
@@ -4069,8 +6579,9 @@ public partial class BattleScreenRoot : Control
     // ComputeSlotTopLeft（算「槽位左上角」用于位移补算）与 LayoutBattlefield
     // （真正摆放 HBoxContainer）必须共用同一组常量 ——
     // 早先一个写 96f、一个写 64f，导致攻击/破坏时视觉替身瞬间下跳 32 像素。
-    private const float FoeRowGap = 104f;
-    private const float AllyRowGap = 64f;
+    private const int UnitSpacing = 26;
+    private const float FoeRowGap = 80f;
+    private const float AllyRowGap = 96f;
     private const float HandTrayBottomGap = 8f;
     private const float RightColumnRightMargin = 245f;
 
@@ -4089,6 +6600,7 @@ public partial class BattleScreenRoot : Control
     /// </summary>
     private void LayoutBattlefield()
     {
+        using var frameTrace=BattleFrameTrace.Measure("rebuild.layout");
         var vp = GetEffectiveViewportSize();
 
         // 浮窗栈锚在左下角纹章区正上方，跟随视口高度。
@@ -4100,26 +6612,21 @@ public partial class BattleScreenRoot : Control
             BattlefieldCanvas.ArenaCenter.X * sx,
             BattlefieldCanvas.ArenaCenter.Y * sy);
 
-        const float LeaderHalfW = 120f;
-
         if (_foeLeader != null)
         {
-            _foeLeader.Position = new Vector2(
-                arena.X - LeaderHalfW, -LeaderMedallionWidget.DomeTopY);
+            _foeLeader.PlaceAtViewportEdge(arena.X, vp.Y);
             var ldr1 = _ctrl?.Leader(1 - _ctrl.MyPlayerId);
             if (ldr1 != null)
-                _unitCenters[ldr1.EntityId] = _foeLeader.Position + new Vector2(LeaderHalfW, 58f);
+                _unitCenters[ldr1.EntityId] = _foeLeader.PortraitCenterInParent;
         }
 
         if (_allyLeader != null)
         {
             // 我方主战者距窗口底部距离恒定（FlatEdgeY = 112px）
-            _allyLeader.Position = new Vector2(
-                arena.X - LeaderHalfW,
-                vp.Y - LeaderMedallionWidget.FlatEdgeY);
+            _allyLeader.PlaceAtViewportEdge(arena.X, vp.Y);
             var ldr0 = _ctrl?.Leader(_ctrl.MyPlayerId);
             if (ldr0 != null)
-                _unitCenters[ldr0.EntityId] = _allyLeader.Position + new Vector2(LeaderHalfW, 54f);
+                _unitCenters[ldr0.EntityId] = _allyLeader.PortraitCenterInParent;
         }
 
         if (_replayBar != null && IsInstanceValid(_replayBar))
@@ -4158,15 +6665,11 @@ public partial class BattleScreenRoot : Control
             _pageBtn.Position = new Vector2(52f, vp.Y - 408f);
         }
 
-        float boardW = 700f * sx;
+        float boardW = Mathf.Max(700f * sx, BoardUnitWidget.UnitW * 5 + UnitSpacing * 4);
         float boardX = arena.X - boardW * 0.5f;
         float halfUnit = BoardUnitWidget.UnitH * 0.5f;
 
-        // 两排棋子的竖直偏移**不对称**：
-        //   敌方可以贴中线往上，我方必须给「出牌判定线」留出空间。
-        // 720p 下原先是 ±96，我方底边落在 510，而出牌线在 500 ——
-        // 随从压进了拖牌时的提示区域，蓝框一亮就盖住半张卡。
-        // 现在把我方那排上收，底边与判定线保持 24px 间隔。
+        // Board rows are mirrored about the viewport midpoint; the shared drop line follows the allied row.
         float foeGap = FoeRowGap * sy;
         float allyGap = AllyRowGap * sy;
 
@@ -4191,10 +6694,198 @@ public partial class BattleScreenRoot : Control
     }
 
 
+    public bool HideLeadersForOutlineProbe()
+    {
+        if (_allyLeader == null || _foeLeader == null) return false;
+        foreach (Control leader in new Control[] { _foeLeader, _allyLeader })
+        {
+            GD.Print($"[leader-outline] control={leader.GetType().Name} pos={leader.Position} size={leader.Size} scale={leader.Scale} globalRect={leader.GetGlobalRect()} clip={leader.ClipContents}");
+            for (Node n = leader.GetParent(); n != null; n = n.GetParent())
+                if (n is Control control)
+                    GD.Print($"[leader-outline] parent={control.GetType().Name} rect={control.GetGlobalRect()} clip={control.ClipContents} visible={control.IsVisibleInTree()}");
+            leader.Hide();
+        }
+        return true;
+    }
+
+
+    private void UpdateBackdropModeButton()
+    {
+        if (_backdropModeBtn != null && _battleBackdrop != null)
+            _backdropModeBtn.Text = _battleBackdrop.MotionEnabled ? "动景" : "静景";
+    }
+
+    // Runs only on the explicit DevShot entry: one ordinary local battle,
+    // same full board and hand throughout; real wall-clock, no fixed FPS.
+    internal async void RunBattleVideoBenchmarkForShot()
+    {
+        void Check(bool ok, string why) { if (!ok) throw new InvalidOperationException(why); }
+        async System.Threading.Tasks.Task Frame() => await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        async System.Threading.Tasks.Task Warm(double seconds)
+        {
+            var watch=System.Diagnostics.Stopwatch.StartNew();
+            while (watch.Elapsed.TotalSeconds < seconds) await Frame();
+        }
+        string StateStamp() => $"{_ctrl.State.TurnNumber}/{_ctrl.State.EventLog.Count}/"
+            + string.Join(",", _ctrl.Board(0).Select(x=>x.EntityId)) + "/"
+            + string.Join(",", _ctrl.Board(1).Select(x=>x.EntityId)) + "/"
+            + string.Join(",", _ctrl.Hand(0).Select(x=>x.EntityId)) + "/"
+            + string.Join(",", _ctrl.Hand(1).Select(x=>x.EntityId));
+        void Shot(string suffix)
+        {
+            string arg = Array.Find(OS.GetCmdlineUserArgs(), a => a.StartsWith("--shot="));
+            if (arg == null) return;
+            string f=arg.Substring(7);
+            string dest=System.IO.Path.Combine(System.IO.Path.GetDirectoryName(f) ?? "",
+                System.IO.Path.GetFileNameWithoutExtension(f)+"-"+suffix+".png");
+            Check(GetViewport().GetTexture().GetImage().SavePng(dest)==Error.Ok,"battle screenshot");
+        }
+        string FrameHash()
+        {
+            var texture=_battleBackdrop.VideoFrame;
+            Check(texture != null && texture.GetWidth()==1280 && texture.GetHeight()==720,"missing live battle frame");
+            using var image=texture.GetImage();
+            Check(image != null && !image.IsEmpty(),"empty battle frame");
+            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(image.GetData()));
+        }
+        async System.Threading.Tasks.Task SetMode(bool dynamic)
+        {
+            if (_battleBackdrop.MotionEnabled != dynamic)
+            {
+                // Real GUI toggle, not just a private setter. Input path is identical
+                // to the player's button and must not touch battle state.
+                var pos=GetViewport().GetFinalTransform()*_backdropModeBtn.GetGlobalRect().GetCenter();
+                Input.ParseInputEvent(new InputEventMouseMotion { Position=pos, GlobalPosition=pos });
+                Input.ParseInputEvent(new InputEventMouseButton { Position=pos, GlobalPosition=pos,
+                    ButtonIndex=MouseButton.Left, Pressed=true, ButtonMask=MouseButtonMask.Left });
+                Input.FlushBufferedEvents(); await Frame();
+                Input.ParseInputEvent(new InputEventMouseButton { Position=pos, GlobalPosition=pos,
+                    ButtonIndex=MouseButton.Left, Pressed=false });
+                Input.FlushBufferedEvents(); await Frame();
+            }
+            Check(_battleBackdrop.MotionEnabled==dynamic,"actual motion toggle failed");
+            // Move off UI before timing so hover draw state is identical in both modes.
+            Input.ParseInputEvent(new InputEventMouseMotion { Position=new Vector2(1,1), GlobalPosition=new Vector2(1,1) });
+            Input.FlushBufferedEvents();
+        }
+        async System.Threading.Tasks.Task Sample(int profile, bool dynamic, int block, string stamp)
+        {
+            await SetMode(dynamic);
+            await Warm(1.2);
+            Check(!dynamic || _battleBackdrop.VideoReady,"video decoder did not become ready");
+            Check(dynamic || !_battleBackdrop.VideoReady,"static mode still decodes");
+            Check(StateStamp()==stamp,"battle state changed before measure");
+            string before=dynamic ? FrameHash() : "";
+            using var proc=System.Diagnostics.Process.GetCurrentProcess();
+            proc.Refresh();
+            double cpuStart=proc.TotalProcessorTime.TotalSeconds;
+            long wsStart=proc.WorkingSet64, wsPeak=wsStart, pvStart=proc.PrivateMemorySize64, pvPeak=pvStart;
+            var times=new List<double>(1000);
+            var watch=System.Diagnostics.Stopwatch.StartNew(); double last=0,memMark=0;
+            long startMs=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            while (watch.Elapsed.TotalSeconds < 3.0)
+            {
+                await Frame();
+                double now=watch.Elapsed.TotalSeconds;
+                times.Add((now-last)*1000); last=now;
+                if (now-memMark>=.45) { proc.Refresh(); wsPeak=Math.Max(wsPeak,proc.WorkingSet64); pvPeak=Math.Max(pvPeak,proc.PrivateMemorySize64); memMark=now; }
+            }
+            long endMs=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            double seconds=last;
+            proc.Refresh(); double cpu=proc.TotalProcessorTime.TotalSeconds-cpuStart;
+            long wsEnd=proc.WorkingSet64,pvEnd=proc.PrivateMemorySize64;
+            times.Sort();
+            double Quant(double f)=>times[Math.Clamp((int)Math.Ceiling(times.Count*f)-1,0,times.Count-1)];
+            double videoMem=Performance.GetMonitor(Performance.Monitor.RenderVideoMemUsed);
+            Check(StateStamp()==stamp,"battle state changed during test");
+            if (dynamic) Check(_battleBackdrop.VideoReady && before!=FrameHash(),"battle picture did not animate");
+            string mode=dynamic?"dynamic":"static";
+            GD.Print(FormattableString.Invariant($"[battle-video-bench] profile={profile} mode={mode} block={block} frames={times.Count} seconds={seconds:F4} fps={times.Count/seconds:F2} meanMs={seconds*1000/times.Count:F3} p50Ms={Quant(.5):F3} p95Ms={Quant(.95):F3} p99Ms={Quant(.99):F3} cpuCores={cpu/seconds:F3} wsStart={wsStart} wsEnd={wsEnd} wsPeak={wsPeak} privateStart={pvStart} privateEnd={pvEnd} privatePeak={pvPeak} godotVideoMem={videoMem:F0} startMs={startMs} endMs={endMs}"));
+            Shot($"profile{profile}-{mode}-{block}");
+        }
+        try
+        {
+            Check(_ctrl != null && !_ctrl.IsDirectorMode && _ctrl.IsMyTurn && !_ctrl.IsInMulligan,"ordinary battle not ready");
+            Check(_ctrl.Board(0).Count==5 && _ctrl.Board(1).Count==5,"full battle fixture missing");
+            DisplayServer.WindowSetVsyncMode(DisplayServer.VSyncMode.Disabled);
+            Engine.MaxFps=0;
+            await Warm(1.5);
+            string stamp=StateStamp();
+            GD.Print($"[battle-video-bench] window={GetWindow().Size} logical={Size} board=5/5 hand={_ctrl.Hand(0).Count}/{_ctrl.Hand(1).Count} vsync={DisplayServer.WindowGetVsyncMode()}");
+            for (int profile=0;profile<4;profile++)
+            {
+                Check(_battleBackdrop.SelectForShot(profile),"theme unavailable");
+                if (profile==0)
+                {
+                    await Sample(profile,false,1,stamp);await Sample(profile,true,2,stamp);
+                    await Sample(profile,true,3,stamp);await Sample(profile,false,4,stamp);
+                }
+                else if (profile%2==1)
+                {
+                    await Sample(profile,true,1,stamp);await Sample(profile,false,2,stamp);
+                }
+                else
+                {
+                    await Sample(profile,false,1,stamp);await Sample(profile,true,2,stamp);
+                }
+            }
+            // Prove the 16-second 0.5x stream actually loops once in the real board.
+            Check(_battleBackdrop.SelectForShot(0),"gold theme unavailable");
+            await SetMode(true);await Warm(.8);
+            double previous=_battleBackdrop.VideoPosition;
+            bool wrapped=false;
+            var loopWatch=System.Diagnostics.Stopwatch.StartNew();
+            while(loopWatch.Elapsed.TotalSeconds<20)
+            {
+                await Frame();double now=_battleBackdrop.VideoPosition;
+                if(previous>14 && now<1)
+                {
+                    Check(_battleBackdrop.VideoReady,"battle loop lost decoder");
+                    GD.Print(FormattableString.Invariant($"[battle-video-bench] loop {previous:F3}->{now:F3} ready=true"));
+                    Shot("loop");wrapped=true;break;
+                }
+                previous=now;
+            }
+            Check(wrapped && StateStamp()==stamp,"loop or board integrity failed");
+            GD.Print("[battle-video-bench] PASS 10 paired performance blocks, four themes, actual motion toggle, unchanged normal battle, 16-second loop");
+            GetTree().Quit(0);
+        }
+        catch(Exception ex) { GD.PushError("[battle-video-bench] FAIL "+ex.Message); GetTree().Quit(3); }
+    }
+
+    internal void SetBattleBackdropForShot(int profile)
+    {
+        if (_battleBackdrop == null || (profile >= 0 && !_battleBackdrop.SelectForShot(profile)))
+        {
+            GD.PushError($"[battle-backdrop] unavailable profile {profile}");
+            GetTree().Quit(3);
+            return;
+        }
+        GD.Print($"[battle-backdrop] actual profile={_battleBackdrop.Profile} ({(profile < 0 ? "normal random selection" : "fixed visual test only")})");
+    }
+
+    public void ShowDropZoneForShot()
+    {
+        if (_field == null) return;
+        var vp = GetEffectiveViewportSize();
+        var lowerEdge = (BattlefieldCanvas.ArenaCenter.Y + AllyRowGap) * vp.Y / DesignH + BoardUnitWidget.UnitH * .5f;
+        GD.Print($"[drop-zone-shot] boardBottom={lowerEdge:F1}, inputBoundary={PlayLineY:F1}, handTop={vp.Y - HandTrayBottomGap - 126f - 14f:F1}");
+        _field.IsDraggingPlayCard = true;
+        _field.QueueRedraw();
+    }
+
     public void SpawnBoardDemo()
     {
         if (_ctrl?.State == null) return;
-        var ids = new[] { 10001120, 10001110, 10001130, 10002120 };
+        // DevShot-only layout fixture: visibly populated evolution gauges on both seats.
+        _ctrl.State.TurnNumber = 7;
+        foreach (int pid in new[] { 0, 1 })
+        {
+            _ctrl.State.WriteCounter(pid, _ctrl.Schema.Counter("ep"), 2);
+            if (_ctrl.State.Rules.SuperEvolutionEnabled)
+                _ctrl.State.WriteCounter(pid, _ctrl.Schema.Counter("sep"), 2);
+        }
+        var ids = new[] { 10001120, 10001110, 10001130, 10002120, 10001120 };
         for (int i = 0; i < ids.Length; i++)
         {
             // EnteredTurn 设为上一回合，解除召唤失调 ——
@@ -4221,9 +6912,125 @@ public partial class BattleScreenRoot : Control
         // 之后即使 _anims.Clear() 清了轨道，控件身上的 _motion 缓存
         // 仍停在 Alpha=0 —— 第 0 帧整排随从全是隐形的。
         _lastEventIdx = _ctrl.State.EventLog.Count;
-        _seq.Clear();
-        _anims.ClearAll();
+        ResetBoardAnimations();
         Rebuild();
+    }
+
+    // Use the ordinary battle scene (not Director/preview controls).
+    internal void RunNormalHandInputForShot()
+    {
+        if (_ctrl == null || _ctrl.IsDirectorMode) { GetTree().Quit(3); return; }
+        if (_ctrl.IsInMulligan) _ctrl.ConfirmPlayerMulligan(Array.Empty<RuntimeEntity>());
+        if (_ctrl.IsInMulligan || !_ctrl.IsMyTurn) { GetTree().Quit(3); return; }
+        var st = _ctrl.State;
+        st.TurnNumber = 7;
+        st.WriteCounter(0, st.Schema.Counter("max_pp"), 10);
+        st.WriteCounter(0, st.Schema.Counter("pp"), 7);
+        RunHandInputProbe();
+    }
+
+    // DevShot-only real input probe: events travel through Godot's input and
+    // GUI dispatch, rather than calling SetHandExpanded, BindHandCardClicks or TryPlayCard.
+    private async void RunHandInputProbe()
+    {
+        void Check(bool ok, string why)
+        {
+            if (!ok) throw new InvalidOperationException(why);
+        }
+        async System.Threading.Tasks.Task Frames(int n)
+        {
+            for (int i = 0; i < n; i++) await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        }
+        // ParseInputEvent uses window-local physical coordinates. Convert
+        // from the actual control geometry so canvas_items DPI is respected.
+        Vector2 ToWindow(Vector2 position) => GetViewport().GetFinalTransform() * position;
+        void Move(Vector2 position, bool pressed = false)
+        {
+            position = ToWindow(position);
+            Input.ParseInputEvent(new InputEventMouseMotion
+            {
+                Position = position, GlobalPosition = position,
+                ButtonMask = pressed ? MouseButtonMask.Left : (MouseButtonMask)0
+            });
+            Input.FlushBufferedEvents();
+        }
+        void Button(Vector2 position, bool pressed)
+        {
+            position = ToWindow(position);
+            Input.ParseInputEvent(new InputEventMouseButton
+            {
+                Position = position, GlobalPosition = position, ButtonIndex = MouseButton.Left,
+                Pressed = pressed, ButtonMask = pressed ? MouseButtonMask.Left : (MouseButtonMask)0
+            });
+            Input.FlushBufferedEvents();
+        }
+        async System.Threading.Tasks.Task Click(Vector2 pos)
+        {
+            Move(pos); Button(pos, true); await Frames(1); Button(pos, false); await Frames(25);
+        }
+        try
+        {
+            var st = _ctrl.State;
+            while (_ctrl.Hand(0).Count < 9)
+                Check(st.SpawnCard(10001120, ZoneRef.Hand, 0) != null, "cannot spawn real follower");
+            _lastEventIdx = st.EventLog.Count;
+            ResetBoardAnimations(); Rebuild(); await Frames(25);
+            Check(!_handExpanded && _handHitRects.Count == 9, "initial collapsed hand");
+            var vp = GetEffectiveViewportSize();
+            float idleWidth = _handRect.Size.X;
+            GD.Print($"[hand-input] collapsed viewport={vp} window={GetWindow().Size} inputTransform={GetViewport().GetFinalTransform()} tray={_handRect} card={_handWidgets[0].Size}");
+            var enemyFrame = _foeLeader.FrameInParent;
+            var ownFrame = _allyLeader.FrameInParent;
+            Check(enemyFrame.Size.IsEqualApprox(ownFrame.Size) && Mathf.IsEqualApprox(enemyFrame.Position.Y, vp.Y - ownFrame.End.Y), "leader frame parity");
+            GD.Print($"[leader-frame-live] enemy={enemyFrame} own={ownFrame} viewport={vp} window={GetWindow().Size} rowCenters={FoeRowGap+AllyRowGap:F1} unitH={BoardUnitWidget.UnitH:F1}");
+            SaveNormalHandShot("collapsed");
+
+            await Click(_handWidgets[^1].GetGlobalRect().GetCenter());
+            Check(_handExpanded && _handAnim > .99f, "mouse click did not expand");
+            float expandedWidth = _handRect.Size.X;
+            Check(expandedWidth >= idleWidth + 300f * vp.X / DesignW, "expanded tray still constrained");
+            Check(Mathf.Abs(_handWidgets[0].Size.X - 146f) < 1f && Mathf.Abs(_handWidgets[0].Size.Y - 193f) < 1f, "expanded card size");
+            GD.Print($"[hand-input] expanded via mouse viewport={vp} tray={_handRect} card={_handWidgets[0].Size} deltaWidth={expandedWidth-idleWidth:F1}");
+            SaveNormalHandShot("expanded");
+
+            await Click(new Vector2(250f * vp.X / DesignW, 360f * vp.Y / DesignH));
+            Check(!_handExpanded && _handAnim < .01f, "blank mouse click did not collapse");
+            GD.Print($"[hand-input] collapsed via blank click tray={_handRect}");
+            await Click(_handWidgets[^1].GetGlobalRect().GetCenter());
+            Check(_handExpanded && _handAnim > .99f, "second click did not re-expand");
+
+            // The last follower is visibly on top of its covered neighbor.
+            var last = _handWidgets[^1].GetGlobalRect();
+            var previous = _handWidgets[^2].GetGlobalRect();
+            var pick = last.Position + new Vector2(5f, last.Size.Y * .48f);
+            if (vp.X <= 1500f) Check(previous.HasPoint(pick), "overlapping-card fixture invalid");
+            var intended = _handHitRects[^1].Card;
+            int board = _ctrl.Board(0).Count, old = st.EventLog.Count;
+            Move(pick); Button(pick, true); await Frames(2);
+            Check(_draggingPlay && _draggingCard?.EntityId == intended.EntityId, "mouse selected wrong top card");
+            var drop = new Vector2(vp.X * .79f, PlayLineY - 50f);
+            Move(drop, true); await Frames(8);
+            Check(_dragFollow && _dragGhost != null, "mouse motion did not start real drag preview");
+            Button(drop, false); await Frames(48);
+            Check(!_draggingPlay && !_dragFollow && _ctrl.Board(0).Count == board + 1, "mouse release did not play follower");
+            Check(st.EventLog.Skip(old).Any(e => e.Kind == CoreEvent.OnPlay && e.Subject?.EntityId == intended.EntityId), "wrong native OnPlay entity");
+            GD.Print($"[hand-input] PASS mouse expand/collapse/re-expand/drag/drop actualCard={intended.EntityId} board={board}->{_ctrl.Board(0).Count}");
+        }
+        catch (Exception ex)
+        {
+            GD.PushError("[hand-input] FAIL " + ex.Message);
+            GetTree().Quit(3);
+        }
+    }
+
+    private void SaveNormalHandShot(string suffix)
+    {
+        var shot = OS.GetCmdlineUserArgs().FirstOrDefault(a => a.StartsWith("--shot="));
+        if (shot == null) return;
+        var path = shot.Substring(7);
+        var result = GetViewport().GetTexture().GetImage().SavePng(System.IO.Path.Combine(
+            System.IO.Path.GetDirectoryName(path) ?? "", System.IO.Path.GetFileNameWithoutExtension(path) + "-" + suffix + ".png"));
+        if (result != Error.Ok) throw new InvalidOperationException("save hand-input evidence: " + result);
     }
 
     public void SetHandExpanded(bool v) { _handExpanded = v; RebuildHand(); }

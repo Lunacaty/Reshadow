@@ -108,8 +108,10 @@ public static class FogOfWarSanitizer
                 ObjectEntityId = ev.Object?.EntityId ?? -1,
                 Amount = ev.Amount,
                 SecondaryAmount = ev.SecondaryAmount,
+                VisualAbilityDamage = ev.Kind == CoreEvent.OnDamaged ? ev.VisualAbilityDamage : null,
                 CounterName = ev.CounterName ?? "",
                 KnockedBackBySuperEvolve = ev.KnockedBackBySuperEvolve,
+                IsManualEvolve = ev.IsManualEvolve,
             });
         }
 

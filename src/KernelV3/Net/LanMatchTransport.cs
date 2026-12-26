@@ -75,6 +75,13 @@ public sealed class AuthoritativeMatchHost : IDisposable
     private bool _matchStarted;
     private int _frozenFirst;
 
+    // 联机外置主战清单与共有性校验
+    private readonly HashSet<string> _hostAvailableLeaders = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _guestAvailableLeaders = new(StringComparer.OrdinalIgnoreCase);
+    private bool _guestLeadersReported;
+    private string _hostLeaderId = "";
+    private string _guestLeaderId = "";
+
     /// <summary>双方牌组合法、客机已连入、双方都已准备，且尚未开局。</summary>
     public bool CanStartMatch { get { lock (_gate) return CanStartMatchLocked(); } }
 
@@ -123,6 +130,10 @@ public sealed class AuthoritativeMatchHost : IDisposable
             _firstMode = FirstPlayerMode.HostFirst;
             _matchStarted = false;
             _frozenFirst = 0;
+            _guestAvailableLeaders.Clear();
+            _guestLeadersReported = false;
+            _hostLeaderId = hostDeck?.LeaderCharacterId ?? "";
+            _guestLeaderId = "";
             _statusNote = "房间已创建，等待客机加入";
             RebuildRoomLocked();
         }
@@ -191,19 +202,58 @@ public sealed class AuthoritativeMatchHost : IDisposable
     private bool CanStartMatchLocked()
         => !_matchStarted && _guestJoined
            && _hostDeckValid && _guestDeckValid
+           && EvaluateLeaderCheckLocked(out _, out _)
            && _hostReady && _guestReady;
 
-    /// <summary>重算 Status，保证非法牌组时强制该方 Ready=false 且 CanStartMatch=false。</summary>
+    /// <summary>
+    /// 校验联机双方所选主战是否均为双方本地共有（或均为默认纹章）。
+    /// 避免某一方未安装对方外置主战包导致缺失或版权纠纷。
+    /// </summary>
+    private bool EvaluateLeaderCheckLocked(out List<string> shared, out string message)
+    {
+        shared = _guestJoined && _guestLeadersReported
+            ? _hostAvailableLeaders.Where(id => _guestAvailableLeaders.Contains(id))
+                .OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList()
+            : _hostAvailableLeaders.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
+
+        if (!_guestJoined)
+        {
+            message = "";
+            return true;
+        }
+
+        var sharedSet = new HashSet<string>(shared, StringComparer.OrdinalIgnoreCase);
+        var missing = new List<string>();
+        if (!string.IsNullOrWhiteSpace(_hostLeaderId) && !sharedSet.Contains(_hostLeaderId))
+            missing.Add($"房主主战「{_hostLeaderId}」客机本地未安装");
+        if (!string.IsNullOrWhiteSpace(_guestLeaderId) && !sharedSet.Contains(_guestLeaderId))
+            missing.Add($"客机主战「{_guestLeaderId}」房主本地未安装");
+
+        if (missing.Count > 0)
+        {
+            message = "主战共有校验未通过：" + string.Join("；", missing) + "（请切换为双方共有主战或默认纹章）";
+            return false;
+        }
+
+        message = $"双方共有外置主战 {shared.Count} 位";
+        return true;
+    }
+
+    /// <summary>重算 Status，保证非法牌组或主战不共有时强制阻止开局。</summary>
     private void RebuildRoomLocked()
     {
         if (!_hostDeckValid) _hostReady = false;
         if (!_guestDeckValid) _guestReady = false;
+
+        bool leaderOk = EvaluateLeaderCheckLocked(out var sharedLeaders, out string leaderMsg);
 
         string status = OneLine(_statusNote);
         if (!_hostDeckValid) status = "房主牌组不合法：" + OneLine(_hostDeckError);
         else if (!_guestJoined) status = OneLine(_statusNote);
         if (_guestJoined && !_guestDeckValid)
             status = (status.Length > 0 ? status + "；" : "") + "客机牌组不合法：" + OneLine(_guestDeckError);
+        if (_guestJoined && !leaderOk)
+            status = OneLine(leaderMsg);
 
         _room = new NetRoomStateDto
         {
@@ -215,8 +265,37 @@ public sealed class AuthoritativeMatchHost : IDisposable
             GuestReady = _guestReady,
             FirstMode = _firstMode,
             ResolvedFirstPlayer = ComputeFirstPlayerLocked(),
+            HostLeaderId = OneLine(_hostLeaderId),
+            GuestLeaderId = _guestJoined ? OneLine(_guestLeaderId) : "",
+            SharedLeaderIds = sharedLeaders,
+            LeaderCheckPassed = leaderOk,
+            LeaderCheckMessage = OneLine(leaderMsg),
             Status = status,
         };
+    }
+
+    public void SetHostAvailableLeaders(IEnumerable<string> ids)
+    {
+        lock (_gate)
+        {
+            _hostAvailableLeaders.Clear();
+            if (ids != null)
+                foreach (var id in ids)
+                    if (!string.IsNullOrWhiteSpace(id))
+                        _hostAvailableLeaders.Add(id.Trim());
+        }
+        PublishRoom();
+    }
+
+    public void SetHostLeader(string leaderId)
+    {
+        lock (_gate)
+        {
+            _hostLeaderId = leaderId?.Trim() ?? "";
+            _hostReady = false;
+            _statusNote = "房主已更换主战，请重新准备";
+        }
+        PublishRoom();
     }
 
     /// <summary>把当前房间状态广播给双方（房主本地事件 + 所有已连入的客机）。</summary>
@@ -312,8 +391,38 @@ public sealed class AuthoritativeMatchHost : IDisposable
             ClientDeck = deck;
             _guestDeckError = err;
             _guestDeckValid = err.Length == 0;
+            _guestLeaderId = deck?.LeaderCharacterId ?? _guestLeaderId;
             _guestReady = false;
             _statusNote = err.Length == 0 ? "客机已更换牌组，请重新准备" : "";
+        }
+        PublishRoom();
+    }
+
+    private void ApplyGuestLeaderManifest(string csv)
+    {
+        lock (_gate)
+        {
+            _guestAvailableLeaders.Clear();
+            if (!string.IsNullOrWhiteSpace(csv))
+            {
+                foreach (var raw in csv.Split(','))
+                {
+                    string s = raw.Trim();
+                    if (s.Length > 0) _guestAvailableLeaders.Add(s);
+                }
+            }
+            _guestLeadersReported = true;
+        }
+        PublishRoom();
+    }
+
+    private void ApplyGuestLeader(string leaderId)
+    {
+        lock (_gate)
+        {
+            _guestLeaderId = leaderId?.Trim() ?? "";
+            _guestReady = false;
+            _statusNote = "客机已更换主战，请重新准备";
         }
         PublishRoom();
     }
@@ -442,6 +551,7 @@ public sealed class AuthoritativeMatchHost : IDisposable
                             _guestJoined = true;
                             _guestDeckError = "";
                             _guestDeckValid = true;
+                            _guestLeaderId = msg.Value.Deck?.LeaderCharacterId ?? "";
                             _guestReady = false;
                             _statusNote = "客机已连入房间";
                         }
@@ -457,6 +567,14 @@ public sealed class AuthoritativeMatchHost : IDisposable
                     else if (msg.Value.Kind == NetMsgKind.RoomReady && myPlayerId >= 0)
                     {
                         ApplyGuestReady(msg.Value.PlayerId != 0);
+                    }
+                    else if (msg.Value.Kind == NetMsgKind.RoomLeaderManifest && myPlayerId >= 0)
+                    {
+                        ApplyGuestLeaderManifest(msg.Value.PoolHash);
+                    }
+                    else if (msg.Value.Kind == NetMsgKind.RoomLeaderSelect && myPlayerId >= 0)
+                    {
+                        ApplyGuestLeader(msg.Value.PoolHash);
                     }
                     else if (msg.Value.Kind == NetMsgKind.Action && myPlayerId >= 0)
                     {
@@ -684,6 +802,14 @@ public sealed class AuthoritativeMatchHost : IDisposable
             {
                 int ready = line.Length > 6 && line.Substring(6).Trim() == "1" ? 1 : 0;
                 return new ParsedMsg(NetMsgKind.RoomReady) { PlayerId = ready };
+            }
+            if (line.StartsWith("LEADERS|"))
+            {
+                return new ParsedMsg(NetMsgKind.RoomLeaderManifest) { PoolHash = line.Substring(8).Trim() };
+            }
+            if (line.StartsWith("LEADER|"))
+            {
+                return new ParsedMsg(NetMsgKind.RoomLeaderSelect) { PoolHash = line.Substring(7).Trim() };
             }
         }
         catch { }

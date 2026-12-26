@@ -33,6 +33,12 @@ public sealed class ConstructedDeck
     public string LeaderClan { get; init; } = "中立";
 
     /// <summary>
+    /// 玩家为该牌组选定的主战角色 ID（与职业解耦，任何职业均可自由选择任意主战角色；
+    /// 如 "rochelle"、"angelica" 等；为空字符串时使用默认职业纹章）。
+    /// </summary>
+    public string LeaderCharacterId { get; init; } = "";
+
+    /// <summary>
     /// 当牌组里带有 AllowChosenClans（允许任选额外职业）的构筑卡时，
     /// 玩家在 UI 上选定的额外副职业列表。
     /// </summary>

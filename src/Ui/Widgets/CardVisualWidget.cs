@@ -119,8 +119,8 @@ public partial class CardVisualWidget : Control
     private string TraitDisplayName(string en)
     {
         if (string.IsNullOrEmpty(en)) return "";
-        try { return _cardPrinter?.TraitZh(en) ?? en; }
-        catch { return en; }
+        try { return TraitPresentation.Canonical(_cardPrinter?.TraitZh(en) ?? en); }
+        catch { return TraitPresentation.Canonical(en); }
     }
 
     public void Rebind(CardDef def, ShadowverseFan.KernelV3.Vm.RuntimeEntity rt, ChineseCardPrinter printer, bool showCopyPips = false)
@@ -225,21 +225,28 @@ public partial class CardVisualWidget : Control
         var font = ThemeDB.FallbackFont;
         Color clanCol = SvWbTheme.ClanColor(Card.Clan.IsValid ? Card.Clan.Name : null);
 
-        float frameL = 14f;
-        float frameR = w - 14f;
-        float frameT = 12f;
-        float frameB = h - 14f;
+        float frameL = 11f;
+        float frameR = w - 11f;
+        float frameT = 10f;
+        float frameB = h - 12f;
         float frameW = frameR - frameL;
         float frameH = frameB - frameT;
 
         DrawCardShadowAndGlow(frameL, frameT, frameW, frameH, clanCol);
         DrawOrnateOuterFrame(frameL, frameT, frameW, frameH, clanCol);
 
-        Rect2 artRect = new(frameL + 7f, frameT + 18f, frameW - 14f, frameH - 22f);
+        // Follower art meets a low bridge between the two stat badges. Non-followers
+        // reserve a separate engraved type plate instead of laying a label on the art.
+        bool follower = Card.Kind == CardKind.Follower;
+        float footerH = follower ? 8f : 24f;
+        Rect2 artRect = new(frameL + 11f, frameT + 18f, frameW - 22f, frameH - 18f - footerH);
         DrawFullBleedArtwork(artRect, clanCol, font);
 
+        var (border, _, _) = RarityPalette(Card.Rarity);
+        DrawRect(artRect.Grow(1.25f), SunCourt.Ink, false, 3.2f);
+        DrawRect(artRect, border.Lightened(.35f), false, 1.65f);
         DrawTopNameBanner(frameL, frameT, frameW, font);
-        DrawBottomOrnamentAndGem(frameL, frameB, frameW, clanCol);
+        DrawCardFooter(frameL, frameB, frameW, follower, font);
         // 实时费用：爆能/激奏/结晶时显示对应档位费，其余按实时身材。
         int shownCost = _overrideDisplayCost ?? _runtimeEntity?.Cost ?? Card.BaseCost;
         Color costColor = _playMode == ShadowverseFan.KernelV3.Battle.TurnRunner.HandPlayMode.Enhance ? new Color("FDE047")
@@ -258,8 +265,8 @@ public partial class CardVisualWidget : Control
                          : shownAtk < Card.BaseAttack ? new Color("F87171") : Colors.White;
             Color lifeCol = shownLife > Card.BaseLife ? new Color("4ADE80")
                           : shownLife < Card.BaseLife ? new Color("F87171") : Colors.White;
-            DrawBlueSwordAttackBadge(new Vector2(frameL + 12f, frameB - 14f), shownAtk, font, atkCol);
-            DrawRedShieldLifeBadge(new Vector2(frameR - 12f, frameB - 14f), shownLife, font, lifeCol);
+            SunCourt.StatBadge(this, new Vector2(frameL + 12, frameB - 14), true, shownAtk, font, atkCol, 1.45f);
+            SunCourt.StatBadge(this, new Vector2(frameR - 12, frameB - 14), false, shownLife, font, lifeCol, 1.45f);
 
             // 已公开标记：「时空掌握者」抽到时公开，手牌上要能看出来。
             if (_runtimeEntity?.IsRevealed == true)
@@ -270,10 +277,6 @@ public partial class CardVisualWidget : Control
                 DrawString(font, new Vector2(revPill.Position.X + 6f, revPill.Position.Y + 13f),
                            "公开", HorizontalAlignment.Left, -1, 10, new Color("FEF08A"));
             }
-        }
-        else
-        {
-            DrawNonFollowerKindBadge(new Vector2(w * 0.5f, frameB - 20f), font);
         }
 
         DrawMechanicBadges(frameR, frameT, font);
@@ -353,20 +356,27 @@ public partial class CardVisualWidget : Control
     private void DrawOrnateOuterFrame(float l, float t, float w, float h, Color clanCol)
     {
         Vector2[] outerPoly = BuildArchedFramePolygon(l, t, w, h, 0f);
-        Vector2[] midPoly   = BuildArchedFramePolygon(l, t, w, h, 2.5f);
-        Vector2[] innerPoly = BuildArchedFramePolygon(l, t, w, h, 6.5f);
+        Vector2[] midPoly   = BuildArchedFramePolygon(l, t, w, h, 3.5f);
+        Vector2[] innerPoly = BuildArchedFramePolygon(l, t, w, h, 10f);
 
         var (rim, metal, gem) = RarityPalette(Card.Rarity);
         int rarity = Card.Rarity;
 
         Color rimColor = _hovered ? rim.Lerp(Colors.White, 0.45f) : rim;
-        DrawColoredPolygon(outerPoly, rimColor);
+        DrawColoredPolygon(outerPoly, rim.Darkened(.35f));
+        var edge = BuildArchedFramePolygon(l, t, w, h, 1.4f);
+        DrawPolygon(edge, edge.Select((_, i) => i < 5 ? rimColor.Lightened(.42f)
+            : rimColor.Darkened(.16f)).ToArray());
 
         // 金属带仍混一点职业色：稀有度决定「贵气」，职业决定「是谁」
-        float clanMix = rarity >= 4 ? 0.18f : 0.30f;
+        float clanMix = .12f;
         Color frameMetal = metal.Lerp(clanCol, clanMix);
-        DrawColoredPolygon(midPoly, frameMetal);
-        DrawColoredPolygon(innerPoly, new Color("141020"));
+        DrawPolygon(midPoly, midPoly.Select((_, i) => i < 5 ? frameMetal.Lightened(.20f)
+            : frameMetal.Darkened(.26f)).ToArray());
+        DrawColoredPolygon(innerPoly, SunCourt.Ink);
+        DrawPolyline(ClosePoly(midPoly), rim.Lightened(.40f), 1.4f, true);
+        DrawPolyline(ClosePoly(innerPoly), metal.Darkened(.32f), 2, true);
+        DrawRarityRails(l, t, w, h, rarity, rim, metal, gem);
 
         float cx = l + w * 0.5f;
         float crownY = t + 7f;
@@ -381,6 +391,12 @@ public partial class CardVisualWidget : Control
         Color wingCol = gem.Lerp(Colors.White, 0.35f);
         DrawLine(new Vector2(cx - 32f, crownY), new Vector2(cx - 9f, crownY), wingCol, 1.5f);
         DrawLine(new Vector2(cx + 9f, crownY), new Vector2(cx + 32f, crownY), wingCol, 1.5f);
+        int rank = Math.Clamp(rarity, 1, 4);
+        for (int i = 0; i < rank; ++i)
+        {
+            for (int side = -1; side <= 1; side += 2)
+                SunCourt.Gem(this, new Vector2(cx + side * (14f + i * 8f), crownY), 2.8f, 3.9f, gem);
+        }
 
         // 虹彩专属：外圈一道流动彩色描边，四档里唯一带渐变的一档
         if (rarity >= 4)
@@ -397,6 +413,37 @@ public partial class CardVisualWidget : Control
     /// 虹彩卡的彩色描边：沿外框多边形逐段换色，凑成一圈渐变。
     /// 用逐段上色而不是真渐变，是因为 CanvasItem 没有直接的描边渐变 API。
     /// </summary>
+    // Shape as well as colour differentiates rarity, even at compact hand size.
+    private void DrawRarityRails(float l, float t, float w, float h, int rarity,
+        Color rim, Color metal, Color gem)
+    {
+        int rank = Math.Clamp(rarity, 1, 4);
+        for (int side = -1; side <= 1; side += 2)
+        {
+            float x = side < 0 ? l + 6.5f : l + w - 6.5f;
+            float y0 = t + 62f, y1 = t + h - 63f;
+            DrawLine(new(x, y0), new(x, y1), metal.Darkened(.55f), 5f, true);
+            DrawLine(new(x - side * 1.5f, y0), new(x - side * 1.5f, y1),
+                rim.Lightened(.35f), 1.35f, true);
+            for (int i = 0; i < rank; ++i)
+            {
+                float y = Mathf.Lerp(y0 + 10f, y1 - 10f, (i + .5f) / rank);
+                var p = new Vector2(x, y);
+                DrawColoredPolygon([p + new Vector2(0,-9),p + new Vector2(4.3f,-3),
+                    p + new Vector2(4.3f,3),p + new Vector2(0,9),
+                    p + new Vector2(-4.3f,3),p + new Vector2(-4.3f,-3)], rim.Darkened(.15f));
+                if (rank == 1)
+                    DrawCircle(p, 2.8f, gem, true, -1, true);
+                else if (rank == 2)
+                    DrawRect(new Rect2(p - new Vector2(2.4f, 3.4f), new Vector2(4.8f, 6.8f)), gem);
+                else
+                    SunCourt.Gem(this, p, 3.2f, 5.7f, rank == 4
+                        ? new Color[] { new("FFD1FA"), new("B1EFFF"), new("FFF3B1"), new("D5C2FF") }[i]
+                        : gem);
+            }
+        }
+    }
+
     private void DrawRainbowEdge(Vector2[] poly)
     {
         Color[] spectrum =
@@ -408,7 +455,7 @@ public partial class CardVisualWidget : Control
         for (int i = 0; i < seg; i++)
         {
             Color c = spectrum[i % spectrum.Length];
-            DrawLine(poly[i], poly[(i + 1) % seg], c, 1.8f);
+            DrawLine(poly[i], poly[(i + 1) % seg], c, 3f, true);
         }
     }
 
@@ -542,7 +589,7 @@ public partial class CardVisualWidget : Control
             new(bannerL, bannerB),
         };
 
-        DrawColoredPolygon(plaque, new Color("4C1D28"));
+        DrawPolygon(plaque, [SunCourt.Wine, SunCourt.Wine, SunCourt.Ink, SunCourt.Ink, SunCourt.Ink]);
         Vector2[] topSheen =
         {
             new(bannerL, bannerT),
@@ -551,11 +598,12 @@ public partial class CardVisualWidget : Control
             new(bannerL, bannerMidY),
         };
         DrawColoredPolygon(topSheen, new Color(1f, 0.85f, 0.88f, 0.08f));
-        DrawPolyline(ClosePoly(plaque), new Color("D8C8E8"), 1.8f);
+        var (rim, _, _) = RarityPalette(Card.Rarity);
+        DrawPolyline(ClosePoly(plaque), rim, 2.5f, true);
 
         string displayName = !string.IsNullOrWhiteSpace(Card.NameChs) ? Card.NameChs : Card.Name;
         float availW = (bannerR - 10f) - (bannerL + 22f);
-        int fontSize = 13;
+        int fontSize = 16;
         while (fontSize > 9 && font.GetStringSize(displayName, HorizontalAlignment.Left, -1, fontSize).X > availW)
             fontSize--;
 
@@ -572,146 +620,46 @@ public partial class CardVisualWidget : Control
 
     private void DrawEmeraldCostOrb(Vector2 center, float radius, int cost, Font font, Color numCol)
     {
-        DrawCircle(center + new Vector2(1.5f, 2.5f), radius + 2f, new Color(0, 0, 0, 0.6f));
-        DrawCircle(center, radius + 2.5f, new Color("92400E"));
-        DrawCircle(center, radius + 1.0f, new Color("FBBF24"));
-        DrawArc(center, radius + 1.5f, Mathf.Pi * 1.1f, Mathf.Pi * 1.9f, 24, new Color("FEF08A"), 2.0f);
-
-        DrawCircle(center, radius - 2.0f, new Color("14532D"));
-        DrawCircle(center + new Vector2(-1f, -1f), radius - 4.0f, new Color("15803D"));
-        DrawCircle(center + new Vector2(-3f, -4f), radius * 0.55f, new Color("22C55E"));
-        DrawCircle(center + new Vector2(-6f, -7f), radius * 0.22f, new Color(0.85f, 1.0f, 0.9f, 0.65f));
-
-        string txt = cost.ToString();
-        int fs = 22;
-        Vector2 sz = font.GetStringSize(txt, HorizontalAlignment.Left, -1, fs);
-        Vector2 pos = new(center.X - sz.X * 0.5f, center.Y + fs * 0.36f);
-        DrawOutlinedNumber(font, pos, txt, fs, numCol, new Color("052E16"));
+        SunCourt.Disc(this, center, radius + 3, new Color("127552"), SunCourt.Gold);
+        SunCourt.Center(this, font, cost.ToString(), center, cost > 9 ? 23 : 28, numCol, 4);
     }
 
-    private void DrawBlueSwordAttackBadge(Vector2 center, int attack, Font font, Color numCol)
+    private void DrawCardFooter(float l, float bottom, float w, bool follower, Font font)
     {
-        float cx = center.X;
-        float cy = center.Y;
-        Vector2[] swordOuter =
+        var (rim, metal, jewel) = RarityPalette(Card.Rarity);
+        float cx = l + w * .5f;
+        float x0 = l + 12f, x1 = l + w - 12f;
+
+        // The slim bridge meets the attack and defence sockets from behind.
+        // No element enters the artwork above the bottom seam.
+        var rail = new Rect2(x0, bottom - 7f, x1 - x0, 7f);
+        DrawPolygon([rail.Position, new(x1, bottom - 7f), new(x1, bottom), new(x0, bottom)],
+            [rim.Lightened(.26f), rim.Lightened(.13f), metal.Darkened(.30f), metal.Darkened(.24f)]);
+        DrawLine(new(x0, bottom - 7f), new(x1, bottom - 7f), SunCourt.Ink, 1.6f, true);
+        DrawLine(new(x0, bottom - 1f), new(x1, bottom - 1f), rim.Lightened(.40f), 1.1f, true);
+
+        if (follower)
         {
-            new(cx,        cy - 30f),
-            new(cx + 19f,  cy + 3f),
-            new(cx + 10f,  cy + 9f),
-            new(cx + 15f,  cy + 16f),
-            new(cx + 6f,   cy + 24f),
-            new(cx - 6f,   cy + 24f),
-            new(cx - 15f,  cy + 16f),
-            new(cx - 10f,  cy + 9f),
-            new(cx - 19f,  cy + 3f),
-        };
+            // Keep the middle low and quiet; the stat badges are the anchors.
+            float mid = bottom - 3.5f;
+            SunCourt.Gem(this, new(cx, mid), 5f, 2.8f, jewel);
+            DrawLine(new(cx - 35, mid), new(cx - 7, mid), rim.Lightened(.40f), 1f, true);
+            DrawLine(new(cx + 7, mid), new(cx + 35, mid), rim.Lightened(.40f), 1f, true);
+            return;
+        }
 
-        Vector2[] swordInner = ScalePolygon(swordOuter, center, 0.84f);
-        DrawColoredPolygon(swordOuter, new Color("D97706"));
-        DrawColoredPolygon(swordInner, new Color("1D4ED8"));
-
-        Vector2[] leftFacet =
-        {
-            new(cx,       cy - 25f),
-            new(cx,       cy + 20f),
-            new(cx - 5f,  cy + 20f),
-            new(cx - 12f, cy + 14f),
-            new(cx - 8f,  cy + 8f),
-            new(cx - 16f, cy + 3f),
-        };
-        DrawColoredPolygon(leftFacet, new Color("0284C7"));
-        DrawPolyline(ClosePoly(swordOuter), new Color("FDE047"), 2.0f);
-
-        string txt = attack.ToString();
-        int fs = 22;
-        Vector2 sz = font.GetStringSize(txt, HorizontalAlignment.Left, -1, fs);
-        Vector2 pos = new(cx - sz.X * 0.5f, cy + 10f);
-        DrawOutlinedNumber(font, pos, txt, fs, numCol, new Color("0F172A"));
-    }
-
-    private void DrawRedShieldLifeBadge(Vector2 center, int life, Font font, Color numCol)
-    {
-        float cx = center.X;
-        float cy = center.Y;
-        Vector2[] shieldOuter =
-        {
-            new(cx,        cy - 24f),
-            new(cx + 20f,  cy - 19f),
-            new(cx + 19f,  cy + 1f),
-            new(cx + 12f,  cy + 14f),
-            new(cx,        cy + 24f),
-            new(cx - 12f,  cy + 14f),
-            new(cx - 19f,  cy + 1f),
-            new(cx - 20f,  cy - 19f),
-        };
-
-        Vector2[] shieldInner = ScalePolygon(shieldOuter, center, 0.84f);
-        DrawColoredPolygon(shieldOuter, new Color("D97706"));
-        DrawColoredPolygon(shieldInner, new Color("991B1B"));
-
-        Vector2[] leftFacet =
-        {
-            new(cx,       cy - 20f),
-            new(cx,       cy + 20f),
-            new(cx - 10f, cy + 12f),
-            new(cx - 16f, cy + 1f),
-            new(cx - 16f, cy - 16f),
-        };
-        DrawColoredPolygon(leftFacet, new Color("DC2626"));
-        DrawPolyline(ClosePoly(shieldOuter), new Color("FDE047"), 2.0f);
-
-        string txt = life.ToString();
-        int fs = 22;
-        Vector2 sz = font.GetStringSize(txt, HorizontalAlignment.Left, -1, fs);
-        Vector2 pos = new(cx - sz.X * 0.5f, cy + 8f);
-        DrawOutlinedNumber(font, pos, txt, fs, numCol, new Color("450A0A"));
-    }
-
-    private void DrawBottomOrnamentAndGem(float frameL, float frameB, float frameW, Color clanCol)
-    {
-        float cx = frameL + frameW * 0.5f;
-        float cy = frameB - 7f;
-
-        Vector2[] bar =
-        {
-            new(cx - 42f, frameB),
-            new(cx - 28f, cy - 5f),
-            new(cx + 28f, cy - 5f),
-            new(cx + 42f, frameB),
-        };
-        DrawColoredPolygon(bar, new Color("CBD5E1").Lerp(clanCol, 0.25f));
-        DrawPolyline(ClosePoly(bar), new Color("F8FAFC"), 1.2f);
-
-        Vector2[] gemSetting =
-        {
-            new(cx, cy - 9f),
-            new(cx + 9f, cy),
-            new(cx, cy + 9f),
-            new(cx - 9f, cy),
-        };
-        Vector2[] gemCore =
-        {
-            new(cx, cy - 6.5f),
-            new(cx + 6.5f, cy),
-            new(cx, cy + 6.5f),
-            new(cx - 6.5f, cy),
-        };
-        DrawColoredPolygon(gemSetting, new Color("FBBF24"));
-        DrawColoredPolygon(gemCore, new Color("E11D48").Lerp(clanCol, 0.35f));
-    }
-
-    private void DrawNonFollowerKindBadge(Vector2 center, Font font)
-    {
-        string label = Card.Kind == CardKind.Spell ? "✦ 法 术 ✦" : "⛩ 护 符 ⛩";
-        int fs = 11;
-        Vector2 sz = font.GetStringSize(label, HorizontalAlignment.Left, -1, fs);
-        Rect2 pill = new(center.X - sz.X * 0.5f - 10f, center.Y - 10f, sz.X + 20f, 18f);
-        DrawRect(pill, new Color(0.08f, 0.10f, 0.18f, 0.88f));
-        DrawRect(pill, new Color("FDE68A"), filled: false, width: 1.2f);
-        // 卡种铭牌同样走整句渐变（188 号文档 缺陷二 ③）。
-        SvWbTheme.DrawGradientString(this, font,
-            new Vector2(center.X - sz.X * 0.5f, center.Y + 3f), label, fs,
-            new Color("FEF9C3"), new Color("FBBF24"));
+        // Enamel nameplate belongs to the bottom frame, below the full art aperture.
+        float top = bottom - 23f, foot = bottom - 7f;
+        Vector2[] plate = [new(x0, top), new(x1, top), new(x1 - 7, foot), new(x0 + 7, foot)];
+        Color enamel = Card.Kind == CardKind.Spell ? new("182237") : new("30271F");
+        DrawPolygon(plate, [enamel.Lightened(.14f), enamel.Lightened(.14f),
+            enamel.Darkened(.22f), enamel.Darkened(.22f)]);
+        DrawPolyline(ClosePoly(plate), rim.Lightened(.40f), 1.25f, true);
+        float y = (top + foot) * .5f;
+        string label = Card.Kind == CardKind.Spell ? "法术" : "护符";
+        SunCourt.Center(this, font, label, new(cx, y), 12, new Color("FFF0CE"), 2);
+        SunCourt.Gem(this, new(cx - 28f, y), 3.5f, 3.5f, jewel);
+        SunCourt.Gem(this, new(cx + 28f, y), 3.5f, 3.5f, jewel);
     }
 
     private void DrawMechanicBadges(float frameR, float frameT, Font font)
@@ -763,22 +711,6 @@ public partial class CardVisualWidget : Control
                        txt, HorizontalAlignment.Left, -1, 11,
                        _inDeckCount >= cap ? SvWbTheme.AccentGold : SvWbTheme.AccentCyan);
         }
-    }
-
-    private void DrawOutlinedNumber(Font font, Vector2 pos, string text, int fontSize, Color fg, Color outline)
-    {
-        Vector2[] offsets = { new(-1.5f, 0), new(1.5f, 0), new(0, -1.5f), new(0, 1.5f), new(1.5f, 1.5f) };
-        foreach (var off in offsets)
-            DrawString(font, pos + off, text, HorizontalAlignment.Left, -1, fontSize, outline);
-        DrawString(font, pos, text, HorizontalAlignment.Left, -1, fontSize, fg);
-    }
-
-    private static Vector2[] ScalePolygon(Vector2[] poly, Vector2 pivot, float scale)
-    {
-        var res = new Vector2[poly.Length];
-        for (int i = 0; i < poly.Length; i++)
-            res[i] = pivot + (poly[i] - pivot) * scale;
-        return res;
     }
 
     private static Vector2[] ClosePoly(Vector2[] poly)

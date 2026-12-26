@@ -10,10 +10,7 @@ using ShadowverseFan.Ui.Theme;
 namespace ShadowverseFan.Ui.Battle;
 
 /// <summary>
-/// 战场底层画布：中央暖沙石板竞技场 + 四周暗石外环 +
-/// 双方 5 格纹章圆槽 + 区域计数条 + 出牌投放区高亮 + 攻击瞄准箭头。
-///
-/// 全部用 _Draw 矢量绘制 —— 没有 assets/ 时也能出画面。
+/// 日照石庭、纹章槽、双方区域计数和拖放提示。
 /// </summary>
 public partial class BattlefieldCanvas : Control
 {
@@ -31,6 +28,27 @@ public partial class BattlefieldCanvas : Control
     public Vector2 AimTarget { get; set; }
 
     public event Action<RuntimeEntity> OnCrestClicked;
+
+    public const float CrestHitRadius = 24f;
+    private readonly Dictionary<(long id, int entry), float> _crestPulses = new();
+
+    public void PulseCrest(EntityRef source)
+    {
+        _crestPulses[(source.EntityId, source.EntrySerial)] = 1f;
+        QueueRedraw();
+    }
+
+    public override void _Process(double delta)
+    {
+        if (_crestPulses.Count == 0) return;
+        foreach (var key in _crestPulses.Keys.ToArray())
+        {
+            float value = _crestPulses[key] - (float)delta / .68f;
+            if (value <= 0f) _crestPulses.Remove(key);
+            else _crestPulses[key] = value;
+        }
+        QueueRedraw();
+    }
 
     // 敌方右上 5 个纹章圆槽（上 3 下 2）
     public static readonly Vector2[] EnemyCrestCenters =
@@ -98,42 +116,35 @@ public partial class BattlefieldCanvas : Control
         if (sz.X <= 0 || sz.Y <= 0) return;
         var font = ThemeDB.FallbackFont;
 
-        // 1. 外围暗石与林木
-        DrawRect(new Rect2(0, 0, sz.X, sz.Y), new Color("1B2A26"));
-        DrawCircle(new Vector2(sz.X * 0.10f, sz.Y * 0.22f), 300f, new Color("2E4A3A"));
-        DrawCircle(new Vector2(sz.X * 0.92f, sz.Y * 0.78f), 280f, new Color("264034"));
-
-        // 按实际视口缩放竞技场，使它与 LayoutBattlefield 摆的棋子对齐
         float sx = sz.X / 1280f;
         float sy = sz.Y / 720f;
-
-        // 2. 中央暖沙竞技场（外暗内明的对比是这块的灵魂）
         Vector2 arena = new(ArenaCenter.X * sx, ArenaCenter.Y * sy);
-        DrawEllipse(arena, 470f * sx, 285f * sy, new Color("6E8560") { A = 0.45f });
-        DrawEllipse(arena, 420f * sx, 250f * sy, new Color("C9AE86"));
-        DrawEllipse(arena, 368f * sx, 208f * sy, new Color("E0CCA6"));
-        DrawLine(new Vector2(arena.X - 355f * sx, arena.Y - 22f * sy),
-                 new Vector2(arena.X + 355f * sx, arena.Y - 22f * sy),
-                 new Color(0.48f, 0.39f, 0.28f, 0.30f), 2.0f);
+        // 对齐场地的日轮与两排随从，边缘渐暗让手牌和指挥列更清楚。
+        // The dedicated backdrop sibling paints the art and ambient particles.
+        // This canvas remains above it for crests, hit targets and card backs.
 
         if (IsDraggingPlayCard)
         {
-            var dropZone = new Rect2(arena.X - 345f * sx, arena.Y - 177f * sy,
-                                     700f * sx, 315f * sy);
-            DrawRect(dropZone, new Color(0.0f, 0.90f, 1.0f, 0.13f));
-            DrawRect(dropZone, SvWbTheme.AccentCyan, false, 2.5f);
+            float top = arena.Y - 177f * sy;
+            float bottom = BattleScreenRoot.PlayLineYFor(sz.Y);
+            var dropZone = new Rect2(arena.X - 345f * sx, top,
+                                     700f * sx, Mathf.Max(1f, bottom - top));
+            SunCourt.Plaque(this, dropZone, new Color("FFE59E33"), new Color("FFF1AC"), 26);
+            SunCourt.Star(this, dropZone.Position, 9, SunCourt.Light);
+            SunCourt.Star(this, dropZone.End, 9, SunCourt.Light);
         }
 
         if (Controller?.State == null) return;
 
-        DrawCrestCluster(1, GetEnemyCrestCenters(sz), font);
-        DrawCrestCluster(0, GetAllyCrestCenters(sz), font);
+        int me = Controller.MyPlayerId, foe = 1 - me;
+        DrawCrestCluster(foe, GetEnemyCrestCenters(sz), font);
+        DrawCrestCluster(me, GetAllyCrestCenters(sz), font);
 
         // 敌方信息栏固定右上角；我方信息栏固定在距窗口底部 54px 处，两侧均显示 手牌 / 牌库 / 墓场
-        DrawZoneCounterBar(1, new Rect2(sz.X - 238f, 18f, 218f, 34f), true, font);
-        DrawZoneCounterBar(0, new Rect2(68f, sz.Y - 54f, 218f, 34f), true, font);
+        DrawZoneCounterBar(foe, new Rect2(sz.X - 238f, 18f, 218f, 34f), true, font);
+        DrawZoneCounterBar(me, new Rect2(68f, sz.Y - 54f, 218f, 34f), true, font);
 
-        DrawEnemyHandBacks(Controller.Hand(1).Count, new Vector2(265f, 4f), font);
+        DrawEnemyHandBacks(Controller.Hand(foe).Count, new Vector2(265f, 4f), font);
 
         // 3. 攻击瞄准箭头（最上层）
         if (IsDraggingAttack)
@@ -144,35 +155,6 @@ public partial class BattlefieldCanvas : Control
         //    让人一眼知道「现在这一下点击会作用到哪」。
         if (IsAiming)
             DrawAimDashedLine(AimTarget);
-    }
-
-    /// <summary>56 段单位圆的 (cos, sin)，进程内只算一次。</summary>
-    private static readonly Vector2[] UnitCircle56 = BuildUnitCircle(56);
-
-    private static Vector2[] BuildUnitCircle(int seg)
-    {
-        var pts = new Vector2[seg];
-        for (int i = 0; i < seg; i++)
-        {
-            float a = i * Mathf.Tau / seg;
-            pts[i] = new Vector2(Mathf.Cos(a), Mathf.Sin(a));
-        }
-        return pts;
-    }
-
-    /// <summary>复用的顶点缓冲：_Draw 每帧都跑，不能再 new。</summary>
-    private readonly Vector2[] _ellipsePts = new Vector2[56];
-
-    private void DrawEllipse(Vector2 c, float rx, float ry, Color col)
-    {
-        // 每帧 new Vector2[56] 是纯垃圾：三个椭圆就是 168 个对象，
-        // 拖拽手牌时每帧都跑。单位圆预先算好，只做缩放平移写入复用缓冲。
-        for (int i = 0; i < _ellipsePts.Length; i++)
-        {
-            var u = UnitCircle56[i];
-            _ellipsePts[i] = new Vector2(c.X + u.X * rx, c.Y + u.Y * ry);
-        }
-        DrawColoredPolygon(_ellipsePts, col);
     }
 
     /// <summary>
@@ -234,10 +216,18 @@ public partial class BattlefieldCanvas : Control
         for (int i = 0; i < centers.Length; i++)
         {
             Vector2 c = centers[i];
-            DrawCircle(c, 22f, new Color(0.14f, 0.18f, 0.16f, 0.62f));
-            DrawArc(c, 22f, 0, Mathf.Tau, 24, new Color(0.45f, 0.52f, 0.48f, 0.40f), 1.5f);
-
-            if (i >= crests.Count) continue;
+            DrawCircle(c + new Vector2(0, 2), 25f, new Color("160B08D0"), true, -1, true);
+            DrawCircle(c, 24f, new Color("5C3825"), true, -1, true);
+            DrawArc(c, 24f, 0, Mathf.Tau, 48, new Color("DBB579B0"), 1.5f, true);
+            DrawCircle(c, 21f, new Color("2A1715A8"), true, -1, true);
+            DrawArc(c, 20f, 0, Mathf.Tau, 48, new Color("9C7047A4"), 1f, true);
+            for (int q = 0; q < 4; q++)
+                SunCourt.Gem(this, c + Vector2.Up.Rotated(q * Mathf.Pi / 2f) * 23, 1.6f, 2.2f, new Color("DBB57999"));
+            if (i >= crests.Count)
+            {
+                SunCourt.Star(this, c, 5, new Color("F9E2B360"));
+                continue;
+            }
             var ent = crests[i];
             if (ent == null) continue;
 
@@ -268,7 +258,21 @@ public partial class BattlefieldCanvas : Control
                     15, SvWbTheme.GradGold.Light, SvWbTheme.GradGold.Main);
             }
 
-            DrawArc(c, 22f, 0, Mathf.Tau, 28, new Color("FDE047"), 2.5f);
+            bool faithOutline = ent.IsFaith || ent.Def?.Kind == ShadowverseFan.KernelV3.Ast.CardKind.Faith;
+            Color accent = faithOutline ? new Color("CBB4F5") : SunCourt.Gold;
+            DrawArc(c, 21.8f, 0, Mathf.Tau, 48, accent, 2.2f, true);
+            DrawArc(c, 23.6f, -Mathf.Pi * .9f, -.15f, 24, SunCourt.Light, 1.5f, true);
+            SunCourt.Gem(this, c + Vector2.Up * 23, 3.5f, 3.3f, accent);
+            if (_crestPulses.TryGetValue((ent.EntityId, ent.EntrySerial), out float pulse))
+            {
+                float age = 1f - pulse;
+                float glow = pulse * (.68f + .32f * Mathf.Cos(age * Mathf.Tau * 2));
+                DrawCircle(c, 28f, new Color(accent, glow * .14f), true, -1, true);
+                DrawArc(c, 25f + age * 7f, 0, Mathf.Tau, 48, new Color(SunCourt.Light, pulse), 3.5f, true);
+                DrawArc(c, 23f, 0, Mathf.Tau, 48, new Color(accent, glow), 4f, true);
+                for (int q = 0; q < 4; q++)
+                    SunCourt.Star(this, c + Vector2.Up.Rotated(q * Mathf.Pi / 2f + age) * (25 + age * 6), 3f, new Color(SunCourt.Light, glow));
+            }
 
             // 右下角数值角标：吟唱倒计时或信仰值
             int badgeVal = 0;
@@ -313,8 +317,8 @@ public partial class BattlefieldCanvas : Control
 
     private void DrawZoneCounterBar(int playerId, Rect2 r, bool showHand, Font font)
     {
-        DrawRect(r, new Color(0.06f, 0.08f, 0.08f, 0.88f));
-        DrawRect(r, new Color(0.40f, 0.44f, 0.40f, 0.65f), false, 1f);
+        SunCourt.Plaque(this, r, new Color("301918ED"), SunCourt.Gold);
+        SunCourt.Gem(this, new Vector2(r.End.X - 15, r.GetCenter().Y), 3, 5, SunCourt.Gold);
 
         // 直接读列表长度：EnumerateZone 会建枚举器 + LINQ Count，
         // _Draw 每帧跑两次，属于纯开销。
@@ -351,20 +355,19 @@ public partial class BattlefieldCanvas : Control
             float x = origin.X + i * step;
             var r = new Rect2(x, origin.Y, cw, ch);
 
-            // 深酒红底 + 鎏金描边
-            DrawRect(r, new Color("3B1220"));
-            DrawRect(r, new Color("B45309"), false, 1.6f);
-
-            // 中心菱形背纹
-            Vector2 c = new(x + cw * 0.5f, origin.Y + ch * 0.5f);
-            Vector2[] gem =
+            if (SunCourt.FlowArt("03_card_back") is {} back)
             {
-                new(c.X, c.Y - 12f), new(c.X + 9f, c.Y),
-                new(c.X, c.Y + 12f), new(c.X - 9f, c.Y),
-            };
-            DrawPolyline(new[] { gem[0], gem[1], gem[2], gem[3], gem[0] },
-                         new Color("FCD34D") { A = 0.75f }, 1.4f);
-            DrawCircle(c, 3f, new Color("FCD34D") { A = 0.55f });
+                DrawTextureRect(back, r, false);
+                continue;
+            }
+            SunCourt.Plaque(this, r, SunCourt.Ink, SunCourt.Bronze, 4);
+            SunCourt.Plaque(this, r.Grow(-3), new Color("69212B"), SunCourt.Gold, 7);
+            Vector2 c = r.GetCenter();
+            DrawArc(c, 14, 0, Mathf.Tau, 32, SunCourt.Gold, 1, true);
+            DrawArc(c, 11, 0, Mathf.Tau, 32, SunCourt.Bronze, 1, true);
+            SunCourt.Star(this, c, 10, SunCourt.Gold);
+            SunCourt.Gem(this, c + Vector2.Up * 21, 3, 5, SunCourt.Gold);
+            SunCourt.Gem(this, c + Vector2.Down * 21, 3, 5, SunCourt.Gold);
         }
 
         if (count > 9)
@@ -386,8 +389,9 @@ public partial class BattlefieldCanvas : Control
         Vector2 sz = Size;
         if (sz.X <= 0 || sz.Y <= 0) return;
 
-        if (TryHitCrest(mb.Position, GetAllyCrestCenters(sz), 0)) return;
-        TryHitCrest(mb.Position, GetEnemyCrestCenters(sz), 1);
+        if (Controller == null) return;
+        if (TryHitCrest(mb.Position, GetAllyCrestCenters(sz), Controller.MyPlayerId)) return;
+        TryHitCrest(mb.Position, GetEnemyCrestCenters(sz), 1 - Controller.MyPlayerId);
     }
 
     /// <summary>命中某个纹章圆槽就派发事件并吃掉这次点击。</summary>
@@ -395,7 +399,7 @@ public partial class BattlefieldCanvas : Control
     {
         for (int i = 0; i < centers.Length; i++)
         {
-            if (at.DistanceTo(centers[i]) > 22f) continue;
+            if (at.DistanceTo(centers[i]) > CrestHitRadius) continue;
 
             var crests = Controller?.Crests(playerId);
             if (crests != null && i < crests.Count && crests[i] != null)

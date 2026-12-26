@@ -35,5 +35,5 @@ renderer/rendering_method="gl_compatibility"
 renderer/rendering_method.mobile="gl_compatibility"
 # 2D 多重采样抗锯齿：卡框圆角、图标边缘、棋子多边形裁剪不再起锯齿
 anti_aliasing/quality/msaa_2d=2
-# 默认纹理过滤改为 Linear Mipmap：大图缩到手牌/棋子时由硬件做三线性平滑采样
+# 默认纹理过滤为 Linear Mipmap（2）；UI 根节点叠加 LinearWithMipmapsAnisotropic 各向异性过滤
 textures/canvas_textures/default_texture_filter=2

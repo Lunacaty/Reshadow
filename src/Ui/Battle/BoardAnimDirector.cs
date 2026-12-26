@@ -50,6 +50,8 @@ public sealed class BoardAnimDirector
         public readonly List<Anim> Running = new();
         /// <summary>独立的布局重排补间通道，避免被攻击/受击/离场动画的 Running.Clear 误杀，也避免多次 Rebuild 叠加互相抢写。</summary>
         public Anim LayoutAnim;
+        public Vector2 LayoutStart, LayoutTarget;
+        public bool HoldingAim;
     }
 
     /// <summary>
@@ -71,6 +73,13 @@ public sealed class BoardAnimDirector
 
     private long _aimingEntity = -1;
     private float _aimPhase;
+    internal Func<long, float, float, (float lift, float scale)> SafeAimPose;
+    private void ApplyAimPose(long id, Track track, float lift, float scale)
+    {
+        var pose = SafeAimPose?.Invoke(id, lift, scale) ?? (lift, scale);
+        track.Motion.Offset = new Vector2(0f, -pose.Item1);
+        track.Motion.Scale = pose.Item2;
+    }
 
     /// <summary>
     /// 无条件动画：玩家按住随从准备攻击选目标时，随从立即上浮并呼吸浮动。
@@ -86,8 +95,7 @@ public sealed class BoardAnimDirector
         _aimingEntity = entityId;
         _aimPhase = 0f;
         var t = TrackOf(entityId);
-        t.Motion.Offset = new Vector2(0f, -18f);
-        t.Motion.Scale = 1.06f;
+        ApplyAimPose(entityId, t, 9f, 1.025f);
         t.Motion.Alpha = 1f;
     }
 
@@ -117,16 +125,17 @@ public sealed class BoardAnimDirector
     {
         _aimingEntity = -1;
         var t = TrackOf(entityId);
-        t.Motion.Offset = new Vector2(0f, -22f);
-        t.Motion.Scale = 1.06f;
+        t.HoldingAim = true;
+        ApplyAimPose(entityId, t, 12f, 1.035f);
         t.Motion.Alpha = 1f;
     }
 
-    /// <summary>攻击动画播完后清除浮空偏移（仍保留 LayoutOffset）。</summary>
+    /// <summary>浮层接管攻击时清除原棋子的瞄准偏移，保留布局轨道。</summary>
     public void ClearAimingPeak(long entityId)
     {
         if (_tracks.TryGetValue(entityId, out var t))
         {
+            t.HoldingAim = false;
             t.Motion.Offset = Vector2.Zero;
             t.Motion.Scale = 1f;
             t.Motion.FlipX = 0f;
@@ -134,7 +143,21 @@ public sealed class BoardAnimDirector
         }
     }
 
-    /// <summary>取消拖拽攻击时，平滑从浮空态落回常态（保留 LayoutOffset）。</summary>
+    // 攻击中断时从浮层的最后一帧接回原棋子，或由离场动画直接接管。
+    public void ReleaseHover(long id, Vector2 offset, float scale, bool leaving)
+    {
+        var t = TrackOf(id);
+        t.Motion.Offset = offset;
+        t.Motion.Scale = scale;
+        if (leaving) return;
+        Play(id, new Anim(0.14f, Ease.OutCubic, v =>
+        {
+            t.Motion.Offset = offset * (1f - v);
+            t.Motion.Scale = Mathf.Lerp(scale, 1f, v);
+        }));
+    }
+
+    /// <summary>取消拖拽时平滑落回，保留布局轨道。</summary>
     public void ReleaseAimingSmooth()
     {
         long eid = _aimingEntity;
@@ -180,6 +203,15 @@ public sealed class BoardAnimDirector
     }
 
 
+    /// <summary>容器重建换了坐标原点，整条轨道平移，保留当前补间进度。</summary>
+    public void RebaseLayout(long entityId, Vector2 delta)
+    {
+        var t = TrackOf(entityId);
+        t.Motion.LayoutOffset += delta;
+        t.LayoutStart += delta;
+        t.LayoutTarget += delta;
+    }
+
     /// <summary>
     /// 把随从**视觉上钉在旧槽位**：控件已经在新槽位，用 LayoutOffset 把它拉回去。
     ///
@@ -194,33 +226,26 @@ public sealed class BoardAnimDirector
         t.Motion.LayoutOffset = oldTopLeft - newTopLeft;
     }
 
-    /// <summary>
-    /// 离场动画播完后调用：把钉住的随从用 0.22s OutCubic 滑到新槽位。
-    ///
-    /// 曲线与时长对应 CSS 的「transition: transform .22s cubic-bezier(.22,1,.36,1)」，
-    /// 起步快、收尾缓，观感是「被吸过去」而不是机械匀速。
-    /// </summary>
-    public void PlayLayoutReflow(IEnumerable<long> entityIds, float duration = 0.22f)
+    /// <summary>只有布局轨道写入 LayoutOffset，入场、进化、瞄准等动作均叠加在它上面。</summary>
+    public void PlayLayoutReflowTo(Dictionary<long, Vector2> targetOffsets, float duration = 0.22f)
     {
-        if (entityIds == null) return;
-        foreach (var id in entityIds)
+        foreach (var (id, target) in targetOffsets)
         {
-            if (!_tracks.TryGetValue(id, out var t)) continue;
+            var t = TrackOf(id);
+            if (t.LayoutAnim != null && t.LayoutTarget == target) continue;
             Vector2 start = t.Motion.LayoutOffset;
-            if (start.LengthSquared() < 1f)
+            t.LayoutStart = start;
+            t.LayoutTarget = target;
+            if (start.IsEqualApprox(target))
             {
                 t.LayoutAnim = null;
-                t.Motion.LayoutOffset = Vector2.Zero;
+                t.Motion.LayoutOffset = target;
                 continue;
             }
 
-            t.LayoutAnim = new Anim(duration, Ease.OutCubic, v =>
-            {
-                t.Motion.LayoutOffset = start * (1f - v);
-            }, () =>
-            {
-                t.Motion.LayoutOffset = Vector2.Zero;
-            });
+            t.LayoutAnim = new Anim(duration, Ease.OutCubic,
+                v => t.Motion.LayoutOffset = t.LayoutStart.Lerp(t.LayoutTarget, v),
+                () => t.Motion.LayoutOffset = t.LayoutTarget);
         }
     }
 
@@ -238,9 +263,8 @@ public sealed class BoardAnimDirector
         {
             var aiming = TrackOf(_aimingEntity);
             _aimPhase += dt;
-            float bob = Mathf.Sin(_aimPhase * 6.5f) * 5.5f;
-            aiming.Motion.Offset = new Vector2(0f, -18f + bob);
-            aiming.Motion.Scale = 1.06f;
+            float bob = Mathf.Sin(_aimPhase * 6.5f) * 1.5f;
+            ApplyAimPose(_aimingEntity, aiming, 9f - bob, 1.025f);
             aiming.Motion.Alpha = 1f;
         }
 
@@ -265,6 +289,11 @@ public sealed class BoardAnimDirector
                 }
             }
 
+            // 预操作可能发生在入场或受击途中。其他轨道的收尾不能让已松手的棋子提前落下。
+            if (t.HoldingAim)
+            {
+                ApplyAimPose(kv.Key, t, 12f, 1.035f);
+            }
             if (t.Running.Count == 0 && t.LayoutAnim == null && t.Motion.IsIdle && kv.Key != _aimingEntity)
             {
                 (finished ??= new List<long>()).Add(kv.Key);
@@ -287,6 +316,7 @@ public sealed class BoardAnimDirector
         t.Running.Clear();
         t.Motion = new UnitMotion
         {
+            LayoutOffset = t.Motion.LayoutOffset,
             Offset = new Vector2(0f, height),
             Scale = 1f,
             FlipX = 0f,
@@ -294,7 +324,6 @@ public sealed class BoardAnimDirector
         };
     }
 
-    /// <summary>入场：从座位下方钻出。</summary>
     /// <summary>身材增益/减益弹跳：buff 时向上膨胀发光，否则下压收缩。</summary>
     public void PlayStatPulse(long entityId, bool isBuff)
     {
@@ -313,125 +342,109 @@ public sealed class BoardAnimDirector
     public void PlayEnter(long entityId, float height = 124f)
     {
         var t = TrackOf(entityId);
-        // 192 号文档 3-B：Clear 会杀掉正在跑的槽位重排，
-        // 这里像 PlayEvolve 一样先把残余偏移抓下来，在入场过程中顺滑归零。
-        Vector2 startLayoutOffset = t.Motion.LayoutOffset;
         t.Running.Clear();
 
         Play(entityId, new Anim(0.28f, Ease.OutBack, v =>
         {
             if (_aimingEntity == entityId) return;
-            float lk = Mathf.Clamp(v, 0f, 1f);
-            t.Motion.LayoutOffset = startLayoutOffset * (1f - lk);
             t.Motion.Offset = new Vector2(0f, height * (1f - v));
             t.Motion.Alpha = Mathf.Clamp(v * 2.0f, 0f, 1f);
             t.Motion.Scale = 1f;
         }, () =>
         {
-            if (_aimingEntity != entityId) t.Motion = UnitMotion.Idle;
+            if (_aimingEntity != entityId) ResetKeepLayout(t);
         }));
     }
 
-    /// <summary>普通破坏/消失离场：原地缩小、上浮并淡出。</summary>
-    public void PlayLeave(long entityId, Action onDone = null)
+    /// <summary>让离场动作本身占用队列时间，最后一帧才可以释放槽位。</summary>
+    public Anim CreateDeparture(long entityId, bool knock, Func<Vector2> travel)
     {
-        var t = TrackOf(entityId);
-        t.Running.Clear();
-
-        Play(entityId, new Anim(0.26f, Ease.InCubic, v =>
+        bool started = false;
+        Vector2 offset = default, delta = default;
+        float scale = 1f;
+        return new Anim(knock ? 0.36f : 0.26f, knock ? Ease.InQuad : Ease.InCubic, v =>
         {
-            t.Motion.Scale = Mathf.Max(0.15f, 1f - v * 0.75f);
-            t.Motion.Alpha = Mathf.Clamp(1f - v, 0f, 1f);
-            t.Motion.Offset = new Vector2(0f, -v * 20f);
-        }, () =>
-        {
-            ResetKeepLayout(t);
-            onDone?.Invoke();
-        }));
+            var t = TrackOf(entityId);
+            if (!started)
+            {
+                started = true;
+                t.Running.Clear();
+                offset = t.Motion.Offset;
+                scale = t.Motion.Scale;
+                delta = travel();
+            }
+            t.Motion.Offset = offset + delta * v;
+            t.Motion.Scale = Mathf.Lerp(scale, knock ? 0.8f : 0.25f, v);
+            t.Motion.FlipX = knock ? v * 0.25f : 0f;
+            t.Motion.Alpha = knock ? Mathf.Clamp((1f - v) / 0.15f, 0f, 1f) : 1f - v;
+        });
     }
 
     /// <summary>进化 / 超进化（阻塞性）：升空 → 顶点翻面 → 砸落。</summary>
-    /// <param name="keepPinnedLayout">
-    /// 若本侧还有待入场随从（例如进化时召唤随从，将在进化结束后统一 TriggerBoardReflow），
-    /// 进化期间必须保持钉在旧槽位（LayoutOffset 不提前归零），避免进化棋子单独左移撞到左侧未移动的同伴身上。
-    /// </param>
-    public void PlayEvolve(long entityId, bool super, bool keepPinnedLayout = false)
+    public bool IsTrackRunning(long entityId)
+        => _tracks.TryGetValue(entityId, out var t) && t.Running.Count > 0;
+
+    public void PlayEvolve(long entityId, bool super, float duration = 0.72f,
+                           Action onFlipMidpoint = null, Action onFinished = null)
     {
         var t = TrackOf(entityId);
-
-        Vector2 startLayoutOffset = t.Motion.LayoutOffset;
         t.Running.Clear();
 
-        float rise = super ? 92f : 74f;
+        float dur = Mathf.Max(0.58f, duration);
+        float rise = super ? 112f : 92f;
+        float peakScale = super ? 1.28f : 1.22f;
+        bool midFired = false;
 
-        Play(entityId, new Anim(0.58f, Ease.Linear, v =>
+        Play(entityId, new Anim(dur, Ease.Linear, v =>
         {
             t.Motion.Alpha = 1f;
 
-            if (keepPinnedLayout)
+            // 三段同步节奏：
+            //   [0.00 ~ 0.30] 上浮并蓄力放大（仍显示未进化态），与主战出框同步；
+            //   [0.30 ~ 0.62] 高空高速翻转，在正中侧身瞬间 (v=0.46) 切换为进化态 + 爆发进化光效；
+            //   [0.62 ~ 1.00] 展示进化新姿并平滑落下着陆，与主战收回拱框同帧完成！
+            if (v < 0.30f)
             {
-                t.Motion.LayoutOffset = startLayoutOffset;
-            }
-            else
-            {
-                // 前 42%（升空阶段）把旧槽位偏移插值归零，
-                // 砸落结束时 LayoutOffset 已经是 0，不会被 ResetKeepLayout 锁死。
-                float layoutT = Mathf.Clamp(v / 0.42f, 0f, 1f);
-                t.Motion.LayoutOffset = startLayoutOffset * (1f - Ease.OutCubic(layoutT));
-            }
-
-            if (v < 0.42f)
-            {
-                float k = Ease.OutCubic(v / 0.42f);
+                float k = Ease.OutCubic(v / 0.30f);
                 t.Motion.Offset = new Vector2(0f, -rise * k);
-                t.Motion.FlipX = Ease.InOutCubic(k) * 0.5f;
-                t.Motion.Scale = 1f + 0.12f * k;
-            }
-            else if (v < 0.58f)
-            {
-                float k = (v - 0.42f) / 0.16f;
-                t.Motion.Offset = new Vector2(0f, -rise);
-                t.Motion.FlipX = 0.5f + k * 0.5f;
-                t.Motion.Scale = 1.12f;
-            }
-            else
-            {
-                float k = Ease.InCubic((v - 0.58f) / 0.42f);
-                t.Motion.Offset = new Vector2(0f, -rise * (1f - k));
                 t.Motion.FlipX = 0f;
-                t.Motion.Scale = 1f + 0.12f * Mathf.Sin(k * Mathf.Pi);
+                t.Motion.Scale = 1f + (peakScale - 1f) * k;
             }
-        }, () =>
-        {
-            if (keepPinnedLayout)
+            else if (v < 0.62f)
             {
-                var kept = t.Motion.LayoutOffset;
-                t.Motion = UnitMotion.Idle;
-                t.Motion.LayoutOffset = kept;
+                float k = (v - 0.30f) / 0.32f;
+                t.Motion.Offset = new Vector2(0f, -rise - 8f * Mathf.Sin(k * Mathf.Pi));
+                t.Motion.FlipX = Ease.InOutCubic(k);
+                t.Motion.Scale = peakScale + 0.08f * Mathf.Sin(k * Mathf.Pi);
+                if (!midFired && k >= 0.50f)
+                {
+                    midFired = true;
+                    onFlipMidpoint?.Invoke();
+                }
             }
             else
             {
-                ResetKeepLayout(t);
+                if (!midFired)
+                {
+                    midFired = true;
+                    onFlipMidpoint?.Invoke();
+                }
+                float k = (v - 0.62f) / 0.38f;
+                // 前 35% 空中短暂定格展示进化形态，后 65% 平滑加速落下着陆
+                float fall = k < 0.35f ? 0f : Ease.InCubic((k - 0.35f) / 0.65f);
+                t.Motion.Offset = new Vector2(0f, -rise * (1f - fall));
+                t.Motion.FlipX = 0f;
+                t.Motion.Scale = Mathf.Lerp(peakScale, 1f, fall);
             }
-        }));
-    }
-
-    /// <summary>被超进化随从击杀：高速弹射砸向其所属主战者，撞击后碎裂。</summary>
-    public void PlayKnockToLeader(long entityId, Vector2 targetOffset, Action onDone = null)
-    {
-        var t = TrackOf(entityId);
-        t.Running.Clear();
-
-        Play(entityId, new Anim(0.36f, Ease.InQuad, v =>
-        {
-            t.Motion.Offset = targetOffset * v;
-            t.Motion.Scale = 1.05f - v * 0.25f;
-            t.Motion.FlipX = v * 0.25f;
-            t.Motion.Alpha = v < 0.85f ? 1f : Mathf.Clamp((1f - v) / 0.15f, 0f, 1f);
         }, () =>
         {
+            if (!midFired)
+            {
+                midFired = true;
+                onFlipMidpoint?.Invoke();
+            }
             ResetKeepLayout(t);
-            onDone?.Invoke();
+            onFinished?.Invoke();
         }));
     }
 

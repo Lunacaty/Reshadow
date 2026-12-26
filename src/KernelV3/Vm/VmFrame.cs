@@ -70,6 +70,9 @@ public sealed class VmFrame
 /// <summary>等待玩家做出的选择。</summary>
 public sealed record PendingChoice
 {
+    // Private engine provenance only. Card and mode declarations are read from
+    // the same immutable program used by the VM. Never serialize the program.
+    internal EffectNode PreselectionSource { get; init; }
     public int ChoiceId { get; init; }
     public ZoneScope Player { get; init; }
 
@@ -103,6 +106,20 @@ public sealed record PendingChoice
     /// 默认 false：未显式标记为预选的挂起都不许撤回。
     /// </summary>
     public bool CanCancel { get; init; }
+}
+
+// Only MatchRunner constructs these, *after* validating a declaration against
+// the original menu. An ordinary externally submitted id list stays strict.
+internal sealed class PrevalidatedAnswer : System.Collections.ObjectModel.ReadOnlyCollection<int>
+{
+    internal EffectNode Source { get; }
+    internal ChoiceKind Kind { get; }
+    internal PrevalidatedAnswer(PendingChoice choice, IReadOnlyList<int> selected)
+        : base(new List<int>(selected ?? Array.Empty<int>()))
+    {
+        Source = choice.PreselectionSource;
+        Kind = choice.Kind;
+    }
 }
 
 public enum ChoiceKind

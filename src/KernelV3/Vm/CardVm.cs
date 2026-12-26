@@ -359,19 +359,20 @@ public sealed partial class CardVm
                 bool blocked = ExecNode(node, frame);
                 if (blocked)
                 {
-                    // 发动前预选：当前作用域带着玩家已经选好的答案，
-                    // 当场调 SubmitChoice 原地消解，绝不二次弹窗。
-                    //
-                    // 关键：**不改 DoSelect / ResolveOrBlock / DoBranch 的任何一行**。
-                    // 它们需要玩家输入时全都走 Block()，恢复时全都走 SubmitChoice()。
-                    // 在这里当场 Submit 一次，等同于玩家刚刚立刻点选 ——
-                    // frame.ResolvedChoiceIp、目标绑定、模式分支压栈全部由现成逻辑完成。
-                    if (Pending != null
-                        && frame.Scope?.PreCommittedChoices != null
-                        && frame.Scope.PreCommittedChoices.Count > 0)
+                    // The declaration was checked against an earlier menu. Resolve
+                    // only the answer for this precise instruction: other options
+                    // may have become empty or changed while paying/triggering.
+                    if (Pending != null && TakePreselection(frame, Pending.Kind) is { } answer)
                     {
-                        var preAnswer = frame.Scope.PreCommittedChoices.Dequeue();
-                        SubmitChoice(Pending.ChoiceId, preAnswer);
+                        if (Pending.Kind == ChoiceKind.SelectTarget && answer is PrevalidatedAnswer)
+                        {
+                            // Revalidate, never redirect to another hand card nor ask the
+                            // player to reselect after seeing the resolution. A lost
+                            // mandatory target fizzles; independent later nodes still run.
+                            var valid = answer.Where(Pending.Candidates.Contains).Take(Pending.MaxSelect).ToArray();
+                            ResolveValidatedChoice(valid.Length >= Pending.MinSelect ? valid : Array.Empty<int>());
+                        }
+                        else SubmitChoice(Pending.ChoiceId, answer);
                         continue;
                     }
 
@@ -488,6 +489,35 @@ public sealed partial class CardVm
                     $"选择包含重复实体：提交 {count} 项，去重后 {distinct} 项");
         }
 
+        ResolveValidatedChoice(selectedEntityIds);
+    }
+
+    // A skipped branch must not lend its preselected ids to another prompt.
+    // Legacy queues with plain ids retain the old, strict FIFO contract.
+    private static IReadOnlyList<int> TakePreselection(VmFrame frame, ChoiceKind kind, bool onlyTagged = false, bool consume = true)
+    {
+        var q = frame?.Scope?.PreCommittedChoices;
+        if (q == null || q.Count == 0 || frame.Ip < 0 || frame.Ip >= frame.Code.Count) return null;
+        var node = frame.Code[frame.Ip];
+        if (q.Peek() is not PrevalidatedAnswer)
+            return onlyTagged ? null : consume ? q.Dequeue() : q.Peek();
+        IReadOnlyList<int> result = null;
+        int n = q.Count;
+        for (int i = 0; i < n; i++)
+        {
+            var item = q.Dequeue();
+            if (result == null && item is PrevalidatedAnswer a && a.Kind == kind && ReferenceEquals(a.Source, node))
+            {
+                result = a;
+                if (consume) continue;
+            }
+            q.Enqueue(item);
+        }
+        return result;
+    }
+
+    private void ResolveValidatedChoice(IReadOnlyList<int> selectedEntityIds)
+    {
         var frame = _frames.Count > 0 ? _frames[^1] : null;
         if (frame == null) throw new VmFaultException("没有可恢复的帧");
 

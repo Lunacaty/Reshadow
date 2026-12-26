@@ -5,6 +5,7 @@ using Godot;
 using ShadowverseFan.KernelV3.Net;
 using ShadowverseFan.KernelV3.Packs;
 using ShadowverseFan.Ui.Bridge;
+using ShadowverseFan.Ui.Live2D;
 using ShadowverseFan.Ui.Theme;
 using ShadowverseFan.Ui.Widgets;
 
@@ -44,7 +45,10 @@ public partial class LanRoomView : Control
 
     private Label _poolLabel;
     private OptionButton _deckPicker;
+    private Button _leaderPickBtn;
+    private Label _leaderStatusLabel;
     private Label _opponentDeckLabel;
+    private bool _guestLeadersSent;
     private Label _readyLabel;
     private Label _firstPlayerLabel;
     private Button _hostFirstBtn;
@@ -73,6 +77,8 @@ public partial class LanRoomView : Control
 
         _host.RoomStateChanged += OnRoomState;
         _host.StartMatchRequested += OnStartMatch;
+        LeaderPortraitRegistry.Reload();
+        _host.SetHostAvailableLeaders(LeaderPortraitRegistry.GetAvailableIds());
         RefreshFromRoom(_host.RoomState);
     }
 
@@ -178,8 +184,19 @@ public partial class LanRoomView : Control
         SvWbTheme.StyleOptionPopup(_deckPicker);
         _deckPicker.ItemSelected += OnDeckSelected;
         deckRow.AddChild(_deckPicker);
+
+        _leaderPickBtn = new Button { Text = "我方主战：纹章", CustomMinimumSize = new Vector2(180, 32) };
+        SvWbTheme.StyleButton(_leaderPickBtn, customAccent: SvWbTheme.AccentGold);
+        _leaderPickBtn.Pressed += OnPickLeaderPressed;
+        deckRow.AddChild(_leaderPickBtn);
         root.AddChild(deckRow);
         RefreshDeckPicker();
+
+        _leaderStatusLabel = new Label { Text = "主战共有校验：等待双方同步…" };
+        _leaderStatusLabel.AddThemeFontSizeOverride("font_size", 12);
+        _leaderStatusLabel.AddThemeColorOverride("font_color", SvWbTheme.TextMuted);
+        _leaderStatusLabel.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        root.AddChild(_leaderStatusLabel);
 
         _opponentDeckLabel = new Label { Text = "对手牌组：等待对手…" };
         _opponentDeckLabel.AddThemeFontSizeOverride("font_size", 14);
@@ -312,6 +329,28 @@ public partial class LanRoomView : Control
         UpdateReadyButton();
     }
 
+    private void OnPickLeaderPressed()
+    {
+        bool isHost = _host != null;
+        string currentId = isHost ? (_latestRoom?.HostLeaderId ?? "") : (_latestRoom?.GuestLeaderId ?? "");
+        IEnumerable<string> allowed = (_latestRoom != null && _latestRoom.GuestJoined)
+            ? _latestRoom.SharedLeaderIds
+            : null;
+
+        var modal = new LeaderPickerModal();
+        modal.Setup(currentId,
+            allowed != null ? "选择联机主战（仅限双方共有）" : "选择房间主战（等待对手加入后将校验共有性）",
+            allowed);
+        modal.OnConfirmed += chosenId =>
+        {
+            _localReady = false;
+            if (_host != null) _host.SetHostLeader(chosenId);
+            else _client?.SubmitLeader(chosenId);
+            UpdateReadyButton();
+        };
+        AddChild(modal);
+    }
+
     private void UpdateReadyButton()
     {
         if (_readyBtn == null) return;
@@ -396,11 +435,46 @@ public partial class LanRoomView : Control
         _localReady = isHost ? room.HostReady : room.GuestReady;
         UpdateReadyButton();
 
-        // 客机握手并收到有效房间数据后解锁
+        // 客机握手并收到有效房间数据后解锁，并立即上报本机外置主战清单以进行共有校验
         if (!isHost && !string.IsNullOrEmpty(room.PoolId) && string.IsNullOrEmpty(_failedMessage))
         {
-            if (_readyBtn != null) _readyBtn.Disabled = false;
+            if (!_guestLeadersSent)
+            {
+                _guestLeadersSent = true;
+                LeaderPortraitRegistry.Reload();
+                _client?.SubmitAvailableLeaders(LeaderPortraitRegistry.GetAvailableIds());
+            }
+            if (_readyBtn != null) _readyBtn.Disabled = !room.LeaderCheckPassed;
             if (_deckPicker != null) _deckPicker.Disabled = false;
+        }
+        else if (isHost && _readyBtn != null && room.GuestJoined)
+        {
+            _readyBtn.Disabled = !room.LeaderCheckPassed;
+        }
+
+        string myLeader = isHost ? room.HostLeaderId : room.GuestLeaderId;
+        string foeLeader = isHost ? room.GuestLeaderId : room.HostLeaderId;
+        if (_leaderPickBtn != null)
+            _leaderPickBtn.Text = "我方主战：" + LeaderPortraitRegistry.DisplayNameOf(myLeader);
+
+        if (_leaderStatusLabel != null)
+        {
+            string pairInfo = $"我方主战：{LeaderPortraitRegistry.DisplayNameOf(myLeader)}    对手主战：{LeaderPortraitRegistry.DisplayNameOf(foeLeader)}";
+            if (!room.GuestJoined)
+            {
+                _leaderStatusLabel.Text = pairInfo + "（对手加入后将自动校验双方共有主战）";
+                _leaderStatusLabel.AddThemeColorOverride("font_color", SvWbTheme.TextMuted);
+            }
+            else if (room.LeaderCheckPassed)
+            {
+                _leaderStatusLabel.Text = "✔ " + pairInfo + " · " + (room.LeaderCheckMessage ?? "");
+                _leaderStatusLabel.AddThemeColorOverride("font_color", new Color("34D399"));
+            }
+            else
+            {
+                _leaderStatusLabel.Text = "✘ " + (room.LeaderCheckMessage ?? "双方所选主战不共有，请更换为共有主战或默认纹章");
+                _leaderStatusLabel.AddThemeColorOverride("font_color", new Color("F87171"));
+            }
         }
 
         if (isHost && _discovery != null)

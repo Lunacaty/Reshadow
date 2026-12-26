@@ -143,7 +143,8 @@ public interface IVmWorld
     /// 语义契约（三条，实现必须全部满足）：
     ///   1. 旧牌库的全部卡直接离场，**不进入任何区域**
     ///      —— 特别是不能进 Banished，否则 BanishedCount 被永久污染
-    ///   2. 新牌库按牌组定义逐张生成，顺序固定
+    ///   2. 具名牌组全部生成后，用该对局的随机源洗一次；定义只约定组成，不约定抽牌顺序。
+    ///      无名称的有序构造保持输入顺序。替换不另触发一次洗牌事件。
     ///   3. 牌组名无法解析时由调用方抛错，不得静默装成空牌库
     /// </summary>
     void ReplaceDeck(int playerId, string deckName, IReadOnlyList<int> cardIds);

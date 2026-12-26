@@ -616,7 +616,7 @@ public sealed partial class MatchRunner
             session.PlayVariantId = chosen[0];
             session.AwaitingPlayVariant = false;
         }
-        else session.Answers.Add(chosen ?? Array.Empty<int>());
+        else session.Answers.Add(new PrevalidatedAnswer(prompt, chosen));
 
         var variant = session.PlayVariantId == 0 ? null : _state.CardDefOf(session.PlayVariantId);
         var quote = variant == null ? ((int Cost, int EnhanceTier)?)null

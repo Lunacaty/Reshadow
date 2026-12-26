@@ -173,6 +173,7 @@ public static class PoolConfigLoader
             Name = S(r, "name") is { Length: > 0 } nm ? nm : "新建牌组",
             PoolId = S(r, "pool_id") is { Length: > 0 } pid ? pid : "二代",
             LeaderClan = S(r, "leader_clan") is { Length: > 0 } lc ? lc : "中立",
+            LeaderCharacterId = S(r, "leader_character_id") ?? "",
             ChosenExtraClans = chosen,
             Cards = cards,
         };

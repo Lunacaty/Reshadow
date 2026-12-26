@@ -26,9 +26,17 @@ namespace ShadowverseFan.KernelV3.Lang;
 public sealed class ChineseCardPrinter
 {
     private readonly Glossary _glossary;
+    private readonly bool _playerFacingResourceCosts;
 
-    public ChineseCardPrinter(Glossary glossary = null)
-        => _glossary = glossary ?? Glossary.CreateDefault();
+    // The old format is also part of exported AI rule-description metadata.
+    // Human card UI opts in explicitly; no training-bank bytes change by default.
+    public ChineseCardPrinter(Glossary glossary = null) : this(glossary, false) { }
+
+    public ChineseCardPrinter(Glossary glossary, bool playerFacingResourceCosts)
+    {
+        _glossary = glossary ?? Glossary.CreateDefault();
+        _playerFacingResourceCosts = playerFacingResourceCosts;
+    }
 
     // ---------------------------------------------------------------- 卡面
 
@@ -1284,6 +1292,8 @@ public sealed class ChineseCardPrinter
 
     private string PrintCounter(ModifyCounterNode c)
     {
+        if (_playerFacingResourceCosts && c.Op == CounterOp.SpendEarthRite)
+            return "【土之秘术" + PrintNum(c.Delta) + "】。";
         if (c.Op == CounterOp.SpendNecromancy) return "发动【唤灵 " + PrintNum(c.Delta) + "】。";
         if (c.Op == CounterOp.SpendPlayPoints) return "支付" + PrintNum(c.Delta) + "点能量点。";
         if (c.Op == CounterOp.SpendEvolutionPoints) return "支付" + PrintNum(c.Delta) + "点进化点。";
@@ -1411,6 +1421,20 @@ public sealed class ChineseCardPrinter
            || (a != null && b != null && AstCanonicalPrinter.PrintEffectNode(a) == AstCanonicalPrinter.PrintEffectNode(b));
     private string PrintConditional(ConditionalNode c)
     {
+        // Exact canonical pay earth_sigil(N) lowering: positive Delta denotes
+        // the amount spent, not a gain. Collapse only if the guard, owner,
+        // counter and payment expression agree and no else branch is lost.
+        if (_playerFacingResourceCosts && (c.Else == null || c.Else.Count == 0)
+            && c.Condition is CompareExpr { Op: CompareOp.Ge } earth
+            && earth.Left is NumExpr { Op: NumOp.Counter } counter
+            && counter.Of == null && counter.Counter.Name == "earth_sigil"
+            && earth.Right != null && c.Then is { Count: >= 1 }
+            && c.Then[0] is ModifyCounterNode { Op: CounterOp.SpendEarthRite } earthCost
+            && earthCost.Target == null && earthCost.Owner == ZoneScope.Self
+            && earthCost.Counter == counter.Counter
+            && AstCanonicalPrinter.PrintNumExpr(earthCost.Delta) == AstCanonicalPrinter.PrintNumExpr(earth.Right))
+            return "【土之秘术" + PrintNum(earth.Right) + "】" + PrintNodes(c.Then.Skip(1).ToList());
+
         // PayThenDo：「扣 N 资源 → 做某事」编译成 if(ctr>=N) then 扣减 + 动作。
         // 渲染成「若信仰>=10，则信仰-10，给予……」是机翻；官方写法是「消费10点信仰值，……」。
         if (c.Condition is CompareExpr cmp

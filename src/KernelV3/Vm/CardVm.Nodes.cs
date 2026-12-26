@@ -175,6 +175,9 @@ public sealed partial class CardVm
                     }
                     if (liveChosen.Count > 0) return liveChosen;
                 }
+                // A preselected target may have gone away after the declaration.
+                // The instruction has already resolved; never reopen its menu.
+                return new List<RuntimeEntity>();
             }
             // 新一轮选择：清掉上一次留下的同槽位结果。
             scope.Clear(slot);
@@ -182,6 +185,7 @@ public sealed partial class CardVm
             var pool = FilterEffectChoiceTargets(_eval.Resolve(normalized, scope), scope.ResolvePlayer(ZoneScope.Self));
             if (pool.Count == 0 || exactCount > pool.Count)
             {
+                TakePreselection(frame, ChoiceKind.SelectTarget, onlyTagged: true);
                 scope.BindSelection(slot, Array.Empty<EntityRef>(), append: false);
                 return new List<RuntimeEntity>();
             }
@@ -199,8 +203,7 @@ public sealed partial class CardVm
             // 这里若自动绑定就跳过了 Block，答案永远不会被消费，
             // 后续节点会拿到错位的答案。
             // 让它照常 Block 一次，由 StepUntilBlocked 用预选答案当场消解。
-            bool hasPreCommit = scope.PreCommittedChoices != null
-                                && scope.PreCommittedChoices.Count > 0;
+            bool hasPreCommit = TakePreselection(frame, ChoiceKind.SelectTarget, consume: false) != null;
 
             if (!scope.PromptForSingleTarget && !hasPreCommit && pool.Count == 1 && max == 1)
             {
@@ -584,6 +587,8 @@ public sealed partial class CardVm
 
         if (candidates.Count == 0)
         {
+            if (n.Target.Mode == SelectMode.Choose)
+                TakePreselection(frame, ChoiceKind.SelectTarget, onlyTagged: true);
             frame.Scope.BindSelection(n.OutSlot, Array.Empty<EntityRef>(), n.AppendToSlot);
             return false;
         }
@@ -1094,6 +1099,11 @@ public sealed partial class CardVm
                     CounterOp.Fill => Math.Max(curE, delta),
                     _ => curE,
                 };
+                if (playerCounter && n.Counter.Name == "pp" && nextE > curE)
+                {
+                    int maxPp = _world.ReadCounter(e.PlayerId, _world.Schema.Counter("max_pp"));
+                    nextE = Math.Min(nextE, Math.Max(curE, maxPp));
+                }
                 if (playerCounter) _world.WriteCounter(e.PlayerId, n.Counter, nextE);
                 else _world.WriteEntityCounter(e, n.Counter, nextE);
                 bool reportsActualChange = playerCounter && n.Counter.Name != "shadow";
@@ -1196,8 +1206,14 @@ public sealed partial class CardVm
             _ => cur,
         };
         int owner = scope.ResolvePlayer(n.Owner);
+        // SV:WB 官方规则：回复 PP 不得超过当前 max_pp（额外能量点在独立槽位 BonusPp，不抬高 max_pp）
+        if (n.Counter.Name == "pp" && next > cur)
+        {
+            int maxPp = _world.ReadCounter(owner, _world.Schema.Counter("max_pp"));
+            next = Math.Min(next, Math.Max(cur, maxPp));
+        }
         _world.WriteCounter(owner, n.Counter, next);
-        if (n.Counter.Name == "max_pp")
+        if (n.Counter.Name is "max_pp" or "pp")
         {
             delta = _world.ReadCounter(owner, n.Counter) - cur;
             if (delta == 0) return false;

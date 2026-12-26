@@ -6,6 +6,7 @@ using ShadowverseFan.KernelV3.Ast;
 using ShadowverseFan.KernelV3.Packs;
 using ShadowverseFan.Ui.Bridge;
 using ShadowverseFan.Ui.Diy;
+using ShadowverseFan.Ui.Live2D;
 using ShadowverseFan.Ui.Theme;
 using ShadowverseFan.Ui.Widgets;
 
@@ -28,6 +29,7 @@ public partial class DeckBuilderView : Control
     private Label _startupLabel;
     private Label _statusLabel;
     private Button _extraClanBtn;
+    private Button _leaderCharBtn;
     private LineEdit _nameEdit;
     private CostCurveWidget _curve;
     private GridContainer _cardGrid;
@@ -139,6 +141,15 @@ public partial class DeckBuilderView : Control
         };
         row.AddChild(_nameEdit);
 
+        _leaderCharBtn = new Button
+        {
+            Text = LeaderButtonLabel(),
+            CustomMinimumSize = new Vector2(126, 32),
+        };
+        SvWbTheme.StyleButton(_leaderCharBtn, customAccent: SvWbTheme.AccentGold);
+        _leaderCharBtn.Pressed += ShowLeaderPicker;
+        row.AddChild(_leaderCharBtn);
+
         // 中区：费用曲线
         _curve = new CostCurveWidget { CustomMinimumSize = new Vector2(180, 56) };
         row.AddChild(_curve);
@@ -249,8 +260,9 @@ public partial class DeckBuilderView : Control
         var traits = new List<string>();
         try
         {
-            foreach (var t in _store.Catalog.Schema.Traits.All.OrderBy(x => x.Name, StringComparer.Ordinal))
-                if (!string.IsNullOrWhiteSpace(t.Name)) { traits.Add(t.Name); traitOpt.AddItem(t.Name); }
+            foreach (var name in _store.Catalog.Schema.Traits.All.Select(t => TraitPresentation.Canonical(t.Name))
+                         .Where(n => !string.IsNullOrWhiteSpace(n)).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(n => n, StringComparer.Ordinal))
+                { traits.Add(name); traitOpt.AddItem(name); }
         }
         catch (Exception) { }
         SvWbTheme.StyleButton(traitOpt);
@@ -302,12 +314,10 @@ public partial class DeckBuilderView : Control
         var packs = new List<string>();
         try
         {
-            var poolIds = _vm.CurrentPool.EnabledPackIds != null
-                ? new List<string>(_vm.CurrentPool.EnabledPackIds)
-                : new List<string>();
-            if (poolIds.Count == 0) poolIds.AddRange(_store.Catalog.Packs.Keys);
-            foreach (var pid in poolIds.OrderBy(x => x, StringComparer.Ordinal))
-                { packs.Add(pid); packOpt.AddItem(pid); }
+            var packOptions = CardGalleryQuery.GetPackOptions(_store, _vm.WorkingDeck.PoolId);
+            if (packOptions.Count == 0) packOptions = CardGalleryQuery.GetPackOptions(_store, null);
+            foreach (var pack in packOptions)
+                { packs.Add(pack.PackId); packOpt.AddItem(pack.PackId); }
         }
         catch (Exception) { }
         SvWbTheme.StyleButton(packOpt);
@@ -716,5 +726,27 @@ public partial class DeckBuilderView : Control
 
         AddChild(dlg);
         dlg.PopupCentered();
+    }
+
+    private string LeaderButtonLabel()
+    {
+        string id = _vm?.WorkingDeck?.LeaderCharacterId ?? "";
+        return string.IsNullOrWhiteSpace(id)
+            ? "主战：纹章"
+            : "主战：" + LeaderPortraitRegistry.DisplayNameOf(id);
+    }
+
+    private void ShowLeaderPicker()
+    {
+        var modal = new LeaderPickerModal();
+        modal.Setup(_vm?.WorkingDeck?.LeaderCharacterId ?? "",
+            $"选择主战角色（{_vm?.WorkingDeck?.Name ?? "当前牌组"}）");
+        modal.OnConfirmed += chosenId =>
+        {
+            _vm.SetLeaderCharacter(chosenId);
+            if (_leaderCharBtn != null && IsInstanceValid(_leaderCharBtn))
+                _leaderCharBtn.Text = LeaderButtonLabel();
+        };
+        AddChild(modal);
     }
 }

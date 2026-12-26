@@ -126,7 +126,7 @@ public sealed class GameSessionStore
 
         // 1. 全量宇宙总表
         Catalog = GlobalCatalog.LoadAll(dataRoot);
-        CardPrinter = new ChineseCardPrinter(Catalog.Glossary);
+        CardPrinter = new ChineseCardPrinter(Catalog.Glossary, playerFacingResourceCosts: true);
 
         // 2. 全部赛制卡池
         PoolFilePaths.Clear();
@@ -230,7 +230,8 @@ public sealed class GameSessionStore
     }
 
     /// <summary>新建一副牌组并登记（不落盘，由 SaveDeck 负责）。</summary>
-    public ConstructedDeck CreateDeck(string poolId, string leaderClan, string name)
+    public ConstructedDeck CreateDeck(string poolId, string leaderClan, string name,
+                                      string leaderCharacterId = "")
     {
         var deck = new ConstructedDeck
         {
@@ -240,6 +241,7 @@ public sealed class GameSessionStore
                 : name,
             PoolId = string.IsNullOrEmpty(poolId) ? "二代" : poolId,
             LeaderClan = string.IsNullOrEmpty(leaderClan) ? "中立" : leaderClan,
+            LeaderCharacterId = leaderCharacterId?.Trim() ?? "",
         };
         SavedDecks.Add(deck);
         return deck;
@@ -265,6 +267,7 @@ public sealed class GameSessionStore
             name = deck.Name,
             pool_id = deck.PoolId,
             leader_clan = deck.LeaderClan,
+            leader_character_id = deck.LeaderCharacterId ?? "",
             chosen_extra_clans = deck.ChosenExtraClans,
             cards = deck.Cards.Select(c => new { card_id = c.cardId, count = c.count }).ToList(),
         };
@@ -288,12 +291,32 @@ public sealed class GameSessionStore
             Name = string.IsNullOrWhiteSpace(newName) ? deck.Name : newName,
             PoolId = deck.PoolId,
             LeaderClan = deck.LeaderClan,
+            LeaderCharacterId = deck.LeaderCharacterId ?? "",
             ChosenExtraClans = new List<string>(deck.ChosenExtraClans ?? new List<string>()),
             Cards = new List<(int cardId, int count)>(deck.Cards ?? new List<(int, int)>()),
         };
         int idx = SavedDecks.FindIndex(d => d.DeckId == deck.DeckId);
         if (idx >= 0) SavedDecks[idx] = renamed;
         return renamed;
+    }
+
+    /// <summary>更换牌组所绑定的主战角色（与职业解耦，任何职业均可自由选择）。</summary>
+    public ConstructedDeck SetDeckLeaderCharacter(ConstructedDeck deck, string leaderCharacterId)
+    {
+        if (deck == null) return null;
+        var updated = new ConstructedDeck
+        {
+            DeckId = deck.DeckId,
+            Name = deck.Name,
+            PoolId = deck.PoolId,
+            LeaderClan = deck.LeaderClan,
+            LeaderCharacterId = leaderCharacterId?.Trim() ?? "",
+            ChosenExtraClans = new List<string>(deck.ChosenExtraClans ?? new List<string>()),
+            Cards = new List<(int cardId, int count)>(deck.Cards ?? new List<(int, int)>()),
+        };
+        int idx = SavedDecks.FindIndex(d => d.DeckId == deck.DeckId);
+        if (idx >= 0) SavedDecks[idx] = updated;
+        return updated;
     }
 
     public void DeleteDeck(string deckId)
@@ -315,6 +338,7 @@ public sealed class GameSessionStore
             Name = src.Name + " 副本",
             PoolId = src.PoolId,
             LeaderClan = src.LeaderClan,
+            LeaderCharacterId = src.LeaderCharacterId ?? "",
             ChosenExtraClans = new List<string>(src.ChosenExtraClans ?? new List<string>()),
             Cards = new List<(int cardId, int count)>(src.Cards ?? new List<(int, int)>()),
         };

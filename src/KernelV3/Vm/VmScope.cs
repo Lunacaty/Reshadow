@@ -245,6 +245,10 @@ public sealed class VmEvent
     /// <summary>事件携带的数值。OnAddToHand 使用该张牌入手时的手牌张数。</summary>
     public int Amount { get; init; }
 
+    // UI-only source category for OnDamaged; null for legacy/unknown. Internal
+    // keeps native observation and ordinary serialized event fields unchanged.
+    internal bool? VisualAbilityDamage { get; init; }
+
     /// <summary>
     /// 事件携带的第二个数值。
     /// 身材变化时 Amount 放攻击分量、这里放生命分量 ——
@@ -265,12 +269,9 @@ public sealed class VmEvent
     public bool IsManualEvolve { get; init; }
 
     /// <summary>
-    /// 本次破坏（OnDestroy）是否由处于【超进化】状态的随从直接造成。
-    ///
-    /// 前端据此播放「弹飞撞向所属主战者再碎裂」的专属击飞演出。
-    /// 早先是前端自己记一个全局布尔 _lastHitBySuperEvolved，但演出是排队
-    /// 延迟播放的，播到那一段时标志早已被清空 —— 击飞永远不触发。
-    /// 改由后端在事件上打标，前端只读。
+    /// 本次破坏（OnDestroy）是否为本次超进化攻击选定的防守者、
+    /// 且已走过唯一一次原生溢出伤害结算路径。旁侧扫场死亡不是击飞。
+    /// 前端据此播放该实体撞向所属主战者的演出；不通过全局攻击布尔推断。
     /// </summary>
     public bool KnockedBackBySuperEvolve { get; init; }
 

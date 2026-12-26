@@ -36,6 +36,16 @@ public sealed class NetRoomStateDto
     public FirstPlayerMode FirstMode { get; set; } = FirstPlayerMode.HostFirst;
     /// <summary>0=房主(player0)先手，1=客机(player1)先手。</summary>
     public int ResolvedFirstPlayer { get; set; } = 0;
+    /// <summary>房主当前选定的主战角色 ID（为空表示默认职业纹章）。</summary>
+    public string HostLeaderId { get; set; } = "";
+    /// <summary>客机当前选定的主战角色 ID（为空表示默认职业纹章）。</summary>
+    public string GuestLeaderId { get; set; } = "";
+    /// <summary>双方本地共有的外置主战 ID 交集（联机开局前强制校验）。</summary>
+    public List<string> SharedLeaderIds { get; set; } = new();
+    /// <summary>双方所选主战是否均通过共有性校验。</summary>
+    public bool LeaderCheckPassed { get; set; } = true;
+    /// <summary>主战共有性校验提示（通过时为空或摘要，失败时为具体阻断原因）。</summary>
+    public string LeaderCheckMessage { get; set; } = "";
     /// <summary>提示或校验失败原因（中文、单行）。</summary>
     public string Status { get; set; } = "";
 }
@@ -57,6 +67,8 @@ public enum NetMsgKind
     RoomReady,
     RoomState,
     RoomStart,
+    RoomLeaderManifest,
+    RoomLeaderSelect,
 }
 
 /// <summary>客机可发送的操作意图。权威端只认这些，不认任何状态字段。</summary>
@@ -155,8 +167,13 @@ public sealed class NetEventDto
     public int ObjectEntityId { get; set; } = -1;
     public int Amount { get; set; }
     public int SecondaryAmount { get; set; }
+    // Optional public rendering category only; absent in old peers; no source identity.
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public bool? VisualAbilityDamage { get; set; }
     public string CounterName { get; set; } = "";
     public bool KnockedBackBySuperEvolve { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IsManualEvolve { get; set; }
 }
 
 public sealed class NetPendingChoiceDto

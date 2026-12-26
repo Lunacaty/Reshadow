@@ -24,13 +24,26 @@ public partial class DeckManagementRoot : Control
     public override void _Ready()
     {
         SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+        // 代码启动兜底：在根 Control 启用 LinearWithMipmapsAnisotropic 并向全树继承，且确保主视口启用 LinearWithMipmaps
+        GetViewport().CanvasItemDefaultTextureFilter = Viewport.DefaultCanvasItemTextureFilter.LinearWithMipmaps;
+        TextureFilter = TextureFilterEnum.LinearWithMipmapsAnisotropic;
+
+        // 正常游玩开启 VSync + 60fps 上限，为录屏编码器（OBS/QQ/NVENC）留足 GPU 队列余量，避免高刷屏空跑占满 OpenGL 管线
+        bool isBench = Array.Exists(OS.GetCmdlineUserArgs(),
+            a => a.Contains("bench", StringComparison.OrdinalIgnoreCase)
+              || a.Contains("trace", StringComparison.OrdinalIgnoreCase));
+        if (!isBench)
+        {
+            DisplayServer.WindowSetVsyncMode(DisplayServer.VSyncMode.Enabled);
+            Engine.MaxFps = 60;
+        }
 
         // 189 号文档 问题 3：全游戏 Label 自动渐变。
         // 在应用根节点装一次，覆盖所有界面（含以后新增的），
         // 不必去 55 个 UI 文件里逐个改 new Label。
         SvWbTheme.InstallGlobalLabelGradientHook(GetTree());
 
-        // 星象圣殿背景（替代单调色块）：渐变 + 星轨同心圆 + 斜向圣光带。
+        // 非战斗页面共用石庭背景。
         var bg = new AstralBackgroundCanvas();
         AddChild(bg);
 
@@ -38,6 +51,7 @@ public partial class DeckManagementRoot : Control
         try
         {
             _store.Initialize();
+            Battle.BattleFxProfiles.WarmDiyProfiles();
         }
         catch (Exception ex)
         {
@@ -49,7 +63,7 @@ public partial class DeckManagementRoot : Control
     }
 
     /// <summary>
-    /// 主界面 · Astral Sanctum。
+    /// 主界面。
     ///
     /// 它是所有流程的中庭：牌组一览、DIY 工坊、卡包管理、开战都从这里进，
     /// 各自的「← 返回」也回到这里 —— 而不是像早先那样一进来就
@@ -164,17 +178,22 @@ public partial class DeckManagementRoot : Control
         {
             var hostDeck = _authoritativeHost?.HostDeck ?? _hostingDeck;
             var clientDeck = _authoritativeHost?.ClientDeck;
+            var room = _authoritativeHost?.RoomState;
             // 房主即权威端 player0，firstPlayer 直接用服务端编号；
             // BootHost 结束后才 Attach(state, runner) 推首份快照。
-            view.BootHost(_store, hostDeck, clientDeck ?? hostDeck, _authoritativeHost, firstPlayer);
+            view.BootHost(_store, hostDeck, clientDeck ?? hostDeck, _authoritativeHost, firstPlayer,
+                room?.HostLeaderId, room?.GuestLeaderId);
         }
         else
         {
             var deck = _remoteClient?.MyDeck ?? _hostingDeck;
+            var room = _remoteClient?.LatestRoomState;
             // 客机本地 UI 以 0=我方 / 1=敌方：服务端 1（客机先手）= 本地 0，
             // 服务端 0（房主先手）= 本地 1。换算后后手补偿才落在正确一侧。
             int localFirst = firstPlayer == 1 ? 0 : 1;
-            view.BootRemote(_store, deck, deck, _remoteClient, localFirst);
+            // 客机视角：0 = 客机自己 (GuestLeaderId)，1 = 房主对手 (HostLeaderId)
+            view.BootRemote(_store, deck, deck, _remoteClient, localFirst,
+                room?.GuestLeaderId, room?.HostLeaderId);
         }
     }
 
@@ -235,8 +254,10 @@ public partial class DeckManagementRoot : Control
         dlg.OnCancelled += () => dlg.QueueFree();
         dlg.OnStart += (my, foe, firstPlayer, aiMode) =>
         {
+            string myLeader = dlg.SelectedMyLeaderId;
+            string foeLeader = dlg.SelectedFoeLeaderId;
             dlg.QueueFree();
-            StartBattle(my, foe, firstPlayer, aiMode);
+            StartBattle(my, foe, firstPlayer, aiMode, myLeader, foeLeader);
         };
     }
 
@@ -250,20 +271,23 @@ public partial class DeckManagementRoot : Control
         dlg.OnCancelled += () => dlg.QueueFree();
         dlg.OnStart += (my, foe, firstPlayer, _) =>
         {
+            string myLeader = dlg.SelectedMyLeaderId;
+            string foeLeader = dlg.SelectedFoeLeaderId;
             dlg.QueueFree();
             var view = new Battle.BattleScreenRoot();
             Swap(view);
-            view.BootDirector(_store, my, foe, firstPlayer);
+            view.BootDirector(_store, my, foe, firstPlayer, myLeader, foeLeader);
             view.OnExitToDecks += ShowMainMenu;
         };
     }
 
     private void StartBattle(ConstructedDeck my, ConstructedDeck foe, int firstPlayer = 0,
-                             OpponentAiMode aiMode = OpponentAiMode.OmegaFast)
+                             OpponentAiMode aiMode = OpponentAiMode.V10PureNeural,
+                             string myLeaderOverride = null, string foeLeaderOverride = null)
     {
         var view = new Battle.BattleScreenRoot();
         Swap(view);
-        view.Boot(_store, my, foe, firstPlayer, aiMode);
+        view.Boot(_store, my, foe, firstPlayer, aiMode, myLeaderOverride, foeLeaderOverride);
         view.OnExitToDecks += ShowMainMenu;
     }
 
@@ -379,7 +403,7 @@ public partial class DeckManagementRoot : Control
         string[] names = { "青铜", "白银", "黄金", "虹彩" };
         Color[] hues = { new("B07A4A"), new("C8D0DC"), new("E6B23C"), new("C77DFF") };
 
-        const float CW = 122f, CH = 152f, GAP = 18f;
+        const float CW = 122f, CH = 148f, GAP = 18f;
 
         for (int r = 1; r <= 4; r++)
         {
@@ -401,18 +425,128 @@ public partial class DeckManagementRoot : Control
                 var def = picks[i];
                 var w = new Widgets.CardVisualWidget();
                 view.AddChild(w);
+                w.Setup(def, _store.CardPrinter, 1, 3);
                 w.SetCardSize(CW, CH);
                 w.Position = new Vector2(110 + i * (CW + GAP), y);
-                w.Setup(def, _store.CardPrinter, 1, 3);
             }
         }
     }
 
     /// <summary>开发期入口：牌组一览（截图用）。</summary>
     public void OpenDeckListForShot() => ShowDeckList();
+    public void OpenCardGalleryForShot(bool altOnly = false, bool altDetail = false, bool evolved = false)
+    {
+        ShowCardGallery();
+        if (altOnly && _current is CardGalleryView gallery) gallery.ShowAltOnlyForShot(altDetail, evolved);
+    }
+
+    public void OpenGalleryReturnForShot(bool altOnly = false, bool firstPage = false)
+    {
+        ShowCardGallery();
+        if (_current is CardGalleryView gallery) gallery.RunGalleryReturnForShot(altOnly, firstPage);
+    }
+
+    public void OpenDeckOverviewForShot()
+    {
+        ShowDeckList();
+        if (_current is DeckListView deckList) deckList.OpenDeckOverviewForShot();
+    }
 
     /// <summary>开发期入口：主界面（截图用）。</summary>
     public void OpenMainMenuForShot() => ShowMainMenu();
+
+    public void RunMenuVideoForShot() { if (_current is MainMenuView menu) menu.RunMenuVideoForShot(); }
+
+    public void OpenMainMenuSceneForShot(int scene)
+    {
+        ShowMainMenu();
+        if (_current is MainMenuView menu) menu.SelectSceneForShot(scene);
+    }
+
+    public void OpenVfxForShot(string mode)
+    {
+        if (mode.StartsWith("atlas:", StringComparison.Ordinal))
+        {
+            var atlas = new Battle.VfxAtlasPreview();
+            Swap(atlas);
+            atlas.Setup(mode);
+            return;
+        }
+        var fixturePool = (mode.StartsWith("gate-one:", StringComparison.Ordinal) || mode.StartsWith("high-entry-one:",StringComparison.Ordinal) || mode=="legacy-special-win-one") ? "一代" : "二代";
+        var deck = _store?.SavedDecks.FirstOrDefault(d => d.PoolId == fixturePool
+            && DeckRuleResolver.ResolveAndValidate(d, _store.GetPoolView(d.PoolId)).IsValid);
+        if (deck == null) { GD.Print("[vfx-shot] MISSING legal deck for " + fixturePool); GetTree().Quit(3); return; }
+        var battle = new Battle.BattleScreenRoot();
+        Swap(battle);
+        if (mode == "hand-input")
+        {
+            battle.Boot(_store, deck, deck);
+            battle.RunNormalHandInputForShot();
+            return;
+        }
+        if(mode is "frame-trace-art" or "board-art-raster" or "art-path-proof" or "circle-art-proof" or "art-deferred-proof" or "crest-warm-proof" or "art-urgent-proof" or "board-clip-proof")
+        {
+            battle.Boot(_store,deck,deck,firstPlayer:0,aiMode:OpponentAiMode.BuiltInLegacy);
+            if(battle.Controller.IsInMulligan)battle.Controller.ConfirmPlayerMulligan(Array.Empty<RuntimeEntity>());
+            if(mode=="board-art-raster")battle.RunBoardRasterProofForShot();
+            else if(mode=="art-path-proof")battle.RunArtPathProofForShot();
+            else if(mode=="circle-art-proof")battle.RunCircleArtProofForShot();
+            else if(mode=="art-deferred-proof")battle.RunArtDeferredProofForShot();
+            else if(mode=="crest-warm-proof")battle.RunCrestWarmProofForShot();
+            else if(mode=="art-urgent-proof")battle.RunUrgentEvolvedArtProofForShot();
+            else if(mode=="board-clip-proof")battle.RunBoardClipPrefetchProofForShot();
+            else battle.RunArtPrefetchProofForShot();
+            return;
+        }
+        if(mode is "frame-trace-idle" or "frame-trace-active")
+        {
+            bool active=mode=="frame-trace-active";
+            battle.Boot(_store,deck,deck,firstPlayer:0,aiMode:active?OpponentAiMode.V10PureNeural:OpponentAiMode.BuiltInLegacy);
+            if(battle.Controller.IsInMulligan)battle.Controller.ConfirmPlayerMulligan(Array.Empty<RuntimeEntity>());
+            if(!active)battle.SpawnBoardDemo();
+            battle.RunFrameTraceForShot(active);
+            return;
+        }
+        if (mode == "battle-video-bench")
+        {
+            battle.Boot(_store, deck, deck, firstPlayer: 0, aiMode: OpponentAiMode.BuiltInLegacy);
+            if (battle.Controller.IsInMulligan) battle.Controller.ConfirmPlayerMulligan(Array.Empty<RuntimeEntity>());
+            battle.SpawnBoardDemo();
+            battle.RunBattleVideoBenchmarkForShot();
+            return;
+        }
+        int backdrop = -1;
+        if (mode == "battle-bg:random" || (mode.StartsWith("battle-bg:", StringComparison.Ordinal)
+            && int.TryParse(mode.Substring(10), out backdrop)))
+        {
+            battle.Boot(_store, deck, deck);
+            if (battle.Controller.IsInMulligan) battle.Controller.ConfirmPlayerMulligan(Array.Empty<RuntimeEntity>());
+            battle.SetBattleBackdropForShot(backdrop);
+            battle.SpawnBoardDemo();
+            return;
+        }
+        battle.BootDirector(_store, deck, deck);
+        battle.RunVfxForShot(mode);
+    }
+
+    public void OpenFaithForShot(string mode)
+    {
+        // Use a real existing valid Enhance deck, read only; no deck or replay save.
+        var deck = _store?.SavedDecks.FirstOrDefault(d => d.Cards.Any(x => x.cardId == 10624120));
+        if (deck == null) { GD.Print("[faith-shot] MISSING valid deck containing 10624120"); GetTree().Quit(3); return; }
+        var battle = new Battle.BattleScreenRoot();
+        Swap(battle);
+        battle.BootDirector(_store, deck, deck);
+        battle.RunFaithForShot(mode);
+    }
+
+    public void OpenBattleOverlayForShot(string mode)
+    {
+        OpenBattleForShot(false);
+        if (_current is not Battle.BattleScreenRoot b) return;
+        if (mode == "log") b.OpenInfoModalForShot();
+        else if (mode is "result" or "defeat") b.OpenResultPreviewForShot(mode == "result");
+    }
 
     /// <summary>开发期入口：对战选择窗（截图用）。</summary>
     public void OpenBattleSelectForShot()
@@ -460,12 +594,20 @@ public partial class DeckManagementRoot : Control
     public void OpenBattleForShot(bool expanded, bool badges = false, bool mulligan = false, bool board = false)
     {
         if (_store == null) return;
-        var deck = _store.SavedDecks.OrderByDescending(d => d.Cards.Count).FirstOrDefault()
-                   ?? _store.CreateDeck("二代", "精灵", "截图牌组");
+        var deck = _store.SavedDecks.FirstOrDefault(d => DeckRuleResolver.ResolveAndValidate(d, _store.GetPoolView(d.PoolId)).IsValid);
+        if (deck == null) { GD.Print("[board-shot] MISSING valid saved deck"); GetTree().Quit(3); return; }
+
+        var args = OS.GetCmdlineUserArgs();
+        string l0 = Array.Find(args, a => a.StartsWith("--leader0=", StringComparison.Ordinal))?.Substring(10);
+        string l1 = Array.Find(args, a => a.StartsWith("--leader1=", StringComparison.Ordinal))?.Substring(10);
+        bool director = Array.Exists(args, a => a == "--director");
 
         var view = new Battle.BattleScreenRoot();
         Swap(view);
-        view.Boot(_store, deck, deck);
+        if (director)
+            view.BootDirector(_store, deck, deck, 0, l0, l1);
+        else
+            view.Boot(_store, deck, deck, 0, OpponentAiMode.V10PureNeural, l0, l1);
 
         // 截图分流：--mulligan 停在换牌画面，
         // 其余模式（--battle / --battle-expanded / --battle-badges）跳过换牌直接进交战画面。
@@ -483,6 +625,10 @@ public partial class DeckManagementRoot : Control
 
         if (expanded) view.SetHandExpanded(true);
         if (badges) view.SpawnBadgeDemo();
+        if (Array.Exists(args, a => a == "--evolve-preview"))
+            view.PreviewLeaderEvolveForShot(0, 1.0f);
+        else if (Array.Exists(args, a => a == "--evolve-preview-enemy"))
+            view.PreviewLeaderEvolveForShot(1, 1.0f);
 
         // board 模式：确认换牌之后再放随从。
         // 反过来的话，SpawnBoardDemo 里的 Rebuild() 会先跑一遍，
@@ -495,10 +641,20 @@ public partial class DeckManagementRoot : Control
             GD.Print("[board] after confirm: mulligan=" + (view.Controller?.IsInMulligan)
                      + " phase=" + view.Controller?.Runner.Phase);
             view.SpawnBoardDemo();
+            if(director && Array.Exists(args,a=>a=="--leader-native-evolve" || a=="--leader-native-super"))
+                view.NativeLeaderEvolveForShot(Array.Exists(args,a=>a=="--leader-native-super"));
         }
     }
 
     /// <summary>开发期入口：在战斗界面制造一次伤害（截图用）。</summary>
+    public bool HideLeadersForOutlineProbe()
+        => _current is Battle.BattleScreenRoot b && b.HideLeadersForOutlineProbe();
+
+    public void ShowDropZoneForShot()
+    {
+        if (_current is Battle.BattleScreenRoot b) b.ShowDropZoneForShot();
+    }
+
     public void PlayDamageDemoForShot()
     {
         if (_current is Battle.BattleScreenRoot b) b.PlayDamageDemo();
@@ -506,6 +662,11 @@ public partial class DeckManagementRoot : Control
 
     /// <summary>开发期入口：直接打开 DIY 造卡工坊（截图用）。</summary>
     public void OpenDiyForShot() => ShowDiyWorkshop();
+    public void OpenDiyVfxForShot(string mode)
+    {
+        ShowDiyWorkshop();
+        if(_current is Diy.DiyWorkshopView workshop)workshop.RunDiyVfxForShot(mode);
+    }
 
     /// <summary>开发期入口：直接打开卡包/卡池管理（截图用）。</summary>
     public void OpenPackMgrForShot() => ShowPackManager();

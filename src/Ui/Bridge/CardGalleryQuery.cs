@@ -90,7 +90,11 @@ public static class CardGalleryQuery
             packIds = store.Catalog.Packs.Keys;
         }
 
-        foreach (var pid in packIds.OrderBy(x => x, StringComparer.Ordinal))
+        // The pool's EnabledPackIds is its declared package order. The all-pools
+        // gallery uses a deterministic ordinal pack-id order instead.
+        if (string.IsNullOrEmpty(poolId) || !store.PoolConfigs.ContainsKey(poolId))
+            packIds = packIds.OrderBy(x => x, StringComparer.Ordinal);
+        foreach (var pid in packIds)
             list.Add((pid, FormatPackLabel(store, pid)));
 
         return list;
@@ -160,6 +164,18 @@ public static class CardGalleryQuery
         return false;
     }
 
+    public static IOrderedEnumerable<T> SortByCostAndPack<T>(
+        GameSessionStore store, string poolId, IEnumerable<T> cards, Func<T, CardDef> select)
+    {
+        var order = GetPackOptions(store, poolId)
+            .Select((pack, index) => (pack.PackId, index))
+            .ToDictionary(x => x.PackId, x => x.index, StringComparer.OrdinalIgnoreCase);
+        return cards.OrderBy(x => select(x).BaseCost)
+            .ThenBy(x => select(x).PackId != null && order.TryGetValue(select(x).PackId, out int rank) ? rank : int.MaxValue)
+            .ThenBy(x => select(x).PackId, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(x => select(x).CardId);
+    }
+
     public static List<CardDef> Filter(
         GameSessionStore store,
         CardGalleryFilterCriteria criteria,
@@ -206,7 +222,7 @@ public static class CardGalleryQuery
         {
             string wantTrait = criteria.Trait;
             query = query.Where(c => c.Traits != null &&
-                c.Traits.Any(t => string.Equals(t.Name, wantTrait, StringComparison.OrdinalIgnoreCase)));
+                c.Traits.Any(t => TraitPresentation.Matches(t.Name, wantTrait)));
         }
 
         if (!string.IsNullOrEmpty(criteria.Keyword))
@@ -227,6 +243,6 @@ public static class CardGalleryQuery
                 || (store.CardPrinter != null && store.CardPrinter.PrintCard(c).Contains(q)));
         }
 
-        return query.OrderBy(c => c.CardId).ToList();
+        return SortByCostAndPack(store, criteria.PoolId, query, c => c).ToList();
     }
 }

@@ -175,6 +175,17 @@ public sealed class RemoteBattleClient : IDisposable
     /// <summary>切换准备状态；先手模式只有房主能改，客机无此上行消息。</summary>
     public void SetReady(bool ready) => _ = SendLine(ready ? "READY|1" : "READY|0");
 
+    /// <summary>上报本机所有可用的外置主战 ID 清单，供房主计算双方共有交集。</summary>
+    public void SubmitAvailableLeaders(IEnumerable<string> leaderIds)
+    {
+        string csv = leaderIds == null ? "" : string.Join(",", leaderIds.Where(s => !string.IsNullOrWhiteSpace(s)));
+        _ = SendLine("LEADERS|" + csv);
+    }
+
+    /// <summary>上报客机当前在房间内选定的主战 ID。</summary>
+    public void SubmitLeader(string leaderId)
+        => _ = SendLine("LEADER|" + (leaderId?.Trim() ?? ""));
+
     // ---------------------------------------------------------------- 上行意图
 
     public Task SendAction(NetActionPacket a) => SendLine("ACTION|" + JsonSerializer.Serialize(a));

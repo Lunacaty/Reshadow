@@ -35,6 +35,7 @@ _old_*/
 _pending_ui/
 *.log
 *.png
+!/src/Ui/Artwork/*.png
 *.jpg
 *.uid
 
@@ -100,3 +101,7 @@ build/
 /.tmp_z/
 /.tmp_dmg/
 
+
+# Local preview / deck backup snapshots
+.bak_decks/
+.leader-preview-*/

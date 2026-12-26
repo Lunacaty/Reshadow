@@ -114,6 +114,7 @@ public sealed class Lexicon
         "侵蚀者" => "Encroacher",
         "安纳提玛" => "Anathema",
         "证据" => "Clue",
+        "雪人" => "Snowman",
         _ => null,
     };
     public void AddClan(string cl) { if (!string.IsNullOrWhiteSpace(cl)) _clans.Add(cl.Trim()); }

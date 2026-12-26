@@ -349,6 +349,18 @@ public partial class DeckListView : Control
         poolTag.AddThemeFontSizeOverride("font_size", 11);
         poolTag.AddThemeColorOverride("font_color", SvWbTheme.TextMuted);
         nameCol.AddChild(poolTag);
+        if (SunCourt.FlowArt("07_deck_case") is { } deckCase)
+        {
+            top.AddChild(new TextureRect
+            {
+                Texture = deckCase,
+                CustomMinimumSize = new Vector2(32, 32),
+                ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
+                StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
+                SizeFlagsVertical = SizeFlags.ShrinkCenter,
+                MouseFilter = MouseFilterEnum.Ignore,
+            });
+        }
 
         // 中部：费用最高的 3 张核心卡（原版卡组盒的招牌展示位）
         var core = deck.Cards
@@ -411,6 +423,11 @@ public partial class DeckListView : Control
             ok ? SvWbTheme.StatusValid : SvWbTheme.StatusWarn);
         statusRow.AddChild(status);
         statusRow.AddChild(new Control { SizeFlagsHorizontal = SizeFlags.ExpandFill });
+        var overview = new Button { Text = "牌组一览", CustomMinimumSize = new Vector2(72, 30) };
+        overview.AddThemeFontSizeOverride("font_size", 12);
+        SvWbTheme.StyleButton(overview);
+        overview.Pressed += () => OpenDeckOverview(deck);
+        statusRow.AddChild(overview);
 
         var bottom = new HBoxContainer();
         bottom.AddThemeConstantOverride("separation", 4);
@@ -456,6 +473,124 @@ public partial class DeckListView : Control
         return box;
     }
 
+    public void OpenDeckOverviewForShot()
+    {
+        var deck = _store.SavedDecks.OrderByDescending(d => d.Cards.Sum(c => c.count)).FirstOrDefault();
+        if (deck != null) OpenDeckOverview(deck);
+    }
+
+    private void OpenDeckOverview(ConstructedDeck deck)
+    {
+        var pool = _store.GetPoolView(deck.PoolId);
+        var profile = DeckRuleResolver.ResolveAndValidate(deck, pool);
+        var entries = CardGalleryQuery.SortByCostAndPack(_store, deck.PoolId,
+            deck.Cards.Select(x => (def: pool.Catalog.TryGetCard(x.cardId), id: x.cardId, count: x.count))
+                .Where(x => x.def != null), x => x.def).ToList();
+        var unresolved = deck.Cards.Where(x => pool.Catalog.TryGetCard(x.cardId) == null).ToList();
+        var modal = new Control { ZIndex = 85, MouseFilter = MouseFilterEnum.Stop };
+        AddChild(modal);
+        modal.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+        var dim = new ColorRect { Color = new Color(0.035f, 0.018f, 0.012f, .87f), MouseFilter = MouseFilterEnum.Stop };
+        modal.AddChild(dim);
+        dim.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+        var margin = new MarginContainer { MouseFilter = MouseFilterEnum.Ignore };
+        modal.AddChild(margin);
+        margin.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+        foreach (string edge in new[] { "left", "right", "top", "bottom" })
+            margin.AddThemeConstantOverride("margin_" + edge, 28);
+        var panel = new PanelContainer();
+        panel.AddThemeStyleboxOverride("panel", SvWbTheme.MakePanelBox(
+            new Color("281916F2"), SunCourt.Bronze, 12, 2, 14));
+        margin.AddChild(panel);
+        var v = new VBoxContainer();
+        v.AddThemeConstantOverride("separation", 12);
+        panel.AddChild(v);
+
+        var head = new HBoxContainer();
+        head.AddThemeConstantOverride("separation", 16);
+        v.AddChild(head);
+        var names = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        head.AddChild(names);
+        var title = new Label { Text = deck.Name, ClipText = true };
+        title.AddThemeFontSizeOverride("font_size", 25);
+        title.AddThemeColorOverride("font_color", SunCourt.Light);
+        names.AddChild(title);
+        var summary = new Label
+        {
+            Text = $"{SvWbTheme.ClanDisplayZh(deck.LeaderClan)}  /  {deck.PoolId}   ·   {deck.Cards.Sum(c => c.count)} / {profile.MaxDeckSize} 张",
+            ClipText = true,
+        };
+        summary.AddThemeColorOverride("font_color", SunCourt.Gold);
+        names.AddChild(summary);
+        var bins = new int[8];
+        foreach (var entry in entries)
+            bins[Math.Clamp(entry.def.BaseCost - 1, 0, 7)] += entry.count;
+        var curve = new Widgets.CostCurveWidget { CustomMinimumSize = new Vector2(164, 52) };
+        head.AddChild(curve);
+        curve.SetData(bins);
+        var types = new Label
+        {
+            Text = $"随从 {entries.Where(x => x.def.Kind == CardKind.Follower).Sum(x => x.count)}\n法术 {entries.Where(x => x.def.Kind == CardKind.Spell).Sum(x => x.count)}\n护符 {entries.Where(x => x.def.Kind == CardKind.Amulet).Sum(x => x.count)}",
+        };
+        types.AddThemeColorOverride("font_color", SvWbTheme.TextSecondary);
+        head.AddChild(types);
+        var edit = new Button { Text = "编辑牌组", CustomMinimumSize = new Vector2(88, 38) };
+        SvWbTheme.StyleButton(edit, isPrimary: true);
+        edit.Pressed += () => { modal.QueueFree(); OnEditDeck?.Invoke(deck); };
+        head.AddChild(edit);
+        var close = new Button { Text = "关闭", CustomMinimumSize = new Vector2(72, 38) };
+        SvWbTheme.StyleButton(close);
+        close.Pressed += modal.QueueFree;
+        head.AddChild(close);
+
+        var scroll = new ScrollContainer { SizeFlagsVertical = SizeFlags.ExpandFill, HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled };
+        SvWbTheme.StyleScroll(scroll);
+        v.AddChild(scroll);
+        var grid = new GridContainer { Columns = 8, SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        grid.AddThemeConstantOverride("h_separation", 8);
+        grid.AddThemeConstantOverride("v_separation", 10);
+        scroll.AddChild(grid);
+        var cards = new List<Widgets.CardVisualWidget>();
+        foreach (var entry in entries)
+        {
+            var cell = new VBoxContainer();
+            cell.AddThemeConstantOverride("separation", 0);
+            grid.AddChild(cell);
+            var quantity = new Label { Text = $"×{entry.count}", HorizontalAlignment = HorizontalAlignment.Right };
+            quantity.AddThemeFontSizeOverride("font_size", 14);
+            quantity.AddThemeColorOverride("font_color", SunCourt.Light);
+            cell.AddChild(quantity);
+            var card = new Widgets.CardVisualWidget();
+            card.Setup(entry.def, _store.CardPrinter, showCopyPips: false);
+            card.SetCardSize(122, 146);
+            cell.AddChild(card);
+            cards.Add(card);
+            var def = entry.def;
+            void Inspect()
+            {
+                var inspector = Widgets.CardInspectorModal.Create(def, _store.CardPrinter);
+                modal.AddChild(inspector);
+                inspector.ZIndex = 90;
+            }
+            card.OnLeftClick += _ => Inspect();
+            card.OnRightClick += _ => Inspect();
+        }
+        foreach (var entry in unresolved)
+            grid.AddChild(new Label { Text = $"未找到卡片 #{entry.cardId} ×{entry.count}", CustomMinimumSize = new Vector2(100, 145), AutowrapMode = TextServer.AutowrapMode.WordSmart });
+        void Arrange()
+        {
+            if (!GodotObject.IsInstanceValid(grid) || scroll.Size.X <= 0) return;
+            float available = scroll.Size.X - 20f;
+            int columns = Math.Clamp((int)((available + 8f) / 128f), 1, 8);
+            float width = Math.Clamp((available - (columns - 1) * 8f) / columns, 92f, 155f);
+            grid.Columns = columns;
+            foreach (var card in cards)
+                card.SetCardSize(width, Mathf.Round(width * 230f / 192f));
+        }
+        scroll.Resized += Arrange;
+        Arrange();
+    }
+
     private static Label Tag(string text, Color color)
     {
         var l = new Label { Text = text };
@@ -492,6 +627,7 @@ public partial class DeckListView : Control
                     Name = r.TryGetProperty("name", out var n) ? (n.GetString() ?? "导入牌组") : "导入牌组",
                     PoolId = r.TryGetProperty("pool_id", out var pi) ? (pi.GetString() ?? "二代") : "二代",
                     LeaderClan = r.TryGetProperty("leader_clan", out var lc) ? (lc.GetString() ?? "中立") : "中立",
+                    LeaderCharacterId = r.TryGetProperty("leader_character_id", out var lcid) ? (lcid.GetString() ?? "") : "",
                 };
                 if (r.TryGetProperty("cards", out var cs) && cs.ValueKind == System.Text.Json.JsonValueKind.Array)
                 {

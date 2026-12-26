@@ -1194,13 +1194,7 @@ public sealed class TurnRunner
         static bool InBool(Ast.BoolExpr b)
         {
             if (b == null) return false;
-            if (b is Ast.CompareExpr c)
-            {
-                if (c.Left != null && c.Left.Op is Ast.NumOp.Counter or Ast.NumOp.SplitOf
-                    && c.Left.Counter.Name == "spellboost") return true;
-                if (c.Right != null && c.Right.Op is Ast.NumOp.Counter or Ast.NumOp.SplitOf
-                    && c.Right.Counter.Name == "spellboost") return true;
-            }
+            if (b is Ast.CompareExpr c && (InNum(c.Left) || InNum(c.Right))) return true;
             if (b is Ast.AndExpr a2) foreach (var x in a2.Items) if (InBool(x)) return true;
             if (b is Ast.OrExpr o2) foreach (var x in o2.Items) if (InBool(x)) return true;
             if (b is Ast.NotExpr n2) return InBool(n2.Inner);
@@ -1211,6 +1205,7 @@ public sealed class TurnRunner
             if (n == null) return false;
             if (n.Op is Ast.NumOp.Counter or Ast.NumOp.SplitOf && n.Counter.Name == "spellboost") return true;
             if (n.Args != null) foreach (var x in n.Args) if (InNum(x)) return true;
+            if (n.Op == Ast.NumOp.Cond && (InBool(n.Cond) || InNum(n.Then) || InNum(n.Else))) return true;
             return false;
         }
         static bool InBody(IReadOnlyList<Ast.EffectNode> body)
@@ -1239,7 +1234,8 @@ public sealed class TurnRunner
                         if (InNum(ms2.Attack) || InNum(ms2.Life)) return true;
                         break;
                     case Ast.ModifyCounterNode mc2:
-                        if (mc2.Counter.Name == "spellboost") return true;
+                        // Writing a boost to a target does not make the writer a
+                    // receiver. Only a genuine read or its own trigger does.
                         if (InNum(mc2.Delta)) return true;
                         break;
                     // 180 号文档 B3：这五类节点的数值同样可能引用 spellboost，

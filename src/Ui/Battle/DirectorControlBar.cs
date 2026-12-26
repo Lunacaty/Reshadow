@@ -9,7 +9,6 @@ namespace ShadowverseFan.Ui.Battle;
 /// </summary>
 public partial class DirectorControlBar : PanelContainer
 {
-    public event Action OnStartMatch;
     public event Action<int> OnOpenDeckEditor;
     public event Action OnTogglePerspective;
     public event Action OnUndo;
@@ -17,7 +16,7 @@ public partial class DirectorControlBar : PanelContainer
     public event Action OnSaveReplay;
     public event Action OnExit;
 
-    private Button _startBtn;
+    private Button _flipBtn;
     private Button _saveBtn;
     private Label _statusLabel;
 
@@ -37,10 +36,6 @@ public partial class DirectorControlBar : PanelContainer
         row1.AddThemeConstantOverride("separation", 6);
         root.AddChild(row1);
 
-        _startBtn = MakeBtn("▶ 开始第 1 回合", 124, primary: true);
-        _startBtn.Pressed += () => OnStartMatch?.Invoke();
-        row1.AddChild(_startBtn);
-
         var deck0Btn = MakeBtn($"🎴 调牌库:{Trunc(p0Name, 5)}", 122);
         deck0Btn.Pressed += () => OnOpenDeckEditor?.Invoke(0);
         row1.AddChild(deck0Btn);
@@ -49,9 +44,9 @@ public partial class DirectorControlBar : PanelContainer
         deck1Btn.Pressed += () => OnOpenDeckEditor?.Invoke(1);
         row1.AddChild(deck1Btn);
 
-        var flipBtn = MakeBtn("🔄 换视角", 82);
-        flipBtn.Pressed += () => OnTogglePerspective?.Invoke();
-        row1.AddChild(flipBtn);
+        _flipBtn = MakeBtn("🔄 换视角", 82);
+        _flipBtn.Pressed += () => OnTogglePerspective?.Invoke();
+        row1.AddChild(_flipBtn);
 
         var undoBtn = MakeBtn("↩ 撤销", 74);
         undoBtn.Pressed += () => OnUndo?.Invoke();
@@ -71,7 +66,6 @@ public partial class DirectorControlBar : PanelContainer
 
         _statusLabel = new Label
         {
-            Text = "🎬 导演准备阶段：可先点「调牌库」定制双方起手 4 张牌，再点「▶ 开始第 1 回合」",
             ClipText = true,
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
         };
@@ -80,9 +74,9 @@ public partial class DirectorControlBar : PanelContainer
         root.AddChild(_statusLabel);
     }
 
-    public void UpdateState(bool inMulligan, int activePlayer, int viewPlayer, string p0Name, string p1Name, int recordedSteps, string customHint = null)
+    public void UpdateState(bool inMulligan, bool choosing, int activePlayer, int viewPlayer, string p0Name, string p1Name, int recordedSteps, string customHint = null)
     {
-        if (_startBtn != null) _startBtn.Visible = inMulligan;
+        _flipBtn.Disabled = inMulligan || choosing;
         if (_statusLabel == null) return;
         if (!string.IsNullOrWhiteSpace(customHint))
         {
@@ -92,7 +86,7 @@ public partial class DirectorControlBar : PanelContainer
         string viewName = viewPlayer == 0 ? p0Name : p1Name;
         string actName = activePlayer == 0 ? p0Name : p1Name;
         _statusLabel.Text = inMulligan
-            ? $"🎬 准备阶段（已录 {recordedSteps} 步）· 点「调牌库」可精确设定双方起手与抽牌序"
+            ? $"🎬 {viewName} 正在换牌  |  可用「调牌库」调整双方起手与抽牌顺序"
             : $"🎬 当前回合：{actName}  |  当前操作视角：{viewName}  |  已录制 {recordedSteps} 步";
     }
 

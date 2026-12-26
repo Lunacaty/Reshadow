@@ -2,6 +2,7 @@ using System;
 using Godot;
 using ShadowverseFan.KernelV3.Vm;
 using ShadowverseFan.Ui.Bridge;
+using ShadowverseFan.Ui.Live2D;
 using ShadowverseFan.Ui.Theme;
 
 namespace ShadowverseFan.Ui.Battle;
@@ -24,11 +25,63 @@ public partial class LeaderMedallionWidget : Control
     public RuntimeEntity Leader => _ctrl?.Leader(_playerId);
     public bool IsEnemy { get; private set; }
 
+    // Both portraits use identical display dimensions (enlarged to showcase dynamic leaders).
+    public float DisplayScale => 1.58f;
+    public Vector2 PortraitCenterInParent => Position + new Vector2(FrameCx,
+        FlipY(FrameT + FrameH * .55f)) * DisplayScale;
+    public float ScaledHalfWidth => FrameCx * DisplayScale;
+    private const float OrbInsetY = 22f;
+    // A 2-unit outline must never straddle the render-target border. Both
+    // frames use the same safe inset, including at fractional DPI scaling.
+    private const float FrameEdgeInset = 4f;
+    internal Rect2 FrameInParent => new(Position + new Vector2(FrameL, FrameT) * DisplayScale,
+        new Vector2(FrameW, FrameH) * DisplayScale);
+
+    internal void PlaceAtViewportEdge(float centerX, float viewportHeight)
+    {
+        float top = IsEnemy ? FrameEdgeInset : viewportHeight - FrameEdgeInset - FrameH * DisplayScale;
+        Position = new Vector2(centerX - FrameCx * DisplayScale, top - FrameT * DisplayScale);
+    }
+
     public event Action OnLeaderClicked;
     public event Action<bool> OnEvolveOrbClicked;   // true = 超进化
 
     private BattleSessionController _ctrl;
     private int _playerId;
+
+    private LeaderPortraitView _portraitView;
+    private Control _fgOverlay;
+    private string _loadedLeaderCharacterId = "";
+    private bool _hiddenForCutIn;
+
+    /// <summary>进化全屏演出期间暂时隐藏拱框内立绘，避免框内外双分身穿帮；收回时恢复显示。</summary>
+    public void SetPortraitHiddenForCutIn(bool hidden)
+    {
+        if (_hiddenForCutIn == hidden) return;
+        _hiddenForCutIn = hidden;
+        if (_portraitView != null && IsInstanceValid(_portraitView))
+            _portraitView.Visible = !hidden && _portraitView.IsShowingPortrait;
+        QueueRedraw();
+    }
+
+    /// <summary>触发拱框内主战的轻度微动反应（如非 Spine 主战进化时同步点头/微笑）。</summary>
+    public void TriggerEvolveReaction()
+    {
+        _portraitView?.TriggerTapReaction();
+    }
+
+    /// <summary>在拱形裁剪框内原位播放进化动画（敌方 10_extra_b1..b3），返回动画参考时长。</summary>
+    internal float PlayGen1Request(ShadowverseFan.Ui.Spine.Gen1LeaderMotionPolicy.MotionRequest request,bool commitEvolved)
+        => _portraitView?.PlayGen1Request(request,commitEvolved)??0f;
+
+    internal void MarkGen1SkinEvolved() => _portraitView?.MarkGen1SkinEvolved();
+
+    public float PlayInPlaceEvolveMotion(int evoIndex)
+    {
+        return _portraitView != null && IsInstanceValid(_portraitView)
+            ? _portraitView.PlayInPlaceEvolveMotion(IsEnemy, evoIndex)
+            : 0f;
+    }
 
     private bool _isCandidate;
 
@@ -68,13 +121,14 @@ public partial class LeaderMedallionWidget : Control
         if (!_isCandidate && !_isAttackLegal && !_isAttackHovered) return;
         _pulseTime += (float)delta;
         QueueRedraw();
+        _fgOverlay?.QueueRedraw();
     }
 
     // 紧贴拱框左右肩部（拱框 l=34, w=172 -> 左肩 36 / 右肩 202），
     // 早先写 -34 会让进化球脱离拱框飞到沙地上。
     private static readonly Vector2 EpOrbOffset = new(2f, 0f);
     private static readonly Vector2 SepOrbOffset = new(168f, 0f);
-    private const float OrbRadius = 20f;
+    private const float OrbRadius = 18.5f;
 
     public void Setup(BattleSessionController ctrl, int playerId, bool isEnemy)
     {
@@ -83,25 +137,77 @@ public partial class LeaderMedallionWidget : Control
         IsEnemy = isEnemy;
         // 不再缓存 Leader 引用（见 Leader 属性注释）。
 
-        CustomMinimumSize = new Vector2(240, 150);
-        Size = new Vector2(240, 150);
+        CustomMinimumSize = new Vector2(224, 126);
+        Size = new Vector2(224, 126);
+        PivotOffset = Vector2.Zero;
+        Scale = Vector2.One * DisplayScale;
         MouseFilter = MouseFilterEnum.Stop;
         MouseDefaultCursorShape = CursorShape.PointingHand;
+
+        EnsurePortraitLayers();
+        SyncLeaderPortrait();
         QueueRedraw();
+        _fgOverlay?.QueueRedraw();
+    }
+
+    private void EnsurePortraitLayers()
+    {
+        if (_portraitView == null || !IsInstanceValid(_portraitView))
+        {
+            _portraitView = new LeaderPortraitView
+            {
+                MouseFilter = MouseFilterEnum.Ignore,
+                Position = new Vector2(FrameL + 5f, FrameT + 4f),
+                Size = new Vector2(FrameW - 10f, FrameH - 8f),
+                ZIndex = 0,
+            };
+            AddChild(_portraitView);
+        }
+
+        if (_fgOverlay == null || !IsInstanceValid(_fgOverlay))
+        {
+            _fgOverlay = new MedallionForegroundOverlay(this)
+            {
+                MouseFilter = MouseFilterEnum.Ignore,
+                Position = Vector2.Zero,
+                Size = new Vector2(224, 126),
+                ZIndex = 0,
+            };
+            AddChild(_fgOverlay);
+        }
+    }
+
+    private void SyncLeaderPortrait()
+    {
+        if (_portraitView == null || !IsInstanceValid(_portraitView)) return;
+        string charId = _ctrl?.LeaderCharacterIdOf(_playerId) ?? "";
+        _loadedLeaderCharacterId = charId;
+        _portraitView.SetCharacter(
+            charId,
+            LeaderPortraitView.FramingMode.Medallion,
+            invertArchVertically: IsEnemy,
+            allowLive2D: true);
+    }
+
+    private sealed partial class MedallionForegroundOverlay : Control
+    {
+        private readonly LeaderMedallionWidget _owner;
+        public MedallionForegroundOverlay(LeaderMedallionWidget owner) => _owner = owner;
+        public override void _Draw() => _owner?.DrawForeground(this);
     }
 
     // 拱框几何（唯一真相：下面所有球与盾都从这几个常量推出来，
     // 不再各自写死坐标 —— 之前 EP 球跑到 x=2、SEP 在 x=168，
     // 距中线差了 118 与 48，肉眼一看就是歪的）。
-    private const float FrameL = 34f;
-    private const float FrameW = 172f;
+    private const float FrameL = 46f;
+    private const float FrameW = 148f;
     // 拱框在控件内的上边距。
     // 控件高 150，拱框 108 高 -> 余量 42。
     // 我方贴窗口底部时拱框要往下压、敌方贴顶部时要往上抬，
     // 否则贴边后框会被窗口边缘切掉。
     private const float FrameT = 4f;
     private const float FrameH = 108f;
-    private const float FrameR = FrameL + FrameW;           // 206
+    private const float FrameR = FrameL + FrameW;           // 194
     private const float FrameCx = FrameL + FrameW * 0.5f;   // 120 —— 拱框中线
 
     /// <summary>拱顶在控件内的 y（翻转前）。</summary>
@@ -145,8 +251,13 @@ public partial class LeaderMedallionWidget : Control
         // 所以开头取一次存进局部变量，本帧统一用它。
         var leader = Leader;
         if (leader?.Def == null) return;
-        var font = ThemeDB.FallbackFont;
 
+        // 若外部修改了牌组主战角色或切换了视角，自动同步立绘/Live2D
+        string curCharId = _ctrl?.LeaderCharacterIdOf(_playerId) ?? "";
+        if (!string.Equals(curCharId, _loadedLeaderCharacterId, StringComparison.OrdinalIgnoreCase))
+            SyncLeaderPortrait();
+
+        var font = ThemeDB.FallbackFont;
         var clanCol = SvWbTheme.ClanColor(leader.Clan.IsValid ? leader.Clan.Name : null);
 
         float l = FrameL, w = FrameW, t = FrameT, h = FrameH;
@@ -162,7 +273,9 @@ public partial class LeaderMedallionWidget : Control
             new(l + w, FlipY(t + 42f)),
             new(l + w, FlipY(t + h)),
         };
-        DrawColoredPolygon(arch, new Color("D6C7B2"));
+        DrawPolygon(arch, [SunCourt.Bronze, SunCourt.Gold, SunCourt.Light, SunCourt.Gold,
+            SunCourt.Light, SunCourt.Gold, SunCourt.Bronze]);
+        DrawPolyline([..arch, arch[0]], SunCourt.Ink, 2, true);
 
         // 内层轮廓：把外轮廓的每个顶点向形状中心收缩。
         // 不能拿「翻转后的基点」去做仿射 —— arch 已经是翻转坐标，
@@ -171,22 +284,79 @@ public partial class LeaderMedallionWidget : Control
         Vector2[] inner = new Vector2[arch.Length];
         for (int i = 0; i < arch.Length; i++)
             inner[i] = shapeCenter + (arch[i] - shapeCenter) * 0.92f;
-        DrawColoredPolygon(inner, clanCol.Darkened(0.72f).Lerp(new Color("141020"), 0.5f));
+        DrawColoredPolygon(inner, new Color("321B18"));
+        DrawPolyline([..inner, inner[0]], SunCourt.Bronze, 1.5f, true);
 
-        // 立绘窗内的职业纹章
-        Vector2 c = new(l + w * 0.5f, FlipY(t + h * 0.55f));
-        DrawCircle(c, 30f, clanCol.Lightened(0.10f) with { A = 0.35f });
-        DrawArc(c, 30f, 0, Mathf.Tau, 32, new Color(0.9f, 0.94f, 1f, 0.25f), 1.5f);
-        string initial = SvWbTheme.ClanDisplayZh(leader.Clan.IsValid ? leader.Clan.Name : null);
-        if (initial.Length > 1) initial = initial.Substring(0, 1);
-        var isz = font.GetStringSize(initial, HorizontalAlignment.Left, -1, 30);
-        // 职业汉字纹章整句渐变（190 号文档 问题 3 ③）。
-        SvWbTheme.DrawGradientString(this, font,
-            new Vector2(c.X - isz.X * 0.5f, c.Y + 10f), initial,
-            30, SvWbTheme.GradGold.Light, SvWbTheme.GradGold.Main);
+        bool hasPortrait = _portraitView != null && IsInstanceValid(_portraitView) && _portraitView.IsShowingPortrait;
+        if (!hasPortrait)
+        {
+            Vector2 c = new(l + w * 0.5f, FlipY(t + h * 0.55f));
+            var crest = SunCourt.FlowArt("04_leader_crest");
+            if (crest != null)
+            {
+                // Keep the live clan color and glyph inside the open portrait frame.
+                DrawCircle(c, 31f, clanCol.Darkened(.56f));
+                const float half = 47f;
+                // Mirror the ornate bezel with the arch, but keep the clan glyph upright.
+                if (IsEnemy)
+                {
+                    DrawSetTransform(c, 0, new Vector2(1, -1));
+                    DrawTextureRect(crest, new Rect2(-Vector2.One * half, Vector2.One * (2f * half)), false);
+                    DrawSetTransform(Vector2.Zero, 0, Vector2.One);
+                }
+                else DrawTextureRect(crest, new Rect2(c - Vector2.One * half, Vector2.One * (2f * half)), false);
+            }
+            else
+            {
+                for (int i = 0; i < 24; i++)
+                {
+                    var v = Vector2.Right.Rotated(i * Mathf.Tau / 24);
+                    DrawLine(c + v * 31, c + v * (i % 3 == 0 ? 42 : 36), SunCourt.Gold, 1, true);
+                }
+                SunCourt.Disc(this, c, 32, clanCol.Darkened(.56f), SunCourt.Gold);
+            }
+            string initial = SvWbTheme.ClanDisplayZh(leader.Clan.IsValid ? leader.Clan.Name : null);
+            if (initial.Length > 1) initial = initial.Substring(0, 1);
+            var isz = font.GetStringSize(initial, HorizontalAlignment.Left, -1, 30);
+            // 职业汉字纹章整句渐变（190 号文档 问题 3 ③）。
+            SvWbTheme.DrawGradientString(this, font,
+                new Vector2(c.X - isz.X * 0.5f, c.Y + 10f), initial,
+                30, SvWbTheme.GradGold.Light, SvWbTheme.GradGold.Main);
+        }
+
+        // 前景元素（血盾、进化球、高亮准星、护盾徽章）交由 _fgOverlay 画在立绘之上
+        _fgOverlay?.QueueRedraw();
+    }
+
+    private void DrawForeground(Control canvas)
+    {
+        var leader = Leader;
+        if (leader?.Def == null) return;
+        var font = ThemeDB.FallbackFont;
+        float l = FrameL, w = FrameW, t = FrameT, h = FrameH;
+
+        // 若有主战立绘/Live2D，在立绘上补描一圈拱形金边，使立绘严丝合缝嵌在框内
+        if (_portraitView != null && IsInstanceValid(_portraitView) && _portraitView.IsShowingPortrait)
+        {
+            Vector2[] arch =
+            {
+                new(l, FlipY(t + h)),
+                new(l, FlipY(t + 42f)),
+                new(l + w * 0.16f, FlipY(t + 12f)),
+                new(l + w * 0.5f, FlipY(t)),
+                new(l + w * 0.84f, FlipY(t + 12f)),
+                new(l + w, FlipY(t + 42f)),
+                new(l + w, FlipY(t + h)),
+            };
+            Vector2 shapeCenter = new(FrameCx, FlipY(t + h * 0.5f));
+            Vector2[] inner = new Vector2[arch.Length];
+            for (int i = 0; i < arch.Length; i++)
+                inner[i] = shapeCenter + (arch[i] - shapeCenter) * 0.92f;
+            canvas.DrawPolyline([..inner, inner[0]], SunCourt.Gold, 1.8f, true);
+        }
 
         // 生命红盾（右侧，垂直位置同样跟随翻转）
-        Vector2 shield = new(FrameR - 4f, FlipY(t + 46f));
+        Vector2 shield = new(FrameR - 4f, FlipY(t + 76f));
         Vector2[] sp =
         {
             new(shield.X, shield.Y - 26f), new(shield.X + 22f, shield.Y - 18f),
@@ -194,119 +364,113 @@ public partial class LeaderMedallionWidget : Control
             new(shield.X, shield.Y + 30f), new(shield.X - 12f, shield.Y + 22f),
             new(shield.X - 21f, shield.Y + 6f), new(shield.X - 22f, shield.Y - 18f),
         };
-        DrawColoredPolygon(sp, new Color("D97706"));
+        if (IsEnemy)
+            for (int i = 0; i < sp.Length; i++)
+                sp[i].Y = 2f * shield.Y - sp[i].Y;
+        canvas.DrawColoredPolygon(sp, new Color("D97706"));
         var spi = new Vector2[sp.Length];
         for (int i = 0; i < sp.Length; i++) spi[i] = shield + (sp[i] - shield) * 0.82f;
-        DrawColoredPolygon(spi, new Color("991B1B"));
+        canvas.DrawColoredPolygon(spi, new Color("991B1B"));
 
         int shownLife = Math.Max(0, leader.Life + VisualLifeOffset);
         string life = shownLife.ToString();
         var lsz = font.GetStringSize(life, HorizontalAlignment.Left, -1, 22);
-        DrawString(font, new Vector2(shield.X - lsz.X * 0.5f, shield.Y + 8f), life,
+        canvas.DrawString(font, new Vector2(shield.X - lsz.X * 0.5f, shield.Y + 8f), life,
                    HorizontalAlignment.Left, -1, 22, Colors.White);
-
-        // 不再印「XX主战者」—— 职业已经由立绘窗里的汉字纹章表达了，
-        // 框下再写一遍是冗余，而且会顶到窗口边界。
 
         if (_ctrl == null) return;
 
-        // EP / SEP 进化球：必须关于拱框中线 FrameCx **严格对称**。
-        // 之前 EP 在 x=2、SEP 在 x=168，距中线 118 / 48 ——
-        // 肉眼看起来就是「EP 悬空吊在左边、SEP 贴着框」。
         int ep = _ctrl.ReadCounter(_playerId, "ep");
-
-        // 球心落在拱框两肩上，且左右等距；
-        // 纵向贴着横梁内侧（我方在上沿、敌方在下沿）。
-        float orbY = FlipY(t + 8f);
-        float orbDx = FrameW * 0.5f - 14f;   // 距中线的水平偏移，左右同值
-        DrawEvolutionOrb(new Vector2(FrameCx - orbDx, orbY), ep,
-                         new Color("F59E0B"), "EP", font);
+        float orbY = FlipY(t + OrbInsetY);
+        float orbDx = FrameW * 0.5f - 14f;
+        DrawEvolutionOrb(canvas, new Vector2(FrameCx - orbDx, orbY), ep,
+                         new Color("F59E0B"));
         if (_ctrl.State.Rules.SuperEvolutionEnabled)
-            DrawEvolutionOrb(new Vector2(FrameCx + orbDx, orbY), _ctrl.ReadCounter(_playerId, "sep"),
-                             new Color("A855F7"), "SEP", font);
+            DrawEvolutionOrb(canvas, new Vector2(FrameCx + orbDx, orbY), _ctrl.ReadCounter(_playerId, "sep"),
+                             new Color("A855F7"));
 
-        // 候选态：主战者也能被点选时，套一圈金色呼吸光环。
-        // 没有它，玩家会以为「只有随从能选」，对着主战者犹豫。
         if (_isCandidate)
         {
             float pulse = 0.55f + 0.45f * Mathf.Sin(_pulseTime * 4f);
             var gold = new Color(0.98f, 0.85f, 0.28f, pulse);
-            DrawRect(new Rect2(FrameL - 8f, FrameT - 8f, FrameW + 16f, FrameH + 16f),
+            canvas.DrawRect(new Rect2(FrameL - 8f, FrameT - 8f, FrameW + 16f, FrameH + 16f),
                      gold, false, 3f);
-            DrawRect(new Rect2(FrameL - 13f, FrameT - 13f, FrameW + 26f, FrameH + 26f),
+            canvas.DrawRect(new Rect2(FrameL - 13f, FrameT - 13f, FrameW + 26f, FrameH + 26f),
                      new Color(0.98f, 0.85f, 0.28f, pulse * 0.32f), false, 1.5f);
         }
 
-        // 攻击瞄准态：与随从一致 —— 合法绯红呼吸框 + 双环准星，非法红叉 + 原因。
         if (_isAttackLegal)
         {
             float ap = 0.55f + 0.45f * Mathf.Sin(_pulseTime * 5f);
             var crimson = new Color(0.98f, 0.30f, 0.35f, ap);
-            DrawRect(new Rect2(FrameL - 8f, FrameT - 8f, FrameW + 16f, FrameH + 16f),
+            canvas.DrawRect(new Rect2(FrameL - 8f, FrameT - 8f, FrameW + 16f, FrameH + 16f),
                      crimson, false, 3f);
             if (_isAttackHovered)
             {
                 var ctr = new Vector2(FrameCx, FrameT + FrameH * 0.5f);
-                DrawArc(ctr, 34f, 0, Mathf.Tau, 32, crimson, 2.5f);
-                DrawArc(ctr, 26f, 0, Mathf.Tau, 32, new Color(1f, 0.85f, 0.35f, ap), 1.5f);
-                DrawLine(ctr + new Vector2(-40, 0), ctr + new Vector2(-22, 0), crimson, 2f);
-                DrawLine(ctr + new Vector2(22, 0), ctr + new Vector2(40, 0), crimson, 2f);
-                DrawLine(ctr + new Vector2(0, -40), ctr + new Vector2(0, -22), crimson, 2f);
-                DrawLine(ctr + new Vector2(0, 22), ctr + new Vector2(0, 40), crimson, 2f);
+                canvas.DrawArc(ctr, 34f, 0, Mathf.Tau, 32, crimson, 2.5f);
+                canvas.DrawArc(ctr, 26f, 0, Mathf.Tau, 32, new Color(1f, 0.85f, 0.35f, ap), 1.5f);
+                canvas.DrawLine(ctr + new Vector2(-40, 0), ctr + new Vector2(-22, 0), crimson, 2f);
+                canvas.DrawLine(ctr + new Vector2(22, 0), ctr + new Vector2(40, 0), crimson, 2f);
+                canvas.DrawLine(ctr + new Vector2(0, -40), ctr + new Vector2(0, -22), crimson, 2f);
+                canvas.DrawLine(ctr + new Vector2(0, 22), ctr + new Vector2(0, 40), crimson, 2f);
             }
         }
         else if (_isAttackHovered)
         {
             var deny = new Color(0.92f, 0.25f, 0.25f, 0.95f);
-            DrawLine(new Vector2(FrameL - 6f, FrameT - 6f),
+            canvas.DrawLine(new Vector2(FrameL - 6f, FrameT - 6f),
                      new Vector2(FrameL + FrameW + 6f, FrameT + FrameH + 6f), deny, 3.5f);
-            DrawLine(new Vector2(FrameL + FrameW + 6f, FrameT - 6f),
+            canvas.DrawLine(new Vector2(FrameL + FrameW + 6f, FrameT - 6f),
                      new Vector2(FrameL - 6f, FrameT + FrameH + 6f), deny, 3.5f);
             if (!string.IsNullOrEmpty(_attackDenyReason))
             {
                 var fs = ThemeDB.FallbackFont;
                 var sz = fs.GetStringSize(_attackDenyReason, HorizontalAlignment.Left, -1, 11);
                 var bp = new Vector2(FrameCx - sz.X * 0.5f - 4f, FrameT - 24f);
-                DrawRect(new Rect2(bp, new Vector2(sz.X + 8f, 18f)), new Color(0.10f, 0.02f, 0.02f, 0.92f));
-                DrawString(fs, bp + new Vector2(4f, 13f), _attackDenyReason,
+                canvas.DrawRect(new Rect2(bp, new Vector2(sz.X + 8f, 18f)), new Color(0.10f, 0.02f, 0.02f, 0.92f));
+                canvas.DrawString(fs, bp + new Vector2(4f, 13f), _attackDenyReason,
                            HorizontalAlignment.Left, -1, 11, new Color(1f, 0.75f, 0.75f));
             }
         }
 
         if (_dimmed)
-            DrawRect(new Rect2(0, 0, Size.X, Size.Y), new Color(0.02f, 0.03f, 0.06f, 0.62f));
-        DrawAuraShieldBadge();
+            canvas.DrawRect(new Rect2(0, 0, Size.X, Size.Y), new Color(0.02f, 0.03f, 0.06f, 0.62f));
+        DrawAuraShieldBadge(canvas);
     }
 
-    private void DrawEvolutionOrb(Vector2 c, int count, Color tint, string label, Font font)
+    private void DrawEvolutionOrb(Control canvas, Vector2 c, int count, Color tint)
     {
         bool usable = count > 0;
-        DrawCircle(c + new Vector2(1.5f, 2f), OrbRadius + 2f, new Color(0, 0, 0, 0.55f));
-        DrawCircle(c, OrbRadius + 2f, new Color("92400E"));
-        DrawCircle(c, OrbRadius, usable ? tint.Darkened(0.35f) : new Color("1E293B"));
-        DrawArc(c, OrbRadius, 0, Mathf.Tau, 28,
-                usable ? new Color("FEF08A") : new Color("475569"), 2f);
+        canvas.DrawCircle(c + new Vector2(1.5f, IsEnemy ? -2f : 2f), OrbRadius + 2f, new Color(0, 0, 0, 0.55f));
+        canvas.DrawCircle(c, OrbRadius + 2f, new Color("92400E"));
+        canvas.DrawCircle(c, OrbRadius, usable ? tint.Darkened(0.35f) : SunCourt.Ink);
+        canvas.DrawArc(c, OrbRadius, 0, Mathf.Tau, 28,
+                usable ? new Color("FEF08A") : SunCourt.Bronze, 2f);
 
-        // 球内菱形豆：数量即剩余进化点
         int shown = Math.Min(count, 3);
         for (int i = 0; i < shown; i++)
         {
-            Vector2 d = c + new Vector2((i - (shown - 1) * 0.5f) * 9f, 0f);
-            Vector2[] bean =
-            {
-                new(d.X, d.Y - 4f), new(d.X + 3f, d.Y),
-                new(d.X, d.Y + 4f), new(d.X - 3f, d.Y),
-            };
-            DrawColoredPolygon(bean, new Color("FEF3C7"));
+            Vector2 d = c + new Vector2((i - (shown - 1) * .5f) * 16.5f / DisplayScale, 0f);
+            DrawEvolutionCrystal(canvas, d);
         }
+    }
 
-        var sz = font.GetStringSize(label, HorizontalAlignment.Left, -1, 9);
-        // EP / SEP 标签：可用时走金色渐变，不可用时走灰阶渐变。
-        var orbPair = usable ? SvWbTheme.GradGold
-                             : (new Color("CBD5E1"), new Color("64748B"));
-        SvWbTheme.DrawGradientString(this, font,
-            new Vector2(c.X - sz.X * 0.5f, c.Y + OrbRadius + 12f), label,
-            9, orbPair.Item1, orbPair.Item2);
+    private void DrawEvolutionCrystal(Control canvas, Vector2 p)
+    {
+        float w = 5f / DisplayScale, h = 9f / DisplayScale, stroke = 1.0f / DisplayScale;
+        Vector2 top = p + new Vector2(0, -h), upperR = p + new Vector2(w, -h * .38f);
+        Vector2 lowerR = p + new Vector2(w * .64f, h * .48f), bottom = p + new Vector2(0, h);
+        Vector2 lowerL = p + new Vector2(-w * .64f, h * .48f), upperL = p + new Vector2(-w, -h * .38f);
+        Vector2 mid = p + new Vector2(-w * .16f, -h * .1f);
+        canvas.DrawColoredPolygon([top, upperR, lowerR, bottom, lowerL, upperL], new Color("BC742E"));
+        canvas.DrawColoredPolygon([top, upperL, mid], new Color("FFF7CE"));
+        canvas.DrawColoredPolygon([top, mid, upperR], new Color("F5CD73"));
+        canvas.DrawColoredPolygon([upperL, lowerL, bottom, mid], new Color("E6AA4D"));
+        canvas.DrawColoredPolygon([mid, bottom, lowerR, upperR], new Color("B96A22"));
+        canvas.DrawColoredPolygon([top, mid, bottom, lowerL], new Color("FFDF83"));
+        canvas.DrawPolyline([top, upperR, lowerR, bottom, lowerL, upperL, top], new Color("FFF3B9"), stroke, true);
+        canvas.DrawLine(top, mid, new Color("FFFDF0"), stroke * .8f, true);
     }
 
     public override void _GuiInput(InputEvent @event)
@@ -315,7 +479,7 @@ public partial class LeaderMedallionWidget : Control
         if (mb.ButtonIndex != MouseButton.Left) return;
 
         // 与绘制用同一套推导，避免「看到的球」和「点得到的球」错位。
-        float orbY = FlipY(FrameT + 8f);
+        float orbY = FlipY(FrameT + OrbInsetY);
         float orbDx = FrameW * 0.5f - 14f;
         var epC = new Vector2(FrameCx - orbDx, orbY);
         var sepC = new Vector2(FrameCx + orbDx, orbY);
@@ -323,11 +487,11 @@ public partial class LeaderMedallionWidget : Control
         if (_ctrl?.State.Rules.SuperEvolutionEnabled == true && mb.Position.DistanceTo(sepC) <= OrbRadius + 3f)
         { OnEvolveOrbClicked?.Invoke(true); AcceptEvent(); }
         else if (mb.Position.DistanceTo(epC) <= OrbRadius + 3f) { OnEvolveOrbClicked?.Invoke(false); AcceptEvent(); }
-        else { OnLeaderClicked?.Invoke(); AcceptEvent(); }
+        else { _portraitView?.TriggerTapReaction(); OnLeaderClicked?.Invoke(); AcceptEvent(); }
     }
 
     /// <summary>主战者挂着减伤/上限光环时，在红盾上方挂一枚护盾徽章。</summary>
-    private void DrawAuraShieldBadge()
+    private void DrawAuraShieldBadge(Control canvas)
     {
         var st = BoardUnitWidget.CurrentController?.State;
         var e = Leader;
@@ -347,13 +511,13 @@ public partial class LeaderMedallionWidget : Control
         var tex = KeywordSvgAtlas.Get("badge_shield");
         if (tex == null) return;
         var pos = new Vector2(Size.X + 2f, 4f);
-        DrawTextureRect(tex, new Rect2(pos, new Vector2(22, 22)), false);
+        canvas.DrawTextureRect(tex, new Rect2(pos, new Vector2(22, 22)), false);
 
         // 数值必须显示：只挂图标看不出是 -1 还是 -5，也分不清减伤与上限。
         string tip = first.Kind == ShadowverseFan.KernelV3.Ast.DamageAuraKind.TakenCap
             ? "<=" + amt
             : (first.IsReduction ? "-" : "+") + amt;
-        DrawString(ThemeDB.FallbackFont, pos + new Vector2(-12, 30), tip,
+        canvas.DrawString(ThemeDB.FallbackFont, pos + new Vector2(-12, 30), tip,
                    HorizontalAlignment.Center, 34, 10,
                    new Color(1f, 0.92f, 0.55f));
     }

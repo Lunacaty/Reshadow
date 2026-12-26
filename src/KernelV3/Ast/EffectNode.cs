@@ -539,7 +539,7 @@ public sealed class BranchModeNode : EffectNode
 ///
 /// 这不是"生成一张卡"，而是一次原子操作：
 ///   · 丢弃当前牌库的全部内容（**不进任何区域**，不污染 BanishedCount）
-///   · 装入具名牌组定义的整套卡
+///   · 装入具名牌组定义的整套卡，使用本场对局的随机源洗牌一次
 ///
 /// 旧实现把它拆成 MoveZone(Banished) + SpawnCard(单卡)，两个后果：
 ///   1. "Apocalypse Deck" 是全库 0 命中的名字，实际生成一张查不到的卡

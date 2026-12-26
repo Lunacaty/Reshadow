@@ -57,6 +57,13 @@ public sealed class DeckEditorViewModel
 
     public int TotalCardCount => WorkingDeck.Cards.Sum(c => c.count);
 
+    /// <summary>更换当前编辑牌组绑定的主战角色（与职业解耦，任何职业均可自由选择）。</summary>
+    public void SetLeaderCharacter(string leaderCharacterId)
+    {
+        WorkingDeck = _store.SetDeckLeaderCharacter(WorkingDeck, leaderCharacterId) ?? WorkingDeck;
+        OnStateChanged?.Invoke();
+    }
+
     public int GetCopyCount(int cardId)
     {
         foreach (var c in WorkingDeck.Cards)
@@ -233,7 +240,7 @@ public sealed class DeckEditorViewModel
 
         if (!string.IsNullOrWhiteSpace(ActiveTraitFilter))
             query = query.Where(c => c.Traits != null &&
-                c.Traits.Any(t => string.Equals(t.Name, ActiveTraitFilter, StringComparison.OrdinalIgnoreCase)));
+                c.Traits.Any(t => TraitPresentation.Matches(t.Name, ActiveTraitFilter)));
 
         if (!string.IsNullOrWhiteSpace(ActiveKeywordFilter))
             query = query.Where(c => CardHasKeyword(c, ActiveKeywordFilter));
@@ -265,7 +272,7 @@ public sealed class DeckEditorViewModel
                 _store.CardPrinter.PrintCard(c).Contains(kw, StringComparison.OrdinalIgnoreCase));
         }
 
-        return query.OrderBy(c => c.BaseCost).ThenBy(c => c.CardId).ToList();
+        return CardGalleryQuery.SortByCostAndPack(_store, WorkingDeck.PoolId, query, c => c).ToList();
     }
 
     /// <summary>1~8+ 费用曲线（长度 8，下标 0..7 对应 1..8+ 费）。</summary>
@@ -292,7 +299,7 @@ public sealed class DeckEditorViewModel
             if (def == null) continue;
             list.Add((def, count, GetMaxLimitForCard(cid)));
         }
-        return list.OrderBy(x => x.Item1.BaseCost).ThenBy(x => x.Item1.CardId).ToList();
+        return CardGalleryQuery.SortByCostAndPack(_store, WorkingDeck.PoolId, list, x => x.Item1).ToList();
     }
 
     private void SetCopyCountInternal(int cardId, int newCount)

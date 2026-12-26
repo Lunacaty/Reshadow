@@ -95,7 +95,7 @@ public partial class CardInspectorModal : Control
         string clanText = SvWbTheme.ClanDisplayZh(def.Clan.IsValid ? def.Clan.Name : null);
         string traitText = (def.Traits != null && def.Traits.Count > 0)
             ? string.Join(" · ", def.Traits
-                .Select(t => printer?.TraitZh(t.Name) ?? t.Name)
+                .Select(t => TraitPresentation.Canonical(printer?.TraitZh(t.Name) ?? t.Name))
                 .Where(x => !string.IsNullOrEmpty(x))
                 .Distinct())
             : "无";

@@ -366,7 +366,9 @@ public sealed class MemoryWorld : IVmWorld
                 var e = _entities[i];
                 if (e.PlayerId == playerId && e.Zone == ZoneRef.Deck) _entities.RemoveAt(i);
             }
-            foreach (var id in cardIds) SpawnCard(id, ZoneRef.Deck, playerId);
+            foreach (var id in cardIds ?? Array.Empty<int>()) SpawnCard(id, ZoneRef.Deck, playerId);
+            // Match BattleState: only this player's newly installed named deck.
+            if (!string.IsNullOrWhiteSpace(deckName)) ShuffleDeckSlots(playerId);
         }
         finally
         {

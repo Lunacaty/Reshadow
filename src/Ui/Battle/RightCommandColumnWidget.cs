@@ -7,7 +7,7 @@ namespace ShadowverseFan.Ui.Battle;
 
 /// <summary>
 /// 右侧垂直指挥列：
-///   [能量点+1] → [敌方能量点梯形牌] → (大圆回合按钮) → [我方能量点梯形牌 + 绿宝石豆]。
+///   [能量点+1] → [敌方能量点] → (大圆回合按钮) → [我方能量点和宝石]。
 /// </summary>
 public partial class RightCommandColumnWidget : Control
 {
@@ -37,6 +37,17 @@ public partial class RightCommandColumnWidget : Control
         QueueRedraw();
     }
 
+    // 视角会在换人和撤销时改变，能量点与额外能量点必须来自同一名玩家。
+    private (int Player, int Pp, int MaxPp, bool Second) ReadSide(bool ally)
+    {
+        int id = ally ? _ctrl.MyPlayerId : 1 - _ctrl.MyPlayerId;
+        return (id, _ctrl.ReadCounter(id, "pp") + _ctrl.State.Players[id].BonusPp,
+                _ctrl.ReadCounter(id, "max_pp"), _ctrl.IsSecondPlayer(id));
+    }
+
+    private bool CanAct => _ctrl != null && _ctrl.IsMyTurn && !_ctrl.IsInMulligan
+                           && !_ctrl.IsWaitingForInput && !_ctrl.IsFinished;
+
     public override void _Draw()
     {
         if (_ctrl?.State == null) return;
@@ -44,131 +55,74 @@ public partial class RightCommandColumnWidget : Control
 
         // 1. 能量点 +1 —— 只有「后手那一侧」才画。
         //    我方后手 -> 画在我方 PP 牌下方；敌方后手 -> 画在敌方 PP 牌上方。
-        bool foeIsSecond = _ctrl.IsSecondPlayer(1);
-        bool allyIsSecond = _ctrl.IsSecondPlayer(0);
+        var (foe, foePp, foeMax, foeIsSecond) = ReadSide(ally: false);
+        var (me, myPp, myMax, allyIsSecond) = ReadSide(ally: true);
+        if (foeIsSecond) DrawExtraPpBox(FoeExtraPpRect, foe, font);
+        if (allyIsSecond) DrawExtraPpBox(AllyExtraPpRect, me, font);
 
-        if (foeIsSecond)
-            DrawExtraPpBox(FoeExtraPpRect, 1, font);
-        if (allyIsSecond)
-            DrawExtraPpBox(AllyExtraPpRect, 0, font);
-
-        // 2. 敌方能量点
-        // 敌方可用能量点也要叠加它自己激活的 BonusPp：
-        // 否则后手敌方按下「能量点+1」但还没出牌时，我方看到的数字不动，
-        // 与对方实际的可用费用对不上（180 号文档 C2）。
-        int foePp = _ctrl.ReadCounter(1, "pp") + _ctrl.State.Players[1].BonusPp;
-        int foeMax = _ctrl.ReadCounter(1, "max_pp");
-        DrawTrapezoid(EnemyPpRect, 0f, 14f);
-        // 通道 C 示范点：手绘文字同样走「浅主色 -> 主色」渐变（187 号文档 专题二）。
-        // 逐字按「字符中心 / 整句宽度」插值，并保留深色描边保证可读性。
-        SvWbTheme.DrawGradientString(this, font, EnemyPpRect.Position + new Vector2(22, 38),
-            "能量点", 13, SvWbTheme.GradGold.Light, SvWbTheme.GradGold.Main);
-        DrawString(font, EnemyPpRect.Position + new Vector2(80, 40), foePp.ToString(),
-                   HorizontalAlignment.Left, -1, 22, Colors.White);
-        DrawString(font, EnemyPpRect.Position + new Vector2(108, 38), "/ " + foeMax,
-                   HorizontalAlignment.Left, -1, 13, new Color("94A3B8"));
-
-        // 3. 回合按钮 —— 只有两种状态：
-        //    红色「敌方回合」（不可点）/ 蓝色「回合结束」（可点）。
-        //    之前写成「您的回合 / 对手回合 + (点击结束)」，三种文案混在一起，
-        //    而且灰底既不表示「等待」也不表示「可操作」。
-        bool myTurn = _ctrl.IsMyTurn && !_ctrl.IsWaitingForInput;
-
-        DrawCircle(TurnBtnCenter, TurnBtnRadius + 5f, new Color("D4AF37"));
-        DrawCircle(TurnBtnCenter, TurnBtnRadius,
-                   myTurn ? (_turnBtnHovered ? new Color("1D4ED8") : new Color("1E3A8A"))
-                          : (_turnBtnHovered ? new Color("B91C1C") : new Color("7F1D1D")));
-        DrawArc(TurnBtnCenter, TurnBtnRadius + 5f, 0, Mathf.Tau, 48,
-                myTurn ? new Color("FEF08A") : new Color("FCA5A5"), 2.2f);
-
-        string label = myTurn ? "回合结束" : "敌方回合";
-        // 回合按钮文字整句渐变：我方金 / 敌方绯红（188 号文档 缺陷二 ①）。
+        DrawPp(EnemyPpRect, foePp, foeMax, false);
+        DrawPp(AllyPpRect, myPp, myMax, true);
+        var p = TurnBtnCenter;
+        bool active = CanAct;
+        Color fill = active ? (_turnBtnHovered ? new Color("C3482C") : SunCourt.Wine) : new Color("49342D");
+        var seal = SunCourt.FlowArt("02_turn_seal");
+        if (seal != null)
         {
-            var sz = font.GetStringSize(label, HorizontalAlignment.Left, -1, 21);
-            var pair = myTurn ? SvWbTheme.GradGold : SvWbTheme.GradCrimson;
-            SvWbTheme.DrawGradientString(this, font,
-                new Vector2(TurnBtnCenter.X - sz.X * 0.5f, TurnBtnCenter.Y + 8f),
-                label, 21, pair.Light, pair.Main);
+            // Only the bezel is illustrated; the live command state owns the center.
+            DrawCircle(p, TurnBtnRadius - 2f, fill);
+            const float half = TurnBtnRadius + 7f; // Includes the art's transparent margin.
+            DrawTextureRect(seal, new Rect2(p - Vector2.One * half, Vector2.One * (2f * half)), false);
         }
-
-        // 4. 我方能量点
-        int bonus = _ctrl.State.Players[0].BonusPp;
-        int myPp = _ctrl.ReadCounter(0, "pp") + bonus;
-        int myMax = _ctrl.ReadCounter(0, "max_pp");
-        int cap = Math.Max(1, Math.Min(12, _ctrl.State.Rules.MaxPpCap));
-        DrawTrapezoid(AllyPpRect, 14f, 0f);
-
-        SvWbTheme.DrawGradientString(this, font, AllyPpRect.Position + new Vector2(22, 34),
-            "能量点", 13, SvWbTheme.GradGold.Light, SvWbTheme.GradGold.Main);
-        DrawString(font, AllyPpRect.Position + new Vector2(80, 36), myPp.ToString(),
-                   HorizontalAlignment.Left, -1, 24, Colors.White);
-        DrawString(font, AllyPpRect.Position + new Vector2(112, 34), "/" + myMax,
-                   HorizontalAlignment.Left, -1, 14, new Color("94A3B8"));
-
-        float orbY = AllyPpRect.Position.Y + 64f;
-        float spacing = 166f / cap;
-        for (int i = 0; i < cap; i++)
+        else
         {
-            Vector2 oc = new(AllyPpRect.Position.X + 22f + i * spacing, orbY);
-            Color fill = i < myPp ? new Color("22C55E")
-                       : i < myMax ? new Color("334155")
-                       : new Color("0F172A");
-            DrawCircle(oc, 5.5f, fill);
-            DrawArc(oc, 5.5f, 0, Mathf.Tau, 16,
-                    i < myPp ? new Color("86EFAC") : new Color("64748B"), 1.2f);
+            SunCourt.Disc(this, p, TurnBtnRadius + 4, fill, SunCourt.Gold);
+            for (int i = 0; i < 36; i++)
+            {
+                var v = Vector2.Right.Rotated(i * Mathf.Tau / 36);
+                DrawLine(p + v * 63, p + v * (i % 3 == 0 ? 69 : 66), SunCourt.Gold, 1.4f, true);
+            }
+        }
+        foreach (int side in new[] { -1, 1 })
+        {
+            if (seal == null) SunCourt.Gem(this, p + Vector2.Right * 68 * side, 10, 7, SunCourt.Gold);
+            var q = p + Vector2.Down * 30 * side;
+            DrawLine(q - Vector2.Right * 25, q + Vector2.Right * 25, SunCourt.Gold, 1);
+            SunCourt.Gem(this, q, 5, 5, SunCourt.Gold);
+        }
+        string label = _ctrl.IsInMulligan ? "起手换牌" : active ? "回合结束" :
+            _ctrl.IsFinished ? "对局结束" : _ctrl.IsWaitingForInput ? "选择中" : "敌方回合";
+        SunCourt.Center(this, SunCourt.Display, label, p, 23, SunCourt.Light, 3);
+    }
+
+    private void DrawPp(Rect2 r, int pp, int max, bool ally)
+    {
+        var c = r.GetCenter() - Vector2.Down * (ally ? 10 : 0);
+        SunCourt.Plaque(this, r, new Color("35201AF5"), SunCourt.Gold, 16);
+        SunCourt.Plaque(this, r.Grow(-4), new Color("32211DF2"), SunCourt.Bronze, 14);
+        SunCourt.Gem(this, c - Vector2.Right * 71, 5, 9, new Color("52CF96"));
+        SunCourt.Center(this, ThemeDB.FallbackFont, "能量点", c - Vector2.Right * 36, 15, SunCourt.Gold);
+        SunCourt.Center(this, ThemeDB.FallbackFont, pp.ToString(), c + Vector2.Right * 15, 26, SunCourt.Light);
+        SunCourt.Center(this, ThemeDB.FallbackFont, "/ " + max, c + Vector2.Right * 54, 17, SvWbTheme.TextSecondary);
+        if (!ally) return;
+        int cap = Math.Clamp(_ctrl.State.Rules.MaxPpCap, 1, 12);
+        for (int i = 0; i < cap; ++i)
+        {
+            var pos = new Vector2(r.Position.X + 18 + (i + .5f) * 160 / cap, r.Position.Y + 62);
+            if (i < pp) SunCourt.Gem(this, pos, 5, 7, new Color("27C28C"));
+            else DrawArc(pos, 4.5f, 0, Mathf.Tau, 12, i < max ? SunCourt.Light : new Color("816147"), 1, true);
         }
     }
 
-    /// <summary>
-    /// 画 Extra PP 指示框。
-    /// 金/灰双态由 IsExtraPpAvailableInPhase 决定 ——
-    /// 那个方法直接读内核的 UsedEarly/LateExtraPp，不在这里重新实现规则。
-    /// </summary>
     private void DrawExtraPpBox(Rect2 r, int playerId, Font font)
     {
         bool activated = _ctrl.State.Players[playerId].BonusPp > 0;
         bool avail = activated || _ctrl.IsExtraPpAvailableInPhase(playerId);
-        Color gold = new Color("F59E0B");
-        Color goldLight = new Color("FDE047");
-        Color gray = new Color("475569");
-        Color grayDim = new Color("334155");
-
-        DrawRect(r, avail ? new Color(0.28f, 0.20f, 0.04f, 0.92f)
-                          : new Color(0.10f, 0.13f, 0.16f, 0.88f));
-        DrawRect(r, avail ? gold : gray, false, 1.8f);
-
-        Vector2 dot = new(r.Position.X + 16f, r.Position.Y + r.Size.Y * 0.5f);
-        DrawCircle(dot, 8f, avail ? goldLight : grayDim);
-        DrawArc(dot, 8f, 0, Mathf.Tau, 20, avail ? gold : gray, 1.4f);
-
-        {
-            var exPair = avail ? SvWbTheme.GradGold
-                               : (new Color("94A3B8"), new Color("64748B"));
-            SvWbTheme.DrawGradientString(this, font,
-                new Vector2(r.Position.X + 32f, r.Position.Y + r.Size.Y * 0.5f + 5f),
-                activated ? "能量点已启用" : "能量点 +1", 15, exPair.Item1, exPair.Item2);
-        }
-    }
-
-    private void DrawCentered(Font font, Vector2 c, string t, int size, Color col)
-    {
-        var sz = font.GetStringSize(t, HorizontalAlignment.Left, -1, size);
-        DrawString(font, new Vector2(c.X - sz.X * 0.5f, c.Y), t,
-                   HorizontalAlignment.Left, -1, size, col);
-    }
-
-    private void DrawTrapezoid(Rect2 r, float topInset, float botInset)
-    {
-        Vector2[] poly =
-        {
-            new(r.Position.X + topInset, r.Position.Y),
-            new(r.End.X - topInset, r.Position.Y),
-            new(r.End.X - botInset, r.End.Y),
-            new(r.Position.X + botInset, r.End.Y),
-        };
-        DrawColoredPolygon(poly, new Color(0.11f, 0.24f, 0.23f, 0.92f));
-        DrawPolyline(new[] { poly[0], poly[1], poly[2], poly[3], poly[0] },
-                     new Color("D4AF37"), 2f);
+        bool canUse = !activated && avail && CanAct && playerId == _ctrl.MyPlayerId;
+        SunCourt.Plaque(this, r, canUse ? new Color("8F401E") : new Color("443026"),
+            avail ? SunCourt.Gold : SvWbTheme.BorderSubtle, 14);
+        SunCourt.Gem(this, r.GetCenter() - Vector2.Right * 68, 6, 10, avail ? SunCourt.Gold : SunCourt.Bronze);
+        SunCourt.Center(this, font, activated ? "能量点已启用" : "能量点 +1", r.GetCenter(),
+            16, avail ? SunCourt.Light : SvWbTheme.TextMuted);
     }
 
     public override void _GuiInput(InputEvent @event)
@@ -176,22 +130,24 @@ public partial class RightCommandColumnWidget : Control
         if (@event is InputEventMouseMotion mm)
         {
             bool hov = mm.Position.DistanceTo(TurnBtnCenter) <= TurnBtnRadius;
+            MouseDefaultCursorShape = CanAct && (hov || (AllyExtraPpRect.HasPoint(mm.Position)
+                && _ctrl.IsSecondPlayer(_ctrl.MyPlayerId) && _ctrl.IsExtraPpAvailableInPhase(_ctrl.MyPlayerId)))
+                ? CursorShape.PointingHand : CursorShape.Arrow;
             if (hov != _turnBtnHovered) { _turnBtnHovered = hov; QueueRedraw(); }
         }
         else if (@event is InputEventMouseButton mb && mb.Pressed && mb.ButtonIndex == MouseButton.Left)
         {
             if (mb.Position.DistanceTo(TurnBtnCenter) <= TurnBtnRadius)
             {
-                // 敌方回合时按钮画的是红色「敌方回合」，点击必须无效 ——
+                // 敌方回合时按钮画的是「敌方回合」，点击必须无效 ——
                 // 原来这里无条件 Invoke，玩家能把 AI 的回合点掉。
-                bool canEnd = _ctrl.IsMyTurn && !_ctrl.IsWaitingForInput;
-                if (canEnd) OnEndTurnClicked?.Invoke();
+                if (CanAct) OnEndTurnClicked?.Invoke();
                 AcceptEvent();
             }
             // 只有「我方确为后手」且精准点在我方那块框上才算激活（179 号文档 暗坑一）。
             // 早先同时命中敌方的上方框（10,0），我方先手时点敌方框会误触发；
             // 我方后手时上方本就没画东西，却仍能隔着空白把我方额度用掉。
-            else if (_ctrl != null && _ctrl.IsSecondPlayer(0)
+            else if (CanAct && _ctrl.IsSecondPlayer(_ctrl.MyPlayerId)
                      && AllyExtraPpRect.HasPoint(mb.Position))
             {
                 OnExtraPpClicked?.Invoke();

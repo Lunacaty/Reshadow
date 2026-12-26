@@ -139,7 +139,8 @@ public static class PreChoiceInspector
                                             ab.Body))
                     continue;
 
-                var prompt = Walk(state, card, scope, ab.Body, answers, ref consumed);
+                var prompt = Walk(state, card, scope, ab.Body, answers, ref consumed,
+                    evolving: kind is PlayerActionKind.Evolve or PlayerActionKind.SuperEvolve);
                 if (prompt != null) return new Result { Prompt = prompt, Consumed = consumed };
             }
 
@@ -164,18 +165,18 @@ public static class PreChoiceInspector
         IReadOnlyList<EffectNode> body,
         IReadOnlyList<IReadOnlyList<int>> answers,
         ref int consumed,
-        bool afterIrreversible = false)
+        bool afterIrreversible = false, bool evolving = false)
     {
-        foreach (var node in body)
+        for (int i = 0; i < body.Count; ++i)
         {
+            var node = body[i];
             // 不可逆节点（抽牌 / 发现 / 随机 / 循环）之后能不能预选，要分两种：
             //
             //   · 模式抉择（BranchModeNode Choose）—— **可以**跨越。
             //     选项列表与前置动作的结果无关，玩家在声明打出/进化时就该先选好
             //     （174 号文档 BUG 4 要的正是这一点：不能因为前面有抽牌就放弃预选）。
             //
-            //   · 目标选择（Select / Choose 目标）—— **不可以**跨越。
-            //     候选池取决于抽到了什么、随机打死了谁；越过前置节点替他选等于盲选。
+            //   · 目标选择通常要等结算，只有不依赖抽牌结果的进化指向能提前询问。
             //
             // 这里**不能**提前截胡返回提示：SubmitPreActionChoice 每收一个答案都会
             // 从头重跑 Inspect，提前返回的分支若不消费 answers / 不递增 consumed，
@@ -222,7 +223,7 @@ public static class PreChoiceInspector
                         continue;
                     }
 
-                    return NewModePrompt(state, card, bm);
+                    return NewModePrompt(state, card, bm) with { PreselectionSource = node };
                 }
 
                 default:
@@ -234,9 +235,10 @@ public static class PreChoiceInspector
                     if (spec == null || spec.Mode != SelectMode.Choose) continue;
                     if (spec.SourceKind == TargetSourceKind.Slot) continue;
 
-                    // 抽牌 / 随机伤害之后的选目标不能预选：候选池取决于
-                    // 前置动作的结果，必须留到运行期结算完再弹窗。
-                    if (afterIrreversible) return null;
+                    // 例如纯洁冰晶·莉莉，确认进化前选定敌方随从，结算仍先抽牌。
+                    // 只放行紧跟起始抽牌的固定指向，不穿透条件、随机效果或选手牌。
+                    if (afterIrreversible && !(evolving && i == 1 && CanChooseBeforeDraw(body[0], spec)))
+                        return null;
 
                     // SelectTargetNode 的槽位在 OutSlot 上，不在 spec.Slot 上；
                     // 最大可选数量取 spec.Count（钳到实际候选数），不能写死 1。
@@ -269,7 +271,7 @@ public static class PreChoiceInspector
                     }
 
                     return NewPrompt(card, ChoiceKind.SelectTarget, ids, 1, maxPick,
-                                     slotName, "选择目标");
+                                     slotName, "选择目标") with { PreselectionSource = node };
                 }
             }
         }
@@ -363,6 +365,20 @@ public static class PreChoiceInspector
             CanCancel = true,
             Prompt = text,
         };
+
+    private static bool CanChooseBeforeDraw(EffectNode first, TargetSpec target)
+        => first is MoveZoneNode
+           {
+               ToZone: ZoneRef.Hand,
+               Target: { SourceKind: TargetSourceKind.Zone, Owner: ZoneScope.Self, Zone: ZoneRef.Deck,
+                         Mode: SelectMode.First, Where: ConstBoolExpr { Value: true } }
+           }
+           && target is
+           {
+               SourceKind: TargetSourceKind.Zone, Owner: ZoneScope.Opponent, Zone: ZoneRef.Board,
+               History: HistoryScope.None, Where: HasKindExpr { Kind: CardKind.Follower },
+               Count: { Op: NumOp.Const, Value: 1 }
+           };
 
     /// <summary>该节点是否会让玩家看到不可逆信息。</summary>
     private static bool IsIrreversible(EffectNode node)

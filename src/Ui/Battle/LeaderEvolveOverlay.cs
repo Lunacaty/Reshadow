@@ -1,0 +1,1206 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Godot;
+using Spine;
+using ShadowverseFan.Ui.Live2D;
+using ShadowverseFan.Ui.Spine;
+
+namespace ShadowverseFan.Ui.Battle;
+
+/// <summary>
+/// 战斗顶层全屏主战者进化演出层（无裁切、非阻塞，与随从进化动画完全并发同步播放）：
+///   · Spine 主战者：脱离拱形框并放大，播放自带进化动画（普通进化优先 10_extra_a1..a3，
+///     超进化优先 10_extra_b1..b3；若有 _bg/_beijing 伴生特效则同步叠底播放），
+///     播完后平滑收回到主战者拱形框并恢复 00_idle 待机。
+///   · 非 Spine 主战者（如罗赛尔 Live2D 或静态立绘）：附带轻度脱框放大与进化辉光，
+///     并触发拱框内微动反应，安全兼容零报错。
+///   · 我方与敌方进化均支持，敌方主战者同样保持正立放大演出。
+/// </summary>
+public partial class LeaderEvolveOverlay : Control
+{
+    // 按 docs/274 §3.3 官方 30fps 进化时间表：
+    //   startDelayFrame = 1/30s，回场 evolveEndTime 默认 0.5s（10000 系列 / class_1105 例外为 0.2s）
+    private const float StartDelaySeconds = 1f / 30f;
+    private const float PopInDuration = 0.22f;
+    private const float DefaultRetractDuration = 0.50f;
+    private const float FastRetractDuration = 0.20f;
+    private const float VideoFadeInDuration = 0.20f;
+    private const float VideoFadeOutDuration = 0.25f;
+    private const float StaticCutInDuration = 0.96f;
+
+    public event Action<string> OnVoiceEvent;
+
+    private int _manualEvoCountAlly;
+    private int _manualEvoCountEnemy;
+
+    private bool _active;
+    private bool _isSuper;
+    private bool _isEnemy;
+    private bool _isGen1CutIn;
+    private Gen1BattlePrefabParam _gen1Prefab;
+    private bool _gen1HighRank;
+    private bool _commitGen1EvolutionOnEnd;
+    private Gen2NativePrefabCatalog.Prefab _nativeGen2;
+    private Gen2NativePrefabCatalog.Rig _nativeFront,_nativeBack;
+    private float _elapsed;
+    private float _totalDuration;
+    private float _startDelay = StartDelaySeconds;
+    private float _retractDuration = DefaultRetractDuration;
+    private SpineParamCatalog.LeaderSpineParam _leaderParam;
+    private SpineParamCatalog.BgControllerParam _bgCtrl;
+    private SpineParamCatalog.EvolveVfxSettings _vfxParam;
+    private LeaderMedallionWidget _sourceMedallion;
+
+    // Spine 演出实例（主角色 + 可选伴生背景特效）
+    private SpineCutInRig _mainRig;
+    private SpineCutInRig _bgRig;
+
+    // 外置热加载进化视频（leaders/videos/<id>_evolve.ogv）
+    private VideoStreamPlayer _videoPlayer;
+    private bool _videoMode;
+    private bool _videoFinished;
+
+    // 非 Spine 且无进化视频时的兼容演出贴图
+    private Texture2D _fallbackPortraitTex;
+
+    // 供 Spine 绘制复用的 PMA 材质
+    private static Shader _pmaNormalShader;
+    private static Shader _pmaTintBlackShader;
+    private static Shader _pmaMulShader;
+
+    public bool IsPlaying => _active;
+
+    public override void _Ready()
+    {
+        SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+        MouseFilter = MouseFilterEnum.Ignore;
+        ClipContents = false;
+        ZAsRelative = false;
+        ZIndex = 95;
+        Visible = false;
+    }
+
+    public override void _ExitTree()
+    {
+        StopAndCleanup();
+        base._ExitTree();
+    }
+
+    /// <summary>
+    /// 与随从进化动画同一帧并发触发主战者进化演出，并返回本次演出的精确总时长（秒）；
+    /// 若该玩家未选主战角色（纯职业纹章），返回 0。
+    /// </summary>
+    public float Play(string leaderCharacterId, bool isSuper, bool isEnemy, LeaderMedallionWidget sourceMedallion, bool commitEvolution=true)
+    {
+        StopAndCleanup();
+
+        var def = LeaderPortraitRegistry.Find(leaderCharacterId);
+        if (def == null) return 0f;
+
+        _isSuper = isSuper;
+        _isEnemy = isEnemy;
+        _sourceMedallion = sourceMedallion;
+        _elapsed = 0f;
+
+        // 1) Spine 4.2 主战者：按原版 EvolveVfx / HighRankEvolveVfx / OpponentEvolveVfx 三条管线复刻
+        if (def.HasSpineModel)
+        {
+            // 按原版 EvolveVfx.cs:1584：ManualEvoCount % 3 + 1 顺次轮播 10_extra_a1..a3 / 10_extra_b1..b3
+            int cumulative = (isEnemy ? _manualEvoCountEnemy : _manualEvoCountAlly)+1;
+            if(commitEvolution){if(isEnemy)_manualEvoCountEnemy=cumulative;else _manualEvoCountAlly=cumulative;}
+            int evoIndex=(cumulative-1)%3+1;
+            string skelStem=Path.GetFileNameWithoutExtension(def.SpineSkelPath)??"";
+            string skelDir=Path.GetDirectoryName(def.SpineSkelPath)??"";
+            _leaderParam=def.IsGen1Spine?null:SpineParamCatalog.Find(skelStem,skelDir);
+            _nativeGen2=def.IsGen1Spine?null:Gen2NativePrefabCatalog.Find(skelStem);
+            _nativeFront=Gen2NativePrefabCatalog.Bind(_nativeGen2?.Front,def.SpineSkelPath);
+            _nativeBack=Gen2NativePrefabCatalog.Bind(_nativeGen2?.Back,def.SpineBgSkelPath);
+            // Native LeaderSkinType enum: Normal=0, HighRank=1,
+            // UseSpecialFrame=2, Simple=3 (exact enum, no asset heuristic).
+            if(_leaderParam?.SkinType==3)evoIndex=1;
+            var gen1Request=def.IsGen1Spine?Gen1LeaderMotionPolicy.ResolveEvolution(def.Gen1BattlePrefab,cumulative,isEnemy,def.IsEvolveSkin,cumulative>1):null;
+            if(def.IsGen1Spine)
+            {
+                evoIndex=Gen1LeaderMotionPolicy.ResolveEvolutionIndex(cumulative,def.IsEvolveSkin);
+                if(gen1Request==null){GD.Print($"[leader-evolve] route=missing-authored-gen1 id={leaderCharacterId} index={evoIndex}");return 0f;}
+            }
+
+            // 按原版 BattleLeaderView.cs:328-344 & OpponentEvolveVfx.cs：
+            // 敌方进化不脱框（MaskSprite 保持开启），直接在敌方拱框内原位播放 10_extra_b1..b3，
+            // 彻底杜绝 10_extra_b 内置背景贴片脱离拱框浮在棋盘上露出矩形硬边！
+            var asset=SpineAssetCache.GetOrLoad(def.SpineSkelPath,def.SpineAtlasPath);
+            var data=asset?.SkeletonData;
+            // Native enemy remains in-frame. A b-only ally has no verified
+            // a override in imported metadata; keep its available b motion
+            // in-frame as explicitly degraded compatibility, never a cut-in.
+            bool bOnly=!def.IsGen1Spine&&data!=null&&
+                data.FindAnimation("10_extra_a1")==null&&data.FindAnimation("10_extra_a2")==null&&
+                data.FindAnimation("10_extra_a3")==null&&data.FindAnimation("10_extra_b1")!=null;
+            if(isEnemy||bOnly||(def.IsGen1Spine&&(def.IsNoEvolveShift||gen1Request.IsIdle)))
+            {
+                float duration=def.IsGen1Spine?(_sourceMedallion?.PlayGen1Request(gen1Request,commitEvolution&&def.IsEvolveSkin)??0f):(_sourceMedallion?.PlayInPlaceEvolveMotion(evoIndex)??0f);
+                GD.Print($"[leader-evolve] route={(isEnemy?"opponent-in-place":bOnly?"degraded-b-only-in-place":"gen1-no-shift-in-place")} id={leaderCharacterId} index={evoIndex} duration={duration:F3}");
+                return duration;
+            }
+
+            _isGen1CutIn = def.IsGen1Spine;
+            _gen1Prefab = def.Gen1BattlePrefab;
+            _gen1HighRank = def.IsHighRank;
+            _vfxParam = _leaderParam?.EvolveVfx;
+            _bgCtrl = _leaderParam?.BgController;
+
+            // 彻底根治背景遮挡角色：_bgRig.RootNode.ZIndex = 0，_mainRig.RootNode.ZIndex = 500（且批次节点不再累加 ZIndex）
+            var mainRig = SpineCutInRig.TryCreate(def.SpineSkelPath, def.SpineAtlasPath, isEnemy: false, evoIndex, zIndex: 2, OnVoiceEvent, isGen1: def.IsGen1Spine, param: _leaderParam, gen1Skin: def.Gen1InitialSkinName, gen1Request:gen1Request,native:_nativeFront);
+            if (mainRig != null)
+            {
+                _mainRig = mainRig;
+                AddChild(_mainRig.RootNode);
+
+                if (!string.IsNullOrWhiteSpace(def.SpineBgSkelPath) && !string.IsNullOrWhiteSpace(def.SpineBgAtlasPath)
+                    && (_nativeFront==null || _nativeBack!=null))
+                {
+                    var bgRig = SpineCutInRig.TryCreateCompanion(
+                        def.SpineBgSkelPath, def.SpineBgAtlasPath,
+                        mainRig.ChosenAnimName, skelStem, zIndex: 1,isGen1:def.IsGen1Spine,param:_leaderParam,gen1Face:gen1Request?.FaceName,native:_nativeBack);
+                    if (bgRig != null)
+                    {
+                        _bgRig = bgRig;
+                        AddChild(_bgRig.RootNode);
+                    }
+                }
+
+                var staging = _leaderParam?.FindEvolveStaging(mainRig.ChosenAnimName);
+                int delayFrames = def.IsGen1Spine
+                    ? Math.Max(0, def.EvolutionDelayFrame)
+                    : (_vfxParam != null ? Math.Max(0, _vfxParam.StartDelayFrame) : 1);
+                _startDelay = delayFrames / 30f;
+
+                bool fastRetract = !string.Equals(skelStem, "class_100000", StringComparison.OrdinalIgnoreCase)
+                    && (skelStem.Contains("10000", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(skelStem, "class_1105", StringComparison.OrdinalIgnoreCase));
+                float baseRetract = fastRetract ? FastRetractDuration : DefaultRetractDuration;
+                float outOffsetSec = staging != null ? staging.EvolveOutOffsetFrame / 30f : 0f;
+                // BattleLeaderView.EvolutionMotionAsync: default hold 2.5,
+                // optional animation-end hold and original stage offsets.
+                // DelayOutFrame belongs to the separate VFX movement, not
+                // the leader's IntoFrame hold / return duration.
+                _retractDuration = def.IsGen1Spine ? FastRetractDuration
+                    : MathF.Max(.01f,baseRetract+outOffsetSec);
+                float animDur=mainRig.AnimDuration;
+                float hold=def.IsGen1Spine ? MathF.Max(.5f,animDur-_retractDuration)
+                    : staging?.UseAnimationFrameEnd==true ? MathF.Max(.5f,animDur-.5f) : 2.5f;
+                if(!def.IsGen1Spine&&staging!=null)
+                    hold+=staging.EvolveOffsetFrame/30f;
+                _totalDuration=_startDelay+MathF.Max(0f,hold)+_retractDuration;
+                GD.Print($"[leader-evolve] route=cut-in id={leaderCharacterId} index={evoIndex} anim={mainRig.ChosenAnimName} back={_bgRig?.ChosenAnimName??"-"} delay={_startDelay:F3} hold={hold:F3} return={_retractDuration:F3} total={_totalDuration:F3}");
+
+                _commitGen1EvolutionOnEnd=commitEvolution&&def.IsGen1Spine&&def.IsEvolveSkin;
+                if(_startDelay<=0)_sourceMedallion?.SetPortraitHiddenForCutIn(true);
+                _active = true;
+                Visible = true;
+                UpdateFrameVisual(0f);
+                return _totalDuration;
+            }
+            GD.Print($"[leader-evolve] route=missing-exact-role id={leaderCharacterId} index={evoIndex}");
+            return 0f;
+        }
+
+        // 2) 外置热加载进化视频（<exe>/leaders/videos/<id>_evolve.ogv，优先于静态辉光回退）
+        if (def.HasEvolveVideo && DisplayServer.GetName() != "headless")
+        {
+            try
+            {
+                var stream = new VideoStreamTheora { File = def.EvolveVideoPath };
+                _videoPlayer = new VideoStreamPlayer
+                {
+                    Stream = stream,
+                    Expand = true,
+                    Loop = false,
+                    VolumeDb = -80f,
+                    MouseFilter = MouseFilterEnum.Ignore,
+                    SelfModulate = new Color(1, 1, 1, 0),
+                    Position = Vector2.Zero,
+                    Size = Vector2.One,
+                };
+                _videoFinished = false;
+                _videoPlayer.Finished += () => _videoFinished = true;
+                AddChild(_videoPlayer);
+                _videoPlayer.Play();
+
+                double streamLen = _videoPlayer.GetStreamLength();
+                float dur = (double.IsFinite(streamLen) && streamLen > 0.5)
+                    ? (float)streamLen
+                    : 3.2f;
+                _totalDuration = Math.Clamp(dur, 2.8f, 4.0f);
+
+                _videoMode = true;
+                _sourceMedallion?.TriggerEvolveReaction();
+                _sourceMedallion?.SetPortraitHiddenForCutIn(true);
+                _active = true;
+                Visible = true;
+                QueueRedraw();
+                return _totalDuration;
+            }
+            catch (Exception ex)
+            {
+                GD.PushWarning($"[EvolveVideo] 加载进化视频失败 ({def.EvolveVideoPath}): {ex.Message}");
+                StopAndCleanup();
+                _isSuper = isSuper;
+                _isEnemy = isEnemy;
+                _sourceMedallion = sourceMedallion;
+                _elapsed = 0f;
+            }
+        }
+
+        // 3) 非 Spine 且无进化视频（Live2D / 静态立绘）：轻度脱框放大 + 进化辉光兼容演出
+        _sourceMedallion?.TriggerEvolveReaction();
+        var staticTex = LeaderPortraitRegistry.GetStaticPortrait(def.Id);
+        if (staticTex == null) return 0f;
+
+        _fallbackPortraitTex = staticTex;
+        _retractDuration = 0.26f;
+        _totalDuration = StaticCutInDuration;
+        _active = true;
+        Visible = true;
+        QueueRedraw();
+        return _totalDuration;
+    }
+
+    public void StopAndCleanup()
+    {
+        if (_sourceMedallion != null && IsInstanceValid(_sourceMedallion))
+        {
+            if(_commitGen1EvolutionOnEnd)_sourceMedallion.MarkGen1SkinEvolved();
+            _sourceMedallion.SetPortraitHiddenForCutIn(false);
+        }
+        _commitGen1EvolutionOnEnd=false;
+        _sourceMedallion = null;
+
+        if (_mainRig != null)
+        {
+            _mainRig.Dispose();
+            _mainRig = null;
+        }
+        if (_bgRig != null)
+        {
+            _bgRig.Dispose();
+            _bgRig = null;
+        }
+        if (_videoPlayer != null && IsInstanceValid(_videoPlayer))
+        {
+            try { _videoPlayer.Stop(); } catch { }
+            _videoPlayer.QueueFree();
+        }
+        _videoPlayer = null;
+        _videoMode = false;
+        _videoFinished = false;
+
+        _fallbackPortraitTex = null;
+        _leaderParam = null;
+        _bgCtrl = null;
+        _vfxParam = null;
+        _isGen1CutIn = false;
+        _gen1Prefab = null;
+        _gen1HighRank = false;
+        _nativeGen2=null;_nativeFront=null;_nativeBack=null;
+        _startDelay = StartDelaySeconds;
+        _active = false;
+        _elapsed = 0f;
+        _totalDuration = 0f;
+        Visible = false;
+        QueueRedraw();
+    }
+
+    public override void _Process(double delta)
+    {
+        if (!_active) return;
+
+        float dt = Math.Clamp((float)delta, 0f, 0.06f);
+        _elapsed += dt;
+
+        // 若视频提前播完，加速进入平滑淡出收尾
+        if (_videoMode && _videoFinished && _elapsed < _totalDuration - VideoFadeOutDuration)
+            _totalDuration = _elapsed + VideoFadeOutDuration;
+
+        if (_elapsed >= _totalDuration)
+        {
+            StopAndCleanup();
+            return;
+        }
+
+        UpdateFrameVisual(dt);
+    }
+
+    private void UpdateFrameVisual(float dt)
+    {
+        Vector2 vpSize = Size.X > 10f && Size.Y > 10f ? Size : GetViewportRect().Size;
+        if (vpSize.X <= 10f || vpSize.Y <= 10f) vpSize = new Vector2(1280f, 720f);
+
+        Vector2 startPos = GetMedallionAnchor(vpSize);
+        // 我方全屏正中 (50%, 52%)；敌方轻量化偏上中 (50%, 46%) 保持正立清晰且不压满全场
+        Vector2 focusPos = new(vpSize.X * 0.50f, _isEnemy ? vpSize.Y * 0.46f : vpSize.Y * 0.52f);
+
+        ComputeMotionEnvelope(out float expandT, out float alpha);
+        float cameraZoom = ComputeCameraZoom();
+
+        Vector2 curCenter = startPos.Lerp(focusPos, expandT);
+
+        if (_mainRig != null)
+        {
+            // 按 docs/274 §3.3 + docs/275 EvolveVfxVariableSettings._startDelayFrame 推进骨骼动画
+            bool started=_elapsed>=_startDelay;
+            _mainRig.RootNode.Visible=started;
+            if(_bgRig!=null)_bgRig.RootNode.Visible=started;
+            if(!started)return;
+            _sourceMedallion?.SetPortraitHiddenForCutIn(true);
+            float animDt=MathF.Max(0f,_elapsed-_startDelay)-MathF.Max(0f,_elapsed-dt-_startDelay);
+            _mainRig.StepAnimation(animDt);
+            _bgRig?.StepAnimation(animDt);
+
+            if (_isGen1CutIn)
+            {
+                // 一代主战者（Spine 3.8）进化动画围绕自身 setup 包围盒播放：按包围盒自适应缩放脱框居中演出并平滑收回
+                if (_gen1Prefab?.FrontMecanim != null && _sourceMedallion != null)
+                {
+                    // Unity SpineObject.OutOfFrame uses the authored, fixed prefab root
+                    // transform, not the first pose's bounding box. High rank scales in
+                    // place (5.8x/6.5y); other characters offset by AnimationTransform.
+                    // Project into Reshadow's existing flat board, preserving common
+                    // front/back alignment without inventing the original 3D camera.
+                    var front = _gen1Prefab.FrontMecanim;
+                    var anim = _gen1Prefab.AnimationTransform;
+                    float px = MathF.Max(1,_sourceMedallion.Size.Y / 3.749f);
+                    float targetSX = _gen1HighRank ? 5.8f : 6.4f*1.3f*MathF.Abs(anim?.Scale.X??1f);
+                    float targetSY = _gen1HighRank ? 6.5f : 6.4f*1.3f*1.1207f*MathF.Abs(anim?.Scale.Y??1f);
+                    float rootSX = Mathf.Lerp(1f,targetSX,expandT)*1.003125f;
+                    float rootSY = Mathf.Lerp(1f,targetSY,expandT)*1.003125f;
+                    var targetPos = _gen1HighRank ? new Vector3(0,-.02f,-.17f) : new Vector3(3,2,-6)+(anim?.Position??Vector3.Zero);
+                    float rootX = targetPos.X * expandT;
+                    float rootY = Mathf.Lerp(-.02f,targetPos.Y,expandT);
+                    float sx = px*.01f*MathF.Abs(front.Scale.X)*rootSX;
+                    float sy = px*.01f*MathF.Abs(front.Scale.Y)*rootSY;
+                    float offX = startPos.X + (rootX+front.Position.X*rootSX)*px;
+                    float offY = startPos.Y - (rootY+front.Position.Y*rootSY-.1867f)*px;
+                    // The native ordinary cut-in also moves toward camera (z=-6). Our flat stage cannot reproduce that perspective; preserve its upper-screen presentation while keeping the authored motion/scale. 
+                    if (!_gen1HighRank) offY -= vpSize.Y*.29f*expandT;
+                    _mainRig.RenderCurrentPose(sx,offX,offY,alpha,sy);
+                    _bgRig?.RenderCurrentPose(sx,offX,offY,alpha,sy);
+                }
+                else
+                {
+                    float baseH = MathF.Max(_mainRig.IdleBoundsH, 120f);
+                    float baseW = MathF.Max(_mainRig.IdleBoundsW, 120f);
+                    float fullScale = MathF.Min((vpSize.Y * .72f)/baseH,(vpSize.X*.65f)/baseW);
+                    float curScale = fullScale*Mathf.Lerp(.45f,1f,expandT)*cameraZoom;
+                    float cx = _mainRig.IdleBoundsX+_mainRig.IdleBoundsW*.5f;
+                    float cy = _mainRig.IdleBoundsY+_mainRig.IdleBoundsH*.5f;
+                    float offX=curCenter.X-cx*curScale,offY=curCenter.Y+cy*curScale;
+                    _mainRig.RenderCurrentPose(curScale,offX,offY,alpha);
+                    _bgRig?.RenderCurrentPose(curScale,offX,offY,alpha);
+                }
+            }
+            else
+            {
+                // 二代主骨架与 _bg 共享同一官方 1920×1080 (0, 540) 舞台坐标系与统一 SpineDisplayParam._scale + 运镜倍率！
+                // （不再按 IdleBoundsH 缩小主骨架，彻底根治主骨架内置背景缩成屏幕中央矩形邮票的问题）
+                // SpineDisplayParam.AdjustByParamInHome is not called for battle. Keep
+                // the custom board's common stage mapping, not the unrelated home scale.
+                float stageBase = MathF.Max(vpSize.X / 1920f, vpSize.Y / 1080f);
+                float sharedScale = stageBase * cameraZoom;
+                float sharedOffX = vpSize.X * 0.5f;
+                // 原版 SpineDisplayParam._additionalOffset.y ≈ -0.50 使主骨架 Y=0 锚在屏幕底边略下方，
+                // 兼顾高大角色（如 class_100000 headY=1183）不裁头与常规角色（headY≈520..740）居中展示！
+                float sharedOffY = vpSize.Y * 1.12f;
+
+                // Common flat stage calibration: standard original .15 prefab × .01
+                // asset scale has the previous stage framing. Other skins keep their
+                // exact relative original TRS, rather than forced identical raw units.
+                float nativePixelsPerUnit=sharedScale/(.15f*.01f);
+                _mainRig.RenderCurrentPose(sharedScale,sharedOffX,sharedOffY,alpha,native:_nativeFront,nativePixels:nativePixelsPerUnit);
+
+                if (_bgRig != null)
+                {
+                    // 伴生背景与主骨架严格同缩放、同底边原点 Y=0（仅对极小局部背景做覆盖下限兜底）
+                    float scaleRatio=_leaderParam!=null&&_leaderParam.MainScale>0
+                        ?_leaderParam.BgScale/_leaderParam.MainScale:1f;
+                    float bgScale=sharedScale*scaleRatio;
+                    float bgOffX=sharedOffX,bgOffY=sharedOffY;
+                    float bgAlpha=alpha;
+                    _bgRig.RenderCurrentPose(bgScale,bgOffX,bgOffY,bgAlpha,native:_nativeBack,nativePixels:nativePixelsPerUnit);
+                }
+            }
+        }
+
+        QueueRedraw();
+    }
+
+    private Vector2 GetMedallionAnchor(Vector2 vpSize)
+    {
+        if (_sourceMedallion != null && IsInstanceValid(_sourceMedallion))
+            return _sourceMedallion.PortraitCenterInParent;
+        return new Vector2(vpSize.X * 0.5f, _isEnemy ? 84f : vpSize.Y - 84f);
+    }
+
+    /// <summary>
+    /// 复刻原版 EvolveVfx.AspectSpineScalingAsync 两段式平滑推拉运镜：
+    ///   延迟 SpineScaleDelay/60f 后推近至 1.08x（高阶）或 1.05x（普通），收尾前缓落至 1.02x。
+    /// </summary>
+    private float ComputeCameraZoom()
+    {
+        if (_isEnemy) return 1f;
+        float delay = (_vfxParam != null ? Math.Max(0, _vfxParam.SpineScaleDelay) : 4) / 60f;
+        bool skipTween = _vfxParam != null && _vfxParam.IsSkipChangeSpineScaling;
+        float peakZoom = _bgRig != null ? 1.08f : 1.05f;
+        if (_elapsed < delay) return 1f;
+        if (skipTween) return peakZoom;
+
+        float t = _elapsed - delay;
+        float holdEnd = MathF.Max(0.45f, _totalDuration - _retractDuration - delay);
+        if (t < 0.36f)
+        {
+            float u = Math.Clamp(t / 0.36f, 0f, 1f);
+            float easeOut = 1f - MathF.Pow(1f - u, 3f);
+            return Mathf.Lerp(1f, peakZoom, easeOut);
+        }
+        float u2 = Math.Clamp((t - 0.36f) / MathF.Max(0.3f, holdEnd - 0.36f), 0f, 1f);
+        return Mathf.Lerp(peakZoom, 1.02f, u2);
+    }
+
+    /// <summary>
+    /// 计算三段式运镜包络：
+    ///   expandT ∈ [0, 1]：0=在拱框位置/大小，1=全屏放大演出位置/大小；
+    ///   alpha   ∈ [0, 1]：进场淡入、演出期满不透明、收回末端平滑淡出。
+    /// </summary>
+    private void ComputeMotionEnvelope(out float expandT, out float alpha)
+    {
+        float motionElapsed=_mainRig!=null?MathF.Max(0f,_elapsed-_startDelay):_elapsed;
+        if (motionElapsed < PopInDuration)
+        {
+            float u = Math.Clamp(motionElapsed / PopInDuration, 0f, 1f);
+            // EaseOutCubic
+            expandT = 1f - MathF.Pow(1f - u, 3f);
+            alpha = Math.Clamp(u * 3.5f, 0f, 1f);
+            return;
+        }
+
+        float retractStart = MathF.Max(PopInDuration, _totalDuration - _retractDuration);
+        if (_elapsed > retractStart)
+        {
+            float u = Math.Clamp((_elapsed - retractStart) / MathF.Max(_retractDuration, 0.01f), 0f, 1f);
+            // EaseInOutCubic 收回至拱框
+            float ease = u < 0.5f ? 4f * u * u * u : 1f - MathF.Pow(-2f * u + 2f, 3f) * 0.5f;
+            expandT = 1f - ease;
+            alpha = 1f - MathF.Pow(u, 1.6f);
+            return;
+        }
+
+        expandT = 1f;
+        alpha = 1f;
+    }
+
+    public override void _Draw()
+    {
+        if (!_active||(_mainRig!=null&&_elapsed<_startDelay)) return;
+
+        Vector2 vpSize = Size.X > 10f && Size.Y > 10f ? Size : GetViewportRect().Size;
+        ComputeMotionEnvelope(out float expandT, out float alpha);
+
+        Color glowCol = (_bgCtrl != null && _bgCtrl.UseEmissionColor)
+            ? _bgCtrl.EmissionColor
+            : (_isSuper ? new Color("A855F7") : new Color("F59E0B"));
+        Vector2 focusPos = new(vpSize.X * 0.50f, _isEnemy ? vpSize.Y * 0.46f : vpSize.Y * 0.52f);
+
+        // 1) 复刻原版三条管线的战场压暗与柔和暗角（敌方轻量化不压暗全屏）
+        if (!_isEnemy)
+        {
+            float dimIn = Math.Clamp(_elapsed / 0.15f, 0f, 1f);
+            float maxDim = _bgRig != null ? 0.68f : 0.48f;
+            float dimAlpha = maxDim * dimIn * alpha;
+            if (dimAlpha > 0.005f)
+                DrawRect(new Rect2(Vector2.Zero, vpSize), new Color(0.02f, 0.02f, 0.05f, dimAlpha));
+
+            // 柔和暗角（0.5s 淡入）
+            float vigIn = Math.Clamp(_elapsed / 0.50f, 0f, 1f) * alpha;
+            if (vigIn > 0.005f)
+            {
+                float band = vpSize.Y * 0.14f;
+                DrawRect(new Rect2(0, 0, vpSize.X, band), new Color(0f, 0f, 0f, 0.32f * vigIn));
+                DrawRect(new Rect2(0, vpSize.Y - band, vpSize.X, band), new Color(0f, 0f, 0f, 0.38f * vigIn));
+            }
+
+            // 高阶带 LeaderSkinBgController：复刻 StartProcess() 径向展开辉光环（时长 _processTime）
+            if (_bgCtrl != null && _elapsed < _bgCtrl.ProcessTime)
+            {
+                float u = Math.Clamp(_elapsed / MathF.Max(0.2f, _bgCtrl.ProcessTime), 0f, 1f);
+                float ease = 1f - MathF.Pow(1f - u, 3f);
+                float ringR = Mathf.Lerp(vpSize.Y * 0.15f, vpSize.X * 0.78f, ease);
+                float ringA = (1f - u) * 0.55f * alpha;
+                Vector2 wipeCenter = new(vpSize.X * _bgCtrl.MaskOffset.X, vpSize.Y * (1f - _bgCtrl.MaskOffset.Y));
+                if (ringA > 0.005f)
+                    DrawArc(wipeCenter, ringR, 0f, Mathf.Tau, 48, new Color(glowCol.R, glowCol.G, glowCol.B, ringA), 14f * (1f - u * 0.6f), true);
+            }
+        }
+
+        // 轻度进化高光衬底（保证与随从进化动画同屏清晰可读）
+        float bgAlpha = (_isEnemy ? 0.18f : 0.24f) * expandT * alpha;
+        if (bgAlpha > 0.005f)
+        {
+            DrawCircle(focusPos, vpSize.Y * 0.46f, new Color(glowCol.R, glowCol.G, glowCol.B, bgAlpha * 0.55f));
+            DrawCircle(focusPos, vpSize.Y * 0.26f, new Color(1f, 0.96f, 0.82f, bgAlpha * 0.38f));
+        }
+
+        // 外置进化视频模式：全屏 Cover 绘制 + 柔和进出淡入淡出（始终位于进化随从 Z=110 之下）
+        if (_videoMode && _videoPlayer != null && IsInstanceValid(_videoPlayer))
+        {
+            float vAlpha = 1f;
+            if (_elapsed < VideoFadeInDuration)
+                vAlpha = Math.Clamp(_elapsed / VideoFadeInDuration, 0f, 1f);
+            else if (_elapsed > _totalDuration - VideoFadeOutDuration)
+                vAlpha = Math.Clamp((_totalDuration - _elapsed) / VideoFadeOutDuration, 0f, 1f);
+
+            var vTex = _videoPlayer.GetVideoTexture();
+            if (vTex != null)
+            {
+                Vector2 src = vTex.GetSize();
+                if (src.X > 1f && src.Y > 1f)
+                {
+                    float scale = MathF.Max(vpSize.X / src.X, vpSize.Y / src.Y);
+                    Vector2 drawSz = src * scale;
+                    Vector2 drawPos = (vpSize - drawSz) * 0.5f;
+                    DrawTextureRect(vTex, new Rect2(drawPos, drawSz), false, new Color(1f, 1f, 1f, vAlpha * 0.92f));
+                }
+            }
+            return;
+        }
+
+        // 非 Spine 且无进化视频（Live2D / 静态立绘）的轻度脱框放大兼容演出
+        if (_mainRig == null && _fallbackPortraitTex != null)
+        {
+            Vector2 startPos = GetMedallionAnchor(vpSize);
+            Vector2 curCenter = startPos.Lerp(focusPos, expandT);
+            Vector2 texSz = _fallbackPortraitTex.GetSize();
+            if (texSz.Y > 1f)
+            {
+                float h = Mathf.Lerp(vpSize.Y * 0.24f, vpSize.Y * 0.68f, expandT);
+                float w = h * (texSz.X / texSz.Y);
+                var rect = new Rect2(curCenter - new Vector2(w * 0.5f, h * 0.5f), new Vector2(w, h));
+                DrawTextureRect(_fallbackPortraitTex, rect, false, new Color(1f, 1f, 1f, alpha * 0.95f));
+            }
+        }
+    }
+
+    /// <summary>单套无裁切全屏 Spine 进化演出实例（封装 Atlas/Skeleton/AnimationState 与批次节点池）。</summary>
+    private sealed class SpineCutInRig : IDisposable
+    {
+        private SkeletonData _data;
+        private Skeleton _skeleton;
+        private AnimationState _state;
+        private bool _useClipping = true;
+        private Bone _trackBone;
+        private float _trackBaseX;
+        private float _trackBaseY;
+        private readonly SkeletonClipping _clipper = new();
+        private readonly List<CutInBatchNode> _batches = new();
+        private float[] _worldVerts = new float[1024];
+        private static readonly int[] QuadTriangles = { 0, 1, 2, 2, 3, 0 };
+
+        public Node2D RootNode { get; private set; }
+        public string ChosenAnimName { get; private set; } = "";
+        public float AnimDuration { get; private set; } = 2.0f;
+        public float IdleBoundsX { get; private set; }
+        public float IdleBoundsY { get; private set; }
+        public float IdleBoundsW { get; private set; } = 1000f;
+        public float IdleBoundsH { get; private set; } = 1200f;
+        public float AnimBoundsX { get; private set; } = -960f;
+        public float AnimBoundsY { get; private set; } = -540f;
+        public float AnimBoundsW { get; private set; } = 1920f;
+        public float AnimBoundsH { get; private set; } = 1080f;
+
+        public static SpineCutInRig TryCreate(string skelPath, string atlasPath, bool isEnemy, int evoIndex, int zIndex, Action<string> onVoiceEvent = null, bool isGen1 = false, SpineParamCatalog.LeaderSpineParam param = null, string gen1Skin = null, Gen1LeaderMotionPolicy.MotionRequest gen1Request=null,Gen2NativePrefabCatalog.Rig native=null)
+        {
+            var rig = LoadBase(skelPath, atlasPath, zIndex, onVoiceEvent, isGen1, false, param, gen1Skin,native);
+            if (rig == null) return null;
+
+            string animName = isGen1?gen1Request?.MotionName:PickEvolveAnimation(rig._data, isEnemy, evoIndex, false);
+            if(animName!=null && rig._data.FindAnimation(animName)==null)animName=null;
+            if(isGen1&&gen1Request!=null)
+            {
+                bool face=SpineViewportWidget.ApplyExactGen1Face(rig._skeleton,gen1Request.FaceName);
+                GD.Print($"[leader-motion] gen1 cut-in emotion={gen1Request.EmotionId} motion={animName??"-"} face={gen1Request.FaceName??"-"} faceApplied={face}");
+            }
+            if (string.IsNullOrEmpty(animName))
+            {
+                rig.Dispose();
+                return null;
+            }
+
+            rig.StartAnimation(animName);
+            return rig;
+        }
+
+        public static SpineCutInRig TryCreateCompanion(string skelPath, string atlasPath, string preferredAnimName, string leaderStem, int zIndex,bool isGen1=false, SpineParamCatalog.LeaderSpineParam param=null,string gen1Face=null, Gen2NativePrefabCatalog.Rig native=null)
+        {
+            var rig = LoadBase(skelPath, atlasPath, zIndex, null, isGen1, true, param, isGen1 ? "" : null,native);
+            if (rig == null) return null;
+
+            string animName = null;
+            if (!string.IsNullOrEmpty(preferredAnimName) && rig._data.FindAnimation(preferredAnimName) != null)
+                animName = preferredAnimName;
+            else if(!string.IsNullOrEmpty(preferredAnimName)&&
+                (leaderStem.Contains("10000",StringComparison.OrdinalIgnoreCase)||leaderStem=="class_1105"))
+            {
+                // Native LeaderSkinSpineObject.SetMotionBack strips 1_JP/
+                // only for this exact ID family.
+                string normalized=preferredAnimName.Replace("1_JP/","");
+                if(rig._data.FindAnimation(normalized)!=null)animName=normalized;
+            }
+
+            var anim = !string.IsNullOrEmpty(animName) ? rig._data.FindAnimation(animName) : null;
+            if (anim == null || anim.Duration <= 0.05f)
+            {
+                rig.Dispose();
+                return null;
+            }
+
+            if(isGen1)SpineViewportWidget.ApplyExactGen1Face(rig._skeleton,gen1Face);
+            rig.StartAnimation(animName);
+            rig.MeasureAnimationPeakBounds(animName);
+            return rig;
+        }
+
+        private void MeasureAnimationPeakBounds(string animName)
+        {
+            if (_skeleton == null || _state == null) return;
+            float[] tmp = Array.Empty<float>();
+            float sampleT = MathF.Min(MathF.Max(AnimDuration * 0.30f, 0.35f), 1.0f);
+            _skeleton.SetToSetupPose();
+            _state.ClearTracks();
+            _state.SetAnimation(0, animName, false);
+            _state.Update(sampleT);
+            _state.Apply(_skeleton);
+            _skeleton.Update(0f);
+            _skeleton.UpdateWorldTransform(Skeleton.Physics.Reset);
+            _skeleton.GetBounds(out float bx, out float by, out float bw, out float bh, ref tmp);
+            if (bw >= 100f && bh >= 100f && !float.IsNaN(bw) && !float.IsNaN(bh))
+            {
+                AnimBoundsX = bx;
+                AnimBoundsY = by;
+                AnimBoundsW = bw;
+                AnimBoundsH = bh;
+            }
+            // 还原回 t=0 准备正式播放
+            StartAnimation(animName);
+        }
+
+        private static SpineCutInRig LoadBase(string skelPath, string atlasPath, int zIndex, Action<string> onVoiceEvent, bool isGen1, bool isBack, SpineParamCatalog.LeaderSpineParam param, string gen1Skin, Gen2NativePrefabCatalog.Rig native)
+        {
+            var cached = SpineAssetCache.GetOrLoad(skelPath, atlasPath);
+            if (cached == null) return null;
+
+            var rig = new SpineCutInRig();
+            try
+            {
+                rig._data = cached.SkeletonData;
+                rig._skeleton = new Skeleton(rig._data);
+                SpineViewportWidget.ApplyPreferredSkin(rig._skeleton, rig._data, isGen1 ? gen1Skin : native?.Skin ?? (isBack ? param?.BgInitialSkinName : param?.InitialSkinName));
+                rig._skeleton.ScaleX = (native?.FlipX ?? (isBack ? param?.BgInitialFlipX : param?.MainInitialFlipX)) == true ? -1f : 1f;
+                rig._skeleton.ScaleY = (native?.FlipY ?? (isBack ? param?.BgInitialFlipY : param?.MainInitialFlipY)) == true ? -1f : 1f;
+                rig._useClipping = native?.UseClipping ?? (isBack ? param?.BgUseClipping : param?.MainUseClipping) ?? true;
+                rig._skeleton.SetToSetupPose();
+                rig._state = new AnimationState(new AnimationStateData(rig._data) { DefaultMix = native?.DefaultMix ?? (isBack ? param?.BgDefaultMix : param?.DefaultMix) ?? 0.2f });
+                rig._state.TimeScale = MathF.Max(0.01f, native?.TimeScale ?? (isBack ? param?.BgTimeScale : param?.TimeScale) ?? 1f);
+                if (onVoiceEvent != null)
+                {
+                    rig._state.Event += (_, e) =>
+                    {
+                        if (e?.Data == null || string.IsNullOrEmpty(e.Data.Name)) return;
+                        string raw = e.Data.Name;
+                        int slash = raw.LastIndexOf('/');
+                        string key = slash >= 0 && slash + 1 < raw.Length ? raw.Substring(slash + 1) : raw;
+                        if (!string.IsNullOrEmpty(key)) onVoiceEvent(key);
+                    };
+                }
+                rig.RootNode = new Node2D { ZIndex = zIndex };
+
+                // 先用 00_idle 首帧测算人物本体真实包围盒与主躯干骨骼基准位置
+                var idle = rig._data.FindAnimation("00_idle")
+                        ?? rig._data.FindAnimation("idle")
+                        ?? rig._data.FindAnimation("1_JP/00_idle");
+                if (idle != null)
+                {
+                    rig._state.SetAnimation(0, idle.Name, false);
+                    rig._state.Update(0f);
+                    rig._state.Apply(rig._skeleton);
+                    rig._skeleton.Update(0f);
+                    rig._skeleton.UpdateWorldTransform(Skeleton.Physics.Reset);
+                }
+
+                float[] tmp = Array.Empty<float>();
+                rig._skeleton.GetBounds(out float bx, out float by, out float bw, out float bh, ref tmp);
+                if (bw >= 20f && bh >= 20f && !float.IsNaN(bw) && !float.IsNaN(bh))
+                {
+                    rig.IdleBoundsX = bx;
+                    rig.IdleBoundsY = by;
+                    rig.IdleBoundsW = bw;
+                    rig.IdleBoundsH = bh;
+                }
+
+                rig._trackBone = FindPrimaryBodyBone(rig._skeleton);
+                if (rig._trackBone != null)
+                {
+                    rig._trackBaseX = rig._trackBone.WorldX;
+                    rig._trackBaseY = rig._trackBone.WorldY;
+                }
+
+                return rig;
+            }
+            catch (Exception ex)
+            {
+                GD.PushWarning($"[SpineEvolve] 加载进化演出模型失败 ({skelPath}): {ex.Message}");
+                rig.Dispose();
+                return null;
+            }
+        }
+
+        private static Bone FindPrimaryBodyBone(Skeleton skel)
+        {
+            string[] exactNames =
+            {
+                "ALL_body", "body_all", "body_1", "body1", "Norma_ALL",
+                "ALL", "all", "ALL_sc_upper", "ALL_X", "body_all_X"
+            };
+            foreach (var name in exactNames)
+            {
+                var b = skel.FindBone(name);
+                if (b != null) return b;
+            }
+            foreach (var b in skel.Bones)
+            {
+                string low = b.Data.Name.ToLowerInvariant();
+                if (low.Contains("body") || low.Contains("waist") || low.Contains("hip") || low.Contains("torso"))
+                    return b;
+            }
+            return skel.RootBone;
+        }
+
+        public void GetBodyDisplacement(out float dx, out float dy)
+        {
+            if (_trackBone == null) { dx = 0f; dy = 0f; return; }
+            dx = _trackBone.WorldX - _trackBaseX;
+            dy = _trackBone.WorldY - _trackBaseY;
+        }
+
+        public void StepAnimation(float dt)
+        {
+            if (_skeleton == null || _state == null) return;
+            if (dt > 0f)
+            {
+                _state.Update(dt);
+                _state.Apply(_skeleton);
+                _skeleton.Update(dt);
+                _skeleton.UpdateWorldTransform(Skeleton.Physics.Update);
+            }
+        }
+
+        private void StartAnimation(string animName)
+        {
+            ChosenAnimName = animName;
+            var anim = _data.FindAnimation(animName);
+            AnimDuration = (anim?.Duration ?? 0f) / MathF.Max(0.01f,_state.TimeScale);
+
+            _skeleton.SetToSetupPose();
+            _state.ClearTracks();
+            _state.SetAnimation(0, animName, false);
+            _state.Update(0f);
+            _state.Apply(_skeleton);
+            _skeleton.Update(0f);
+            _skeleton.UpdateWorldTransform(Skeleton.Physics.Reset);
+        }
+
+        private static string PickEvolveAnimation(SkeletonData data,bool isEnemy,int evoIndex,bool isGen1)
+        {
+            if(data==null)return null;
+            int index=Math.Clamp(evoIndex,1,3);
+            if(isGen1)
+            {
+                char suffix=(char)('a'+index-1);
+                // Original enemy role maps extra->extra_2 and suffix
+                // extra_1_{abc}->extra_2_{abc}. Single-motion skins use
+                // their same-role generic animation, never another emote.
+                string indexed=isEnemy?$"extra_2_{suffix}":$"extra_1_{suffix}";
+                var motion=data.FindAnimation(indexed);
+                if(motion!=null&&motion.Duration>.05f)return motion.Name;
+                var generic=data.FindAnimation(isEnemy?"extra_2":"extra");
+                return generic!=null&&generic.Duration>.05f?generic.Name:null;
+            }
+            string motionName=isEnemy?$"10_extra_b{index}":$"10_extra_a{index}";
+            var exact=data.FindAnimation(motionName);
+            return exact!=null&&exact.Duration>.05f?exact.Name:null;
+        }
+
+        public void RenderCurrentPose(float scale, float offX, float offY, float globalAlpha, float scaleY = -1f, Gen2NativePrefabCatalog.Rig native=null,float nativePixels=0f)
+        {
+            if(scaleY<=0f)scaleY=scale;
+            Vector2 Map(float x,float y)=>native!=null&&nativePixels>0f
+                ?native.Project(new Vector2(x,y),new Vector2(offX,offY),nativePixels,true)
+                :new Vector2(offX+x*scale,offY-y*scaleY);
+            if (_skeleton == null || _state == null || RootNode == null || !GodotObject.IsInstanceValid(RootNode))
+                return;
+
+            int usedBatches = 0;
+            CutInBatchNode curBatch = null;
+            Texture2D curTex = null;
+            BlendMode curBlend = BlendMode.Normal;
+            bool curPma = true;
+            bool curHasDark = false;
+            Color curDark = Colors.Black;
+
+            _clipper.ClipEnd();
+            var drawOrder = _skeleton.DrawOrder;
+            int slotCount = drawOrder.Count;
+
+            for (int i = 0; i < slotCount; i++)
+            {
+                var slot = drawOrder.Items[i];
+                if (!slot.Bone.Active) { _clipper.ClipEnd(slot); continue; }
+                var att = slot.Attachment;
+                if (att == null) { _clipper.ClipEnd(slot); continue; }
+
+                if (att is ClippingAttachment clip)
+                {
+                    if (_useClipping) _clipper.ClipStart(slot, clip);
+                    continue;
+                }
+
+                float[] uvs;
+                int[] triangles;
+                int worldVertsLen;
+                Texture2D tex;
+                bool pma;
+                float r, g, b, a;
+
+                if (att is RegionAttachment region)
+                {
+                    var ar = region.Region as AtlasRegion;
+                    tex = ar?.page?.rendererObject as Texture2D;
+                    if (tex == null) { _clipper.ClipEnd(slot); continue; }
+                    pma = ar.page.pma;
+                    EnsureVerts(8);
+                    region.ComputeWorldVertices(slot, _worldVerts, 0, 2);
+                    worldVertsLen = 8;
+                    uvs = region.UVs;
+                    triangles = QuadTriangles;
+                    r = region.R; g = region.G; b = region.B; a = region.A;
+                }
+                else if (att is MeshAttachment mesh)
+                {
+                    var ar = mesh.Region as AtlasRegion;
+                    tex = ar?.page?.rendererObject as Texture2D;
+                    if (tex == null) { _clipper.ClipEnd(slot); continue; }
+                    pma = ar.page.pma;
+                    worldVertsLen = mesh.WorldVerticesLength;
+                    EnsureVerts(worldVertsLen);
+                    mesh.ComputeWorldVertices(slot, 0, worldVertsLen, _worldVerts, 0, 2);
+                    uvs = mesh.UVs;
+                    triangles = mesh.Triangles;
+                    r = mesh.R; g = mesh.G; b = mesh.B; a = mesh.A;
+                }
+                else
+                {
+                    _clipper.ClipEnd(slot);
+                    continue;
+                }
+
+                float finalA = _skeleton.A * slot.A * a * globalAlpha;
+                if (finalA <= 0.002f) { _clipper.ClipEnd(slot); continue; }
+
+                float finalR = _skeleton.R * slot.R * r;
+                float finalG = _skeleton.G * slot.G * g;
+                float finalB = _skeleton.B * slot.B * b;
+
+                var blend = slot.Data.BlendMode;
+                Color vertColor;
+                if (pma)
+                {
+                    float outA = blend is BlendMode.Additive or BlendMode.Screen ? 0f : finalA;
+                    vertColor = new Color(finalR * finalA, finalG * finalA, finalB * finalA, outA);
+                }
+                else
+                {
+                    vertColor = new Color(finalR, finalG, finalB, finalA);
+                }
+                bool hasDark = pma && slot.HasSecondColor && (slot.R2 > 0.004f || slot.G2 > 0.004f || slot.B2 > 0.004f);
+                Color darkCol = hasDark ? new Color(slot.R2, slot.G2, slot.B2, finalA) : Colors.Black;
+
+                if (curBatch == null || !ReferenceEquals(curTex, tex) || curBlend != blend || curPma != pma
+                    || curHasDark != hasDark || (hasDark && curDark != darkCol))
+                {
+                    curBatch = GetOrCreateBatch(usedBatches++, tex, blend, pma, hasDark, darkCol);
+                    curTex = tex;
+                    curBlend = blend;
+                    curPma = pma;
+                    curHasDark = hasDark;
+                    curDark = darkCol;
+                }
+
+                if (_clipper.IsClipping)
+                {
+                    _clipper.ClipTriangles(_worldVerts, triangles, triangles.Length, uvs);
+                    var cVerts = _clipper.ClippedVertices.Items;
+                    int cVertCount = _clipper.ClippedVertices.Count / 2;
+                    var cUvs = _clipper.ClippedUVs.Items;
+                    var cTris = _clipper.ClippedTriangles.Items;
+                    int cTriCount = _clipper.ClippedTriangles.Count;
+
+                    if (cVertCount >= 3 && cTriCount >= 3)
+                    {
+                        int baseIdx = curBatch.Points.Count;
+                        for (int v = 0; v < cVertCount; v++)
+                        {
+                            curBatch.Points.Add(Map(cVerts[v*2],cVerts[v*2+1]));
+                            curBatch.Uvs.Add(new Vector2(cUvs[v * 2], cUvs[v * 2 + 1]));
+                            curBatch.Colors.Add(vertColor);
+                        }
+                        for (int t = 0; t < cTriCount; t++)
+                            curBatch.Indices.Add(baseIdx + cTris[t]);
+                    }
+                }
+                else
+                {
+                    int vCount = worldVertsLen / 2;
+                    int baseIdx = curBatch.Points.Count;
+                    for (int v = 0; v < vCount; v++)
+                    {
+                        curBatch.Points.Add(Map(_worldVerts[v*2],_worldVerts[v*2+1]));
+                        curBatch.Uvs.Add(new Vector2(uvs[v * 2], uvs[v * 2 + 1]));
+                        curBatch.Colors.Add(vertColor);
+                    }
+                    for (int t = 0; t < triangles.Length; t++)
+                        curBatch.Indices.Add(baseIdx + triangles[t]);
+                }
+
+                _clipper.ClipEnd(slot);
+            }
+            _clipper.ClipEnd();
+
+            for (int i = 0; i < _batches.Count; i++)
+            {
+                var bNode = _batches[i];
+                bool active = i < usedBatches && bNode.Indices.Count >= 3;
+                bNode.Visible = active;
+                if (active)
+                {
+                    // 严格依赖 RootNode 子树顺序（ZIndex=0），彻底杜绝 _bgRig 批次累加 ZIndex 反超 _mainRig 遮挡角色！
+                    bNode.ZIndex = 0;
+                    bNode.QueueRedraw();
+                }
+            }
+        }
+
+        private void EnsureVerts(int needed)
+        {
+            if (_worldVerts.Length < needed)
+                _worldVerts = new float[Math.Max(needed, _worldVerts.Length * 2)];
+        }
+
+        private CutInBatchNode GetOrCreateBatch(int index, Texture2D tex, BlendMode blend, bool pma, bool hasDark, Color darkCol)
+        {
+            CutInBatchNode node;
+            if (index < _batches.Count)
+            {
+                node = _batches[index];
+            }
+            else
+            {
+                node = new CutInBatchNode();
+                RootNode.AddChild(node);
+                _batches.Add(node);
+            }
+            node.Reset(tex, blend, pma, hasDark, darkCol);
+            return node;
+        }
+
+        public void Dispose()
+        {
+            if (RootNode != null && GodotObject.IsInstanceValid(RootNode))
+                RootNode.QueueFree();
+            RootNode = null;
+            _batches.Clear();
+            // Atlas 与贴图由 SpineAssetCache 共享管理，不在此销毁
+            _data = null;
+            _skeleton = null;
+            _state = null;
+            _trackBone = null;
+        }
+    }
+
+    private sealed partial class CutInBatchNode : Node2D
+    {
+        public readonly List<Vector2> Points = new(256);
+        public readonly List<Vector2> Uvs = new(256);
+        public readonly List<Color> Colors = new(256);
+        public readonly List<int> Indices = new(512);
+
+        private Texture2D _texture;
+        private BlendMode _appliedBlend = (BlendMode)(-1);
+        private bool _appliedPma;
+        private bool _appliedHasDark;
+
+        public void Reset(Texture2D tex, BlendMode blend, bool pma, bool hasDark, Color darkCol)
+        {
+            Points.Clear();
+            Uvs.Clear();
+            Colors.Clear();
+            Indices.Clear();
+            _texture = tex;
+
+            if (_appliedBlend != blend || _appliedPma != pma || _appliedHasDark != hasDark)
+            {
+                _appliedBlend = blend;
+                _appliedPma = pma;
+                _appliedHasDark = hasDark;
+                Material = ResolveMaterial(blend, pma, hasDark);
+            }
+            if (hasDark && Material is ShaderMaterial sm)
+            {
+                sm.SetShaderParameter("dark_color", new Vector3(darkCol.R, darkCol.G, darkCol.B));
+                sm.SetShaderParameter("slot_alpha", darkCol.A);
+            }
+        }
+
+        private int[] _idxBuf;
+        private Vector2[] _ptBuf;
+        private Color[] _colBuf;
+        private Vector2[] _uvBuf;
+
+        public override void _Draw()
+        {
+            int ic = Indices.Count, vc = Points.Count;
+            if (_texture == null || ic < 3 || vc < 3) return;
+            if (_idxBuf == null || _idxBuf.Length != ic) _idxBuf = new int[ic];
+            if (_ptBuf == null || _ptBuf.Length != vc)
+            {
+                _ptBuf = new Vector2[vc];
+                _colBuf = new Color[vc];
+                _uvBuf = new Vector2[vc];
+            }
+            Indices.CopyTo(_idxBuf);
+            Points.CopyTo(_ptBuf);
+            Colors.CopyTo(_colBuf);
+            Uvs.CopyTo(_uvBuf);
+
+            RenderingServer.CanvasItemAddTriangleArray(
+                GetCanvasItem(),
+                _idxBuf,
+                _ptBuf,
+                _colBuf,
+                _uvBuf,
+                null,
+                null,
+                _texture.GetRid());
+        }
+
+        private static Material ResolveMaterial(BlendMode blend, bool pma, bool hasDark)
+        {
+            if (pma)
+            {
+                if (hasDark && blend != BlendMode.Multiply)
+                    return new ShaderMaterial { Shader = GetPmaTintBlackShader() };
+                return blend switch
+                {
+                    BlendMode.Multiply => new ShaderMaterial { Shader = GetPmaMulShader() },
+                    _ => new ShaderMaterial { Shader = GetPmaNormalShader() },
+                };
+            }
+
+            return blend switch
+            {
+                BlendMode.Additive => new CanvasItemMaterial { BlendMode = CanvasItemMaterial.BlendModeEnum.Add },
+                BlendMode.Multiply => new CanvasItemMaterial { BlendMode = CanvasItemMaterial.BlendModeEnum.Mul },
+                BlendMode.Screen => new CanvasItemMaterial { BlendMode = CanvasItemMaterial.BlendModeEnum.Add },
+                _ => null,
+            };
+        }
+    }
+
+    private sealed class CutInTextureLoader : TextureLoader
+    {
+        public void Load(AtlasPage page, string path)
+        {
+            if (!File.Exists(path)) return;
+            try
+            {
+                byte[] bytes = File.ReadAllBytes(path);
+                using var img = new Image();
+                if (img.LoadPngFromBuffer(bytes) != Error.Ok) return;
+                if (!page.pma) img.GenerateMipmaps();
+                var tex = ImageTexture.CreateFromImage(img);
+                page.rendererObject = tex;
+                page.width = img.GetWidth();
+                page.height = img.GetHeight();
+            }
+            catch { }
+        }
+
+        public void Unload(object texture)
+        {
+            if (texture is ImageTexture it)
+                it.Dispose();
+        }
+    }
+
+    private static Shader GetPmaNormalShader() => _pmaNormalShader ??= new Shader
+    {
+        Code = """
+            shader_type canvas_item;
+            render_mode blend_premul_alpha, unshaded;
+            varying vec4 v_color;
+            void vertex() {
+                v_color = COLOR;
+            }
+            void fragment() {
+                // 精确 Spine PMA 混合（Normal + Additive 均零除法爆炸、零色块、零变黑）
+                COLOR = texture(TEXTURE, UV) * v_color;
+            }
+            """
+    };
+
+    private static Shader GetPmaTintBlackShader() => _pmaTintBlackShader ??= new Shader
+    {
+        Code = """
+            shader_type canvas_item;
+            render_mode blend_premul_alpha, unshaded;
+            uniform vec3 dark_color = vec3(0.0);
+            uniform float slot_alpha = 1.0;
+            varying vec4 v_color;
+            void vertex() {
+                v_color = COLOR;
+            }
+            void fragment() {
+                vec4 t = texture(TEXTURE, UV);
+                vec3 light = t.rgb * v_color.rgb;
+                vec3 dark = max(vec3(0.0), vec3(t.a) - t.rgb) * dark_color * slot_alpha;
+                COLOR = vec4(light + dark, t.a * v_color.a);
+            }
+            """
+    };
+
+    private static Shader GetPmaMulShader() => _pmaMulShader ??= new Shader
+    {
+        Code = """
+            shader_type canvas_item;
+            render_mode blend_mul, unshaded;
+            varying vec4 v_color;
+            void vertex() {
+                v_color = COLOR;
+            }
+            void fragment() {
+                vec4 t = texture(TEXTURE, UV);
+                vec3 rgb = t.a > 0.001 ? clamp(t.rgb / t.a, 0.0, 1.0) : vec3(1.0);
+                float a = clamp(t.a * v_color.a, 0.0, 1.0);
+                COLOR = vec4(mix(vec3(1.0), rgb * v_color.rgb, a), 1.0);
+            }
+            """
+    };
+}

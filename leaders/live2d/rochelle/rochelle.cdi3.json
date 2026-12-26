@@ -1,0 +1,396 @@
+{
+  "Version": 3,
+  "Parameters": [
+    {
+      "Id": "ParamAngleX",
+      "GroupId": "",
+      "Name": "角度 X (Yaw)"
+    },
+    {
+      "Id": "ParamAngleY",
+      "GroupId": "",
+      "Name": "角度 Y (Pitch)"
+    },
+    {
+      "Id": "ParamAngleZ",
+      "GroupId": "",
+      "Name": "角度 Z (Roll)"
+    },
+    {
+      "Id": "ParamEyeROpen",
+      "GroupId": "",
+      "Name": "右眼开合"
+    },
+    {
+      "Id": "ParamEyeRSmile",
+      "GroupId": "",
+      "Name": "右眼微笑"
+    },
+    {
+      "Id": "ParamEyeLOpen",
+      "GroupId": "",
+      "Name": "左眼开合"
+    },
+    {
+      "Id": "ParamEyeLSmile",
+      "GroupId": "",
+      "Name": "左眼微笑"
+    },
+    {
+      "Id": "ParamEyeBallX",
+      "GroupId": "",
+      "Name": "眼球 X"
+    },
+    {
+      "Id": "ParamEyeBallY",
+      "GroupId": "",
+      "Name": "眼球 Y"
+    },
+    {
+      "Id": "ParamBrowRY",
+      "GroupId": "",
+      "Name": "右眉上下"
+    },
+    {
+      "Id": "ParamBrowRForm",
+      "GroupId": "",
+      "Name": "右眉变形"
+    },
+    {
+      "Id": "ParamBrowLY",
+      "GroupId": "",
+      "Name": "左眉上下"
+    },
+    {
+      "Id": "ParamBrowLForm",
+      "GroupId": "",
+      "Name": "左眉变形"
+    },
+    {
+      "Id": "ParamMouthForm",
+      "GroupId": "",
+      "Name": "嘴角弧度"
+    },
+    {
+      "Id": "ParamBrowRAngle",
+      "GroupId": "",
+      "Name": "右眉角度"
+    },
+    {
+      "Id": "ParamBrowLAngle",
+      "GroupId": "",
+      "Name": "左眉角度"
+    },
+    {
+      "Id": "ParamBowTipL",
+      "GroupId": "",
+      "Name": "领结末端"
+    },
+    {
+      "Id": "ParamSleeve1",
+      "GroupId": "",
+      "Name": "袖口跟随"
+    },
+    {
+      "Id": "ParamSleeve2",
+      "GroupId": "",
+      "Name": "袖口余摆"
+    },
+    {
+      "Id": "ParamMouthOpenY",
+      "GroupId": "",
+      "Name": "嘴巴开合"
+    },
+    {
+      "Id": "ParamCheek",
+      "GroupId": "",
+      "Name": "脸颊泛红"
+    },
+    {
+      "Id": "ParamBodyAngleX",
+      "GroupId": "",
+      "Name": "身体旋转 X"
+    },
+    {
+      "Id": "ParamBodyAngleY",
+      "GroupId": "",
+      "Name": "身体旋转 Y"
+    },
+    {
+      "Id": "ParamBodyAngleZ",
+      "GroupId": "",
+      "Name": "身体旋转 Z"
+    },
+    {
+      "Id": "ParamBreath",
+      "GroupId": "",
+      "Name": "呼吸"
+    },
+    {
+      "Id": "ParamHairFront1",
+      "GroupId": "",
+      "Name": "前发摇动 1"
+    },
+    {
+      "Id": "ParamHairFront2",
+      "GroupId": "",
+      "Name": "前发摇动 2"
+    },
+    {
+      "Id": "ParamHairSide1",
+      "GroupId": "",
+      "Name": "侧发摇动 1"
+    },
+    {
+      "Id": "ParamHairSide2",
+      "GroupId": "",
+      "Name": "侧发摇动 2"
+    },
+    {
+      "Id": "ParamTailSwing1",
+      "GroupId": "",
+      "Name": "马尾摇动 1"
+    },
+    {
+      "Id": "ParamTailSwing2",
+      "GroupId": "",
+      "Name": "马尾摇动 2"
+    },
+    {
+      "Id": "ParamTailRSwing1",
+      "GroupId": "",
+      "Name": "马尾 R 1"
+    },
+    {
+      "Id": "ParamTailRSwing2",
+      "GroupId": "",
+      "Name": "马尾 R 2"
+    },
+    {
+      "Id": "ParamTailLSwing1",
+      "GroupId": "",
+      "Name": "马尾 L 1"
+    },
+    {
+      "Id": "ParamTailLSwing2",
+      "GroupId": "",
+      "Name": "马尾 L 2"
+    },
+    {
+      "Id": "ParamPendantSwing",
+      "GroupId": "",
+      "Name": "挂件摇动"
+    },
+    {
+      "Id": "ParamEarTwitchR",
+      "GroupId": "",
+      "Name": "右耳微动"
+    },
+    {
+      "Id": "ParamEarTwitchL",
+      "GroupId": "",
+      "Name": "左耳微动"
+    },
+    {
+      "Id": "ParamRibbonSwing",
+      "GroupId": "",
+      "Name": "领结摇动"
+    },
+    {
+      "Id": "ParamCoatFlap1",
+      "GroupId": "",
+      "Name": "衣摆翻领 1"
+    },
+    {
+      "Id": "ParamCoatFlap2",
+      "GroupId": "",
+      "Name": "衣摆翻领 2"
+    },
+    {
+      "Id": "ParamSkirtSwing1",
+      "GroupId": "",
+      "Name": "裙摆摇动 1"
+    },
+    {
+      "Id": "ParamSkirtSwing2",
+      "GroupId": "",
+      "Name": "裙摆摇动 2"
+    },
+    {
+      "Id": "ParamRearNear",
+      "GroupId": "",
+      "Name": "后发根段惯性"
+    },
+    {
+      "Id": "ParamRearBridge",
+      "GroupId": "",
+      "Name": "后发桥段惯性"
+    },
+    {
+      "Id": "ParamRear1",
+      "GroupId": "",
+      "Name": "后发中段惯性"
+    },
+    {
+      "Id": "ParamRear2",
+      "GroupId": "",
+      "Name": "后发末梢惯性"
+    },
+    {
+      "Id": "ParamAhoge",
+      "GroupId": "",
+      "Name": "呆毛弹跳"
+    },
+    {
+      "Id": "ParamClothX",
+      "GroupId": "",
+      "Name": "衣身横向弹性"
+    },
+    {
+      "Id": "ParamClothY",
+      "GroupId": "",
+      "Name": "衣身纵向弹性"
+    },
+    {
+      "Id": "ParamJellyX",
+      "GroupId": "",
+      "Name": "虹膜果冻横向"
+    },
+    {
+      "Id": "ParamJellyYR",
+      "GroupId": "",
+      "Name": "右虹膜果冻纵向"
+    },
+    {
+      "Id": "ParamJellyYL",
+      "GroupId": "",
+      "Name": "左虹膜果冻纵向"
+    },
+    {
+      "Id": "ParamFlickR",
+      "GroupId": "",
+      "Name": "右眼尾微颤"
+    },
+    {
+      "Id": "ParamFlickL",
+      "GroupId": "",
+      "Name": "左眼尾微颤"
+    },
+    {
+      "Id": "ParamCurlSmile",
+      "GroupId": "",
+      "Name": "呆毛微笑联动"
+    },
+    {
+      "Id": "ParamA",
+      "GroupId": "",
+      "Name": "Voice A"
+    },
+    {
+      "Id": "ParamI",
+      "GroupId": "",
+      "Name": "Voice I"
+    },
+    {
+      "Id": "ParamU",
+      "GroupId": "",
+      "Name": "Voice U"
+    },
+    {
+      "Id": "ParamE",
+      "GroupId": "",
+      "Name": "Voice E"
+    },
+    {
+      "Id": "ParamO",
+      "GroupId": "",
+      "Name": "Voice O"
+    },
+    {
+      "Id": "ParamSilence",
+      "GroupId": "",
+      "Name": "Voice Silence"
+    }
+  ],
+  "ParameterGroups": [],
+  "Parts": [
+    {
+      "Id": "PartRoot",
+      "Name": "PartRoot"
+    },
+    {
+      "Id": "Part_arm_L",
+      "Name": "Part_arm_L"
+    },
+    {
+      "Id": "Part_arm_R",
+      "Name": "Part_arm_R"
+    },
+    {
+      "Id": "Part_back_hair",
+      "Name": "Part_back_hair"
+    },
+    {
+      "Id": "Part_brow_L",
+      "Name": "Part_brow_L"
+    },
+    {
+      "Id": "Part_brow_R",
+      "Name": "Part_brow_R"
+    },
+    {
+      "Id": "Part_eye_L",
+      "Name": "Part_eye_L"
+    },
+    {
+      "Id": "Part_eye_R",
+      "Name": "Part_eye_R"
+    },
+    {
+      "Id": "Part_face",
+      "Name": "Part_face"
+    },
+    {
+      "Id": "Part_front_hair",
+      "Name": "Part_front_hair"
+    },
+    {
+      "Id": "Part_leg_L",
+      "Name": "Part_leg_L"
+    },
+    {
+      "Id": "Part_leg_R",
+      "Name": "Part_leg_R"
+    },
+    {
+      "Id": "Part_neck",
+      "Name": "Part_neck"
+    },
+    {
+      "Id": "Part_shirt",
+      "Name": "Part_shirt"
+    },
+    {
+      "Id": "Part_side_hair_L",
+      "Name": "Part_side_hair_L"
+    },
+    {
+      "Id": "Part_side_hair_R",
+      "Name": "Part_side_hair_R"
+    },
+    {
+      "Id": "Part_skirt",
+      "Name": "Part_skirt"
+    }
+  ],
+  "CombinedParameters": [
+    [
+      "ParamAngleX",
+      "ParamAngleY"
+    ],
+    [
+      "ParamEyeBallX",
+      "ParamEyeBallY"
+    ]
+  ]
+}

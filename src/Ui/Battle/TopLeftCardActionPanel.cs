@@ -57,6 +57,7 @@ public partial class TopLeftCardActionPanel : Control
 
     /// <summary>当前展开的那条历史；用于再次点击时收起。</summary>
     private AppliedEffectRecord _activeRecord;
+    private IReadOnlyList<AppliedEffectRecord> _shownHistory = Array.Empty<AppliedEffectRecord>();
 
     public event Action<RuntimeEntity> OnEntityChanged;
     public event Action OnSelectionChanged;
@@ -123,9 +124,15 @@ public partial class TopLeftCardActionPanel : Control
         SvWbTheme.EnableCardRefLinks(_effectRich);
         _mainCardInner.AddChild(_effectRich);
 
-        _actionRow = new HBoxContainer();
-        _actionRow.AddThemeConstantOverride("separation", 8);
-        _mainCardInner.AddChild(_actionRow);
+        var actionInset = new MarginContainer();
+        actionInset.AddThemeConstantOverride("margin_left", 12);
+        actionInset.AddThemeConstantOverride("margin_right", 12);
+        actionInset.AddThemeConstantOverride("margin_top", 4);
+        actionInset.AddThemeConstantOverride("margin_bottom", 10);
+        _mainCardInner.AddChild(actionInset);
+        _actionRow = new HBoxContainer { Alignment = BoxContainer.AlignmentMode.Center };
+        _actionRow.AddThemeConstantOverride("separation", 10);
+        actionInset.AddChild(_actionRow);
         // ── 曾受能力影响（点击展开来源）──
         _historyList = new VBoxContainer();
         _historyList.AddThemeConstantOverride("separation", 4);
@@ -204,6 +211,7 @@ public partial class TopLeftCardActionPanel : Control
                 HidePanel();
                 if (_ctrl.TryEvolve(target, false)) OnEntityChanged?.Invoke(target);
             };
+            b.CustomMinimumSize = new Vector2(0, 38);
             _actionRow.AddChild(b);
         }
         if (_ctrl.CanSuperEvolveUnit(entity))
@@ -217,6 +225,7 @@ public partial class TopLeftCardActionPanel : Control
                 HidePanel();
                 if (_ctrl.TryEvolve(target, true)) OnEntityChanged?.Invoke(target);
             };
+            b.CustomMinimumSize = new Vector2(0, 38);
             _actionRow.AddChild(b);
         }
         if (_ctrl.CanEngageUnit(entity, out int cost))
@@ -230,6 +239,7 @@ public partial class TopLeftCardActionPanel : Control
                 HidePanel();
                 if (_ctrl.TryEngage(target)) OnEntityChanged?.Invoke(target);
             };
+            b.CustomMinimumSize = new Vector2(0, 38);
             _actionRow.AddChild(b);
         }
         if (entity.Zone == ZoneRef.Hand && _ctrl.CanStartFuse(entity))
@@ -237,6 +247,7 @@ public partial class TopLeftCardActionPanel : Control
             var b = new Button { Text = "◆ 进行融合" };
             SvWbTheme.StyleButton(b, isPrimary: true, customAccent: SvWbTheme.AccentPurple);
             b.Pressed += () => { if (Blocked) return; _ctrl.StartFuseMode(entity); DeferRefresh(entity); };
+            b.CustomMinimumSize = new Vector2(0, 38);
             _actionRow.AddChild(b);
         }
 
@@ -272,6 +283,8 @@ public partial class TopLeftCardActionPanel : Control
     {
         if (!Visible || _bound == null || _bound.Def == null || _ctrl?.State == null) return;
         UpdateEntityHeaderAndText(_bound);
+        var history = CollectAllEffects(_bound);
+        if (!_shownHistory.SequenceEqual(history)) RebuildHistory(_bound, history);
     }
 
     private void UpdateEntityHeaderAndText(RuntimeEntity entity)
@@ -298,8 +311,8 @@ public partial class TopLeftCardActionPanel : Control
                             .Where(t => t.IsValid && !string.IsNullOrWhiteSpace(t.Name))
                             .Select(t =>
                             {
-                                try { return _ctrl.Store.CardPrinter.TraitZh(t.Name) ?? t.Name; }
-                                catch { return t.Name; }
+                                try { return TraitPresentation.Canonical(_ctrl.Store.CardPrinter.TraitZh(t.Name) ?? t.Name); }
+                                catch { return TraitPresentation.Canonical(t.Name); }
                             })
                             .Distinct()
                             .ToList();
@@ -339,6 +352,43 @@ public partial class TopLeftCardActionPanel : Control
         _effectRich.Text = string.IsNullOrEmpty(counterHeader)
             ? bodyText
             : counterHeader + "\n\n" + bodyText;
+        var attached = AttachedCrestAbilities(entity).ToList();
+        if (attached.Count > 0)
+        {
+            _effectRich.Text += "\n\n[color=#FDE68A][b]【当前附加能力】[/b][/color]";
+            for (int i = 0; i < attached.Count; i++)
+                _effectRich.Text += "\n" + (i + 1) + ". "
+                    + SvWbTheme.FormatRichCardText(PrintAttachedAbility(entity.Def, attached[i]));
+        }
+    }
+
+    // Match the counter holder rules of CardVm: the actual live Faith entity owns
+    // the player's faith grants; other crest counters use their own counter map.
+    // Do not infer ability ownership from card names or counter values.
+    private IEnumerable<AbilityDef> AttachedCrestAbilities(RuntimeEntity entity)
+    {
+        var st = _ctrl?.State;
+        if (st == null || entity == null || entity.Zone != ZoneRef.CrestArea) yield break;
+        int holder = entity.IsFaith ? entity.FaithOwner : entity.PlayerId;
+        foreach (var (pid, counter, ability) in st.GrantedCounterAbilities)
+        {
+            if (pid != holder || ability == null || entity.IsAbilityLost(ability)) continue;
+            if (entity.IsFaith ? counter.Name == "faith" : entity.Counters.ContainsKey(counter))
+                yield return ability;
+        }
+        foreach (var (target, ability) in st.GrantedAbilities)
+            if (target == entity && ability != null && !entity.IsAbilityLost(ability))
+                yield return ability;
+    }
+
+    private string PrintAttachedAbility(CardDef def, AbilityDef ability)
+    {
+        // The printer's static-card highlight path already handles passive and
+        // triggered abilities correctly. This presentation-only one-line view
+        // does not register or instantiate any card in the battle.
+        var line = _ctrl.Store.CardPrinter.PrintCardWithHighlight(
+            new CardDef { Kind = def.Kind, Abilities = new[] { ability } }, ability);
+        return line.StartsWith("▶ ") ? line.Substring(2) : line;
     }
 
     private static readonly HashSet<string> _transientScratchCounters = new(StringComparer.Ordinal)
@@ -560,7 +610,7 @@ public partial class TopLeftCardActionPanel : Control
             if (def == null) continue;
             bool dup = false;
             foreach (var old in list)
-                if (ReferenceEquals(old.SourceCard, def)) { dup = true; break; }
+                if (ReferenceEquals(old.SourceCard, def) && ReferenceEquals(old.SourceAbility, scope.SourceAbility)) { dup = true; break; }
             if (dup) continue;
             list.Insert(0, new AppliedEffectRecord
             {
@@ -595,7 +645,7 @@ public partial class TopLeftCardActionPanel : Control
                     if (!grants) continue;
                     bool dup2 = false;
                     foreach (var old in list)
-                        if (ReferenceEquals(old.SourceCard, src.Def)) { dup2 = true; break; }
+                        if (ReferenceEquals(old.SourceCard, src.Def) && ReferenceEquals(old.SourceAbility, ab)) { dup2 = true; break; }
                     if (dup2) continue;
                     list.Insert(0, new AppliedEffectRecord
                     {
@@ -609,7 +659,7 @@ public partial class TopLeftCardActionPanel : Control
         return list;
     }
 
-    private void RebuildHistory(RuntimeEntity entity)
+    private void RebuildHistory(RuntimeEntity entity, IReadOnlyList<AppliedEffectRecord> liveRecords = null)
     {
         if (_historyList == null) return;
         foreach (var c in _historyList.GetChildren())
@@ -620,7 +670,8 @@ public partial class TopLeftCardActionPanel : Control
         _secondaryPopup.Visible = false;
         _activeRecord = null;
 
-        var records = CollectAllEffects(entity);
+        var records = liveRecords ?? CollectAllEffects(entity);
+        _shownHistory = records;
         if (records.Count == 0) { _historyList.Visible = false; return; }
 
         _historyList.Visible = true;
@@ -675,6 +726,16 @@ public partial class TopLeftCardActionPanel : Control
         }
     }
 
+    internal bool OpenFaithInfluenceForShot(RuntimeEntity target, AbilityDef source)
+    {
+        ShowForEntity(target);
+        var records = _shownHistory.Where(r => r?.SourceCard != null).ToList();
+        int i = records.FindIndex(r => ReferenceEquals(r.SourceAbility, source));
+        if (i < 0) return false;
+        ShowSecondary(records[i], _historyList.GetChild<Control>(i + 1));
+        return true;
+    }
+
     private void ShowSecondary(AppliedEffectRecord rec, Control anchor)
     {
         if (ReferenceEquals(_activeRecord, rec) && _secondaryPopup.Visible)
@@ -687,7 +748,18 @@ public partial class TopLeftCardActionPanel : Control
         _secondaryTitle.Text = "《" + DeckEditorViewModel.DisplayName(rec.SourceCard) + "》";
         // 高亮那一行已经是 ▶ 开头的纯文本；转 RichText 前先把它包成
         // 金底亮字，否则在长卡面里只有一个箭头，根本定位不到。
-        string raw = _ctrl.Store.CardPrinter.PrintCardWithHighlight(rec.SourceCard, rec.SourceAbility);
+        bool recordedAttachedCrest = rec.SourceAbility != null
+            && rec.SourceCard.Kind is CardKind.Faith or CardKind.Crest
+            && !(rec.SourceCard.Abilities?.Any(ab => ReferenceEquals(ab, rec.SourceAbility)) ?? false);
+        string raw = _ctrl.Store.CardPrinter.PrintCardWithHighlight(rec.SourceCard,
+            recordedAttachedCrest ? null : rec.SourceAbility);
+        if (rec.SourceAbility != null && (recordedAttachedCrest
+            || !raw.Replace("\r", "").Split('\n').Any(line => line.StartsWith("▶ "))))
+        {
+            // Historical recorded source may be an attached runtime ability
+            // absent from its printed CardDef (or its crest may since have left).
+            raw += "\n【实际生效的附加能力】\n▶ " + PrintAttachedAbility(rec.SourceCard, rec.SourceAbility);
+        }
         var sb = new System.Text.StringBuilder();
         foreach (var ln in raw.Replace("\r", "").Split('\n'))
         {

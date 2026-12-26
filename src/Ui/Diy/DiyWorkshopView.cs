@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Godot;
+using ShadowverseFan.Ui.Battle;
 using ShadowverseFan.KernelV3.Ast;
 using ShadowverseFan.KernelV3.Diy;
 using ShadowverseFan.Ui.Bridge;
@@ -40,6 +41,13 @@ public partial class DiyWorkshopView : Control
     private AstCodeEdit _astJsonEdit;
     private OptionButton _packPicker;
     private Button _loadBtn;
+    private Button _vfxBtn, _vfxSaveBtn;
+    private Label _vfxSummary;
+    private DiyVfxDraft _vfxDraft=DiyFxProfiles.Empty;
+    private (string pack,int id) _vfxOrigin;
+    private bool _vfxDraftLoaded;
+    private DiyVfxDialog _vfxDialog;
+
     private List<ShadowverseFan.KernelV3.Ast.CardDef> _activePoolCardList = new();
     private Control _hover;
 
@@ -64,6 +72,7 @@ public partial class DiyWorkshopView : Control
 
     public void Boot(GameSessionStore store)
     {
+        DiyFxProfiles.RefreshInstalledPacks();
         _store = store;
         _ctrl = new DiyWorkshopController(store);
         _ctrl.OnCardUpdated += RefreshAll;
@@ -334,6 +343,7 @@ public partial class DiyWorkshopView : Control
 
         // 立绘上传（126 专题三）：落盘到目标卡包自己的 cards/ 目录。
         pane.AddChild(BuildArtUploadBar());
+        pane.AddChild(BuildVfxBar());
 
         // 历史版本快速切换栏（仅在编辑已有且存在历史版本的卡时显示）
         pane.AddChild(BuildHistoryBar());
@@ -342,6 +352,90 @@ public partial class DiyWorkshopView : Control
         _astLabel = null;
 
         return pane;
+    }
+
+    private Control BuildVfxBar()
+    {
+        var row=new HBoxContainer();
+        row.AddThemeConstantOverride("separation",8);
+        _vfxBtn=new Button{Text="✦ 自选特效",CustomMinimumSize=new Vector2(104,30)};
+        SvWbTheme.StyleButton(_vfxBtn,customAccent:SvWbTheme.AccentGold);
+        _vfxBtn.Pressed+=OpenVfxEditor;
+        row.AddChild(_vfxBtn);
+        _vfxSaveBtn=new Button{Text="保存特效",CustomMinimumSize=new Vector2(84,30)};
+        SvWbTheme.StyleButton(_vfxSaveBtn);
+        _vfxSaveBtn.Pressed+=()=>SaveVfxOnly();
+        row.AddChild(_vfxSaveBtn);
+        _vfxSummary=new Label{Text="自动分配",SizeFlagsHorizontal=SizeFlags.ExpandFill,
+            TextOverrunBehavior=TextServer.OverrunBehavior.TrimEllipsis};
+        _vfxSummary.AddThemeFontSizeOverride("font_size",11);
+        _vfxSummary.AddThemeColorOverride("font_color",SvWbTheme.TextSecondary);
+        row.AddChild(_vfxSummary);
+        return row;
+    }
+
+    private void SyncVfxDraft(bool force=false)
+    {
+        if(_ctrl?.CurrentDef==null)return;
+        var key=(_ctrl.LoadedOriginPackId??"",_ctrl.LoadedOriginCardId??0);
+        if(force||!_vfxDraftLoaded||key!=_vfxOrigin)
+        {
+            _vfxOrigin=key;
+            _vfxDraft=DiyFxProfiles.Get(key.Item1,key.Item2);
+            _vfxDraftLoaded=true;
+        }
+        _vfxDraft=DiyFxProfiles.ForKind(_vfxDraft,_ctrl.CurrentDef.Kind);
+        UpdateVfxSummary();
+    }
+
+    private void UpdateVfxSummary()
+    {
+        if(_vfxSummary==null)return;
+        string attack=_vfxDraft.Attack is {} a?BattleFxProfiles.DisplayTemplateName(a.Template):"攻击自动";
+        string entry=_vfxDraft.Entry is {} e?BattleFxProfiles.DisplayTemplateName(e.Template):"入场自动";
+        _vfxSummary.Text=_ctrl?.CurrentDef?.Kind switch
+        {
+            ShadowverseFan.KernelV3.Ast.CardKind.Follower=>attack+" / "+entry,
+            ShadowverseFan.KernelV3.Ast.CardKind.Spell=>_vfxDraft.Entry is {} sp?BattleFxProfiles.DisplayTemplateName(sp.Template):"施法自动",
+            ShadowverseFan.KernelV3.Ast.CardKind.Amulet=>entry,
+            _=>"当前卡种无专属演出"
+        };
+        if(_vfxBtn!=null)_vfxBtn.Disabled=_ctrl?.CurrentDef?.Kind is not
+            (ShadowverseFan.KernelV3.Ast.CardKind.Follower or ShadowverseFan.KernelV3.Ast.CardKind.Spell or ShadowverseFan.KernelV3.Ast.CardKind.Amulet);
+        if(_vfxSaveBtn!=null)_vfxSaveBtn.Disabled=_vfxBtn==null||_vfxBtn.Disabled||!(_ctrl?.IsEditingExistingCard??false);
+    }
+
+    private void OpenVfxEditor()
+    {
+        if(_ctrl?.CurrentDef==null)return;
+        SyncVfxDraft();
+        if(_vfxDialog!=null&&IsInstanceValid(_vfxDialog))_vfxDialog.QueueFree();
+        _vfxDialog=new DiyVfxDialog();
+        AddChild(_vfxDialog);
+        _vfxDialog.Setup(_ctrl.CurrentDef,_vfxDraft,draft=>
+        {
+            _vfxDraft=DiyFxProfiles.ForKind(draft,_ctrl.CurrentDef.Kind);
+            UpdateVfxSummary();
+            if(_statusLabel!=null)_statusLabel.Text=_ctrl.IsEditingExistingCard
+                ?"✦ 特效已暂存；「保存特效」仅更新视觉，或随「保存进卡包」另存新卡。"
+                :"✦ 特效已暂存；新卡保存进卡包后生效。";
+        });
+    }
+
+    private bool SaveVfxOnly()
+    {
+        int id=_ctrl?.LoadedOriginCardId??0;
+        string pack=_ctrl?.LoadedOriginPackId;
+        var original=_store.Catalog.TryGetCard(id);
+        if(!_ctrl.IsEditingExistingCard||original==null||original.PackId!=pack||original.Kind!=_ctrl.CurrentDef.Kind)
+        {
+            FinishSave("当前是新卡或卡种已修改，请先保存卡牌。",false);return false;
+        }
+        if(!DiyFxProfiles.TrySave(pack,id,DiyFxProfiles.ForKind(_vfxDraft,original.Kind),out string error))
+        {FinishSave(error,false);return false;}
+        SyncVfxDraft(force:true);
+        FinishSave("✔ 已保存当前卡的专属特效，卡面/规则未修改。");
+        return true;
     }
 
     private HBoxContainer _historyBar;
@@ -736,6 +830,7 @@ public partial class DiyWorkshopView : Control
         if (_ctrl?.CurrentDef == null) return;
 
         var def = _ctrl.CurrentDef;
+        SyncVfxDraft();
         _cardPreview.Setup(def, _store.CardPrinter, 0, 3, showCopyPips: false);
         _cardPreview.SetCardSize(192, 254);
 
@@ -1339,16 +1434,14 @@ public partial class DiyWorkshopView : Control
 
             dlg.Confirmed += () =>
             {
-                _ctrl.SaveCurrentCardToPackAny(packId, overwriteExisting: true, out string m);
-                FinishSave(m);
+                SaveWithVfx(packId,overwriteExisting:true);
                 dlg.QueueFree();
             };
             dlg.CustomAction += act =>
             {
                 if (act == "save_new")
                 {
-                    _ctrl.SaveCurrentCardToPackAny(packId, overwriteExisting: false, out string m);
-                    FinishSave(m);
+                    SaveWithVfx(packId,overwriteExisting:false);
                     dlg.Hide();
                     dlg.QueueFree();
                 }
@@ -1359,15 +1452,127 @@ public partial class DiyWorkshopView : Control
             return;
         }
 
-        _ctrl.SaveCurrentCardToPackAny(packId, overwriteExisting: true, out string msg);
-        FinishSave(msg);
+        SaveWithVfx(packId,overwriteExisting:true);
     }
 
-    private void FinishSave(string msg)
+    private bool SaveWithVfx(string packId,bool overwriteExisting)
+    {
+        var draft=DiyFxProfiles.ForKind(_vfxDraft,_ctrl.CurrentDef.Kind);
+        // CardPoolBuilder rejects duplicate canonical names (even within one
+        // pack). Fail before any card/sidecar write rather than invalidating
+        // the entire pool on an unchanged-name Save As or a new card.
+        string targetPack=string.IsNullOrWhiteSpace(packId)||packId.StartsWith("（",StringComparison.Ordinal)
+            ?_ctrl.LoadedOriginPackId??"testset-v2":packId;
+        var affectedPacks=new HashSet<string>(StringComparer.OrdinalIgnoreCase){targetPack};
+        foreach(var pool in _store.PoolConfigs.Values)
+            if(pool.EnabledPackIds.Contains(targetPack,StringComparer.OrdinalIgnoreCase))
+                affectedPacks.UnionWith(pool.EnabledPackIds);
+        string name=(!string.IsNullOrWhiteSpace(_ctrl.CurrentDef.NameChs)?_ctrl.CurrentDef.NameChs:_ctrl.CurrentDef.Name??"").Trim();
+        foreach(var existing in _store.Catalog.Packs.Values.Where(p=>affectedPacks.Contains(p.PackId)).SelectMany(p=>p.Cards))
+        {
+            if(overwriteExisting&&existing.CardId==(_ctrl.LoadedOriginCardId??_ctrl.CurrentDef.CardId))continue;
+            string old=(!string.IsNullOrWhiteSpace(existing.NameChs)?existing.NameChs:existing.NameEng??"").Trim();
+            if(name.Length!=0&&string.Equals(name,old,StringComparison.OrdinalIgnoreCase))
+            {FinishSave("同一牌池已有同名卡片，请先改成不同卡名再保存（未写入卡片或特效）。",false);return false;}
+        }
+        // Save/Save As assigns the true final pack/card identity. Capture
+        // selected FX before controller emits OnCardUpdated and reloads view.
+        if(!_ctrl.SaveCurrentCardToPackAny(packId,overwriteExisting,out string message))
+        {FinishSave(message,false);return false;}
+        if(!DiyFxProfiles.TrySave(_ctrl.LoadedOriginPackId,_ctrl.LoadedOriginCardId??0,draft,out string error))
+        {
+            _vfxDraft=draft;UpdateVfxSummary();
+            FinishSave(message+"；卡牌已保存，但"+error,false);
+            return false;
+        }
+        SyncVfxDraft(force:true);
+        FinishSave(message+"；特效已保存。",true);
+        return true;
+    }
+
+    private void FinishSave(string msg,bool success=true)
     {
         FillLoadPicker();
         _statusLabel.Text = msg;
-        _statusLabel.AddThemeColorOverride("font_color", SvWbTheme.StatusValid);
+        _statusLabel.AddThemeColorOverride("font_color", success?SvWbTheme.StatusValid:SvWbTheme.StatusDanger);
+    }
+
+    // The development-only route exercises the real chooser/preview and card
+    // save confirmation on an isolated writable copy of the installed data.
+    internal async void RunDiyVfxForShot(string mode)
+    {
+        async System.Threading.Tasks.Task Frames(int n)
+        {for(int i=0;i<n;i++)await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);}
+        try
+        {
+            int id=mode=="diy-vfx-spell"?10134310:mode=="diy-vfx-amulet"?10001210:10001120;
+            var def=_store.Catalog.TryGetCard(id);
+            if(def==null)throw new InvalidOperationException("fixture card missing");
+            _ctrl.LoadExistingCard(def);RefreshAll();await Frames(4);
+            _vfxBtn.EmitSignal(Button.SignalName.Pressed);
+            await Frames(4);
+            bool reset=mode=="diy-vfx-reset";
+            bool saveAs=mode=="diy-vfx-saveas";
+            var original=DiyFxProfiles.Get(def.PackId,id);
+            string attack=mode=="diy-vfx-follower"||saveAs?"beam_lightning":null;
+            // Optional shot-only selector exercises the same dropdown and
+            // persistence route for any future template without changing defaults.
+            const string attackArg="--diy-vfx-attack=";
+            string requestedAttack=Array.Find(OS.GetCmdlineUserArgs(),a=>a.StartsWith(attackArg,StringComparison.Ordinal));
+            if(requestedAttack!=null)
+            {
+                if(mode!="diy-vfx-follower")throw new InvalidOperationException("attack fixture requires diy-vfx-follower");
+                string template=requestedAttack.Substring(attackArg.Length);
+                if(!BattleFxProfiles.AttackTemplates.Contains(template))throw new InvalidOperationException("unknown attack fixture template");
+                attack=template;
+            }
+            string entry=mode=="diy-vfx-spell"?"full_sigil_forge":mode=="diy-vfx-amulet"?"local_crystal":reset?null:saveAs?"full_phoenix":"full_aurora";
+            _vfxDialog.RunFixtureForShot(attack,entry);
+            await Frames(24);
+            string arg=Array.Find(OS.GetCmdlineUserArgs(),a=>a.StartsWith("--shot="));
+            if(arg!=null)
+            {
+                string shot=arg.Substring(7);
+                string name=System.IO.Path.Combine(System.IO.Path.GetDirectoryName(shot)??"",
+                    System.IO.Path.GetFileNameWithoutExtension(shot)+"-preview.png");
+                GetViewport().GetTexture().GetImage().SavePng(name);
+            }
+            if(attack!=null)
+            {
+                _vfxDialog.PlayAttackFixtureForShot();await Frames(12);
+            }
+            _vfxDialog.AcceptFixtureForShot();await Frames(2);
+            if(saveAs)
+            {
+                OnSave();await Frames(2);
+                var dialog=GetChildren().OfType<AcceptDialog>().Last();
+                dialog.EmitSignal(AcceptDialog.SignalName.CustomAction,"save_new");
+                await Frames(2);
+                if(_ctrl.LoadedOriginCardId!=id||!Equals(original,DiyFxProfiles.Get(def.PackId,id)))
+                    throw new InvalidOperationException("duplicate-name Save As was not rejected");
+                string oldName=_ctrl.CurrentDef.Name;
+                if(!_ctrl.CompileFromScript(_ctrl.ScriptText.Replace(oldName,"Astra视觉验收专用卡")))
+                    throw new InvalidOperationException("fixture rename failed");
+                OnSave();await Frames(3);
+                dialog=GetChildren().OfType<AcceptDialog>().Last();
+                dialog.EmitSignal(AcceptDialog.SignalName.CustomAction,"save_new");
+                GD.Print("[diy-vfx-saveas] PASS duplicate name rejected before write and distinct-name save requested");
+            }
+            else _vfxSaveBtn.EmitSignal(Button.SignalName.Pressed);
+            await Frames(3);
+            DiyFxProfiles.ReloadForShot();
+            string savedPack=saveAs?_ctrl.LoadedOriginPackId:def.PackId;
+            int savedId=saveAs?_ctrl.LoadedOriginCardId??0:id;
+            if(saveAs&&(savedId<=950000||savedId==id||!Equals(original,DiyFxProfiles.Get(def.PackId,id))))
+                throw new InvalidOperationException("Save As copied to wrong ID or modified original");
+            var actual=DiyFxProfiles.Get(savedPack,savedId);
+            if(actual.Attack?.Template!=attack||actual.Entry?.Template!=entry||
+                (attack!=null&&(actual.Attack?.Primary.ToHtml(false)!="2cd8fc"||Mathf.Abs(actual.Attack.Value.Strength-1.21f)>.001f))||
+                (entry!=null&&(actual.Entry?.Secondary.ToHtml(false)!="ffc476"||Mathf.Abs(actual.Entry.Value.Strength-1.19f)>.001f)))
+                throw new InvalidOperationException("persisted draft/color/strength mismatch");
+            GD.Print($"[diy-vfx-workshop] PASS mode={mode} pack={savedPack} id={savedId} attack={attack??"auto"} entry={entry??"auto"}");
+        }
+        catch(Exception ex){GD.PushError("[diy-vfx-workshop] FAIL "+ex.Message);GetTree().Quit(3);}
     }
 
     public DiyWorkshopController Controller => _ctrl;

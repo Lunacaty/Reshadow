@@ -19,4 +19,8 @@
              Exclude="../tools/decksearch/Program.cs;../tools/decksearch/Dashboard.cs;../tools/decksearch/bin/**;../tools/decksearch/obj/**"
              Link="DeckSearch/%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>
+  <!-- 随程序集发布，独立客户端和开发环境使用相同的场景原画（主战立绘改为外置热加载，不再内嵌）。 -->
+  <ItemGroup>
+    <EmbeddedResource Include="src/Ui/Artwork/*.png" LogicalName="Reshadow.Art.%(Filename)%(Extension)" />
+  </ItemGroup>
 </Project>
