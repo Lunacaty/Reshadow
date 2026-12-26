@@ -111,3 +111,9 @@ build/
 *.pyc
 leaders/**/*.import
 src/Ui/Artwork/**/*.mp4
+
+# External third-party card pools & Spine index tables (hot-loaded locally, not shipped in core repo)
+data/一代/
+data/二代/
+leaders/spine/
+leaders/spine_gen1/
