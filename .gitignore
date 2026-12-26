@@ -105,3 +105,9 @@ build/
 # Local preview / deck backup snapshots
 .bak_decks/
 .leader-preview-*/
+
+# Python caches, redundant source MP4s (runtime uses .ogv), and stray .import
+**/__pycache__/
+*.pyc
+leaders/**/*.import
+src/Ui/Artwork/**/*.mp4
