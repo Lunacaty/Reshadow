@@ -87,7 +87,11 @@ namespace Spine {
 		}
 
 		public void Update (Physics physics) {
-			if (mix == 0) return;
+			if (mix == 0) {
+				if (this.target.skeleton.data.Legacy38RawBoneUpdates && this.bones.Count == 2)
+					this.bones.Items[1].UpdateWorldTransform();
+				return;
+			}
 			Bone target = this.target;
 			Bone[] bones = this.bones.Items;
 			switch (this.bones.Count) {
@@ -236,7 +240,8 @@ namespace Spine {
 			float softness, float alpha) {
 			if (parent == null) throw new ArgumentNullException("parent", "parent cannot be null.");
 			if (child == null) throw new ArgumentNullException("child", "child cannot be null.");
-			if (parent.inherit != Inherit.Normal || child.inherit != Inherit.Normal) return;
+			bool legacy = parent.skeleton.data.Legacy38RawBoneUpdates;
+			if (!legacy && (parent.inherit != Inherit.Normal || child.inherit != Inherit.Normal)) return;
 			float px = parent.ax, py = parent.ay, psx = parent.ascaleX, psy = parent.ascaleY, sx = psx, sy = psy, csx = child.ascaleX;
 			int os1, os2, s2;
 			if (psx < 0) {
@@ -258,7 +263,8 @@ namespace Spine {
 				os2 = 0;
 			float cx = child.ax, cy, cwx, cwy, a = parent.a, b = parent.b, c = parent.c, d = parent.d;
 			bool u = Math.Abs(psx - psy) <= 0.0001f;
-			if (!u || stretch) {
+			// 3.8 keeps the child's Y offset when a uniform parent stretches.
+			if (!u || (stretch && !legacy)) {
 				cy = 0;
 				cwx = a * cx + parent.worldX;
 				cwy = c * cx + parent.worldY;
@@ -308,7 +314,7 @@ namespace Spine {
 					if (stretch) {
 						a = ((float)Math.Sqrt(dd) / (l1 + l2) - 1) * alpha + 1;
 						sx *= a;
-						if (uniform) sy *= a;
+						if (uniform && !legacy) sy *= a;
 					}
 				} else
 					a2 = (float)Math.Acos(cos) * bendDir;

@@ -301,7 +301,9 @@ namespace Spine {
 				SortReset(parent.children);
 			} else {
 				Bone child = constrained.Items[constrained.Count - 1];
-				SortBone(child);
+				// In 3.8 the constraint itself updates the child. An extra
+				// raw update here discards a preceding local constraint.
+				if (!data.Legacy38RawBoneUpdates) SortBone(child);
 
 				updateCache.Add(constraint);
 
@@ -323,7 +325,7 @@ namespace Spine {
 				for (int i = 0; i < boneCount; i++) {
 					Bone child = constrained[i];
 					SortBone(child.parent);
-					SortBone(child);
+					if (!data.Legacy38RawBoneUpdates) SortBone(child);
 				}
 			} else {
 				for (int i = 0; i < boneCount; i++)

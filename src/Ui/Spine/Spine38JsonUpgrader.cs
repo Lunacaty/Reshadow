@@ -27,7 +27,7 @@ public static class Spine38JsonUpgrader
         return ver.StartsWith("3.", StringComparison.Ordinal);
     }
 
-    public static string UpgradeTo42(string jsonText)
+    public static string UpgradeTo42(string jsonText, bool keepNormalizedBoneCurves = false)
     {
         // 使用 JsonDocument 手动构树而非 JsonNode.Parse，以兼容极少数 3.8 导出 JSON 中的重复键（如 class_1003）
         JsonObject root;
@@ -86,13 +86,33 @@ public static class Spine38JsonUpgrader
             }
         }
 
+        // 3.8 linked meshes can own their deform timeline independently of
+        // the parent. SkeletonJson 4.2 calls this flag "timelines".
+        if (root["skins"] is JsonArray skins)
+        {
+            foreach (var skin in skins)
+            {
+                if (skin?["attachments"] is not JsonObject slots) continue;
+                foreach (var slot in slots)
+                {
+                    if (slot.Value is not JsonObject attachments) continue;
+                    foreach (var item in attachments)
+                    {
+                        if (item.Value is JsonObject mesh && mesh["parent"] != null
+                            && mesh.Remove("deform", out var inherit) && inherit != null)
+                            mesh["timelines"] = inherit;
+                    }
+                }
+            }
+        }
+
         // 5) animations
         if (root["animations"] is JsonObject anims)
         {
             foreach (var kv in anims)
             {
                 if (kv.Value is JsonObject anim)
-                    UpgradeAnimation(anim);
+                    UpgradeAnimation(anim, keepNormalizedBoneCurves);
             }
         }
 
@@ -105,7 +125,7 @@ public static class Spine38JsonUpgrader
             obj[newName] = val;
     }
 
-    private static void UpgradeAnimation(JsonObject anim)
+    private static void UpgradeAnimation(JsonObject anim, bool keepNormalizedBoneCurves)
     {
         // 5a) slots: color -> rgba, twoColor -> rgba2
         if (anim["slots"] is JsonObject slots)
@@ -145,8 +165,11 @@ public static class Spine38JsonUpgrader
                     // Unwrap the identical sequence of poses before converting curves.
                     // A full 360-degree offset is pose-equivalent at a key.
                     UnwrapRotateKeys(rotArr);
-                    UpgradeScalarTimeline(rotArr, "value", 0f);
+                    if (!keepNormalizedBoneCurves) UpgradeScalarTimeline(rotArr, "value", 0f);
                 }
+                // The in-process reader understands normalized 3.8 bone
+                // handles. Standalone 4.2 JSON still needs absolute handles.
+                if (keepNormalizedBoneCurves) continue;
                 if (boneTl["translate"] is JsonArray trArr)
                     UpgradeVec2Timeline(trArr, "x", "y", 0f, 0f);
                 if (boneTl["scale"] is JsonArray scArr)

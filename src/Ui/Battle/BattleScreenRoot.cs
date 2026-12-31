@@ -382,8 +382,10 @@ public partial class BattleScreenRoot : Control
     {
         if (!_ctrl.IsDirectorMode || _allyLeader?.Leader?.PlayerId == _ctrl.MyPlayerId) return;
         _actionPanel?.HidePanel();
-        _allyLeader?.Setup(_ctrl, _ctrl.MyPlayerId, false);
-        _foeLeader?.Setup(_ctrl, 1 - _ctrl.MyPlayerId, true);
+        _leaderEvolveOverlay?.StopAndCleanup();
+        int me = _ctrl.MyPlayerId;
+        _allyLeader?.Setup(_ctrl, me, false, _leaderEvolveOverlay?.HasManuallyEvolved(me) == true);
+        _foeLeader?.Setup(_ctrl, 1 - me, true, _leaderEvolveOverlay?.HasManuallyEvolved(1 - me) == true);
     }
 
     private void SyncDirectorBar(string customHint = null)
@@ -1346,7 +1348,9 @@ public partial class BattleScreenRoot : Control
         }
 
         // 手牌高亮：融合模式下高亮可选材料，选牌模式下高亮目标候选（178 号文档 3.1）
-        var hand = _ctrl.Hand(_ctrl.MyPlayerId);
+        var hand = _ctrl.Hand(_ctrl.MyPlayerId)
+            .Where(c => !_pendingDrawIds.Contains(c.EntityId))
+            .ToList();
         if (_ctrl.IsInFuseMode)
         {
             for (int i = 0; i < _handWidgets.Count && i < hand.Count; i++)
@@ -1779,6 +1783,8 @@ public partial class BattleScreenRoot : Control
         }
         }
 
+        // 不再使用冗余的抽牌飞牌遮罩：手牌区自带新卡滑入动画。
+
         // 敌方（或回放观战时的双方 AI）从手牌打出随从/护符时，内核先发 OnEnterField 再发 OnPlay；
         // 视觉上必须先悬浮展示打出的牌（OnPlay），再让棋子入场现身（OnEnterField），
         List<VmEvent> visualBatch;
@@ -1817,6 +1823,17 @@ public partial class BattleScreenRoot : Control
 
         _cinematicEntryBatch.Clear();
         _cinematicResultBatch.Clear();
+        _deferredKnockbackLeaderDamage.Clear();
+        // 预先统计本批次是否存在超进化撞飞 OnDestroy，供主战者 1 点溢出伤害延后到“撞击主战者那一帧”再播
+        var knockbackDestroyOwners = new HashSet<int>();
+        foreach (var e0 in visualBatch)
+        {
+            if (e0.Kind == CoreEvent.OnDestroy && e0.KnockedBackBySuperEvolve)
+            {
+                int kPid = e0.Subject?.Snapshot?.PlayerId ?? e0.PlayerId;
+                if (kPid is 0 or 1) knockbackDestroyOwners.Add(kPid);
+            }
+        }
         using(BattleFrameTrace.MeasureManaged("events.enqueue"))
         for (int i = 0; i < visualBatch.Count; i++)
         {
@@ -1826,17 +1843,50 @@ public partial class BattleScreenRoot : Control
             if(IsCombatFence(ev,"combat_clash"))
             {
                 int end=FindDirectCombatExchangeEnd(visualBatch,i);
-                EnqueueCombatCasts(ev,end>=0?visualBatch[end].SecondaryAmount:0);
+                List<VmEvent> direct = null;
                 if(end>=0)
                 {
-                    var direct=visualBatch.GetRange(i+1,end-i-1);
-                    if(direct.All(IsDirectCombatResult))
+                    var cand=visualBatch.GetRange(i+1,end-i-1);
+                    if(cand.All(IsDirectCombatResult))
                     {
+                        direct=cand;
                         EnqueueCrestPulses(direct);
-                        EnqueueCombatResults(direct);
                         i=end;
                     }
                 }
+                // 随从互殴时，将直接战斗结算按「攻方命中守方」与「守方反击攻方」拆为两拍，
+                // 紧贴各自攻击特效命中结束的瞬间分别播放受击与扣血数字！
+                EnqueueCombatCasts(ev, end>=0 ? visualBatch[end].SecondaryAmount : 0, direct);
+                continue;
+            }
+
+            // 超进化撞飞敌方随从引发的主战者 1 点穿透伤害（内核早于 OnDestroy 发出）：
+            // 先暂扣主战者血量显示，严格等到被撞飞棋子撞到主战者中心的那一帧再同步触发扣血与伤害数字！
+            if (ev.Kind == CoreEvent.OnDamaged
+                && ev.KnockedBackBySuperEvolve
+                && ev.Subject?.Snapshot?.Zone == ZoneRef.Leader)
+            {
+                int kPid = ev.Subject?.Snapshot?.PlayerId ?? ev.PlayerId;
+                if (knockbackDestroyOwners.Contains(kPid))
+                {
+                    long lid = ev.Subject?.EntityId ?? -1;
+                    if (lid >= 0 && ev.Amount > 0)
+                        _pendingLifeDelta[lid] = _pendingLifeDelta.GetValueOrDefault(lid) + ev.Amount;
+                    if (!_deferredKnockbackLeaderDamage.TryGetValue(kPid, out var dq))
+                        _deferredKnockbackLeaderDamage[kPid] = dq = new Queue<VmEvent>();
+                    dq.Enqueue(ev);
+                    continue;
+                }
+            }
+
+            // 合并同一效果/同一来源引起的连续能力自动进化（含自动超进化），全员同拍并行起浮、3D 甩翻回弹并同时下砸；
+            // 手动进化 / 手动超进化不参与合并，仍走原有单次主战者+随从联动演出。
+            if (TryMatchAutoEvolveWave(visualBatch, i, out var autoEvoEvents, out bool autoEvoSuper, out int autoEvoEnd))
+            {
+                var rawWave = visualBatch.GetRange(i, autoEvoEnd - i);
+                EnqueueCrestPulses(rawWave);
+                EnqueueAutoEvolveWave(rawWave, autoEvoEvents, autoEvoSuper);
+                i = autoEvoEnd - 1;
                 continue;
             }
 
@@ -1963,6 +2013,33 @@ public partial class BattleScreenRoot : Control
             EnqueueCrestPulses(new[] { ev });
             EnqueueEvent(ev);
         }
+
+        // 兜底：若存在未被 OnDestroy 消费的暂扣超进化撞飞主战伤害，安全按序补播并销账，绝不残留 _pendingLifeDelta
+        foreach (var kv in _deferredKnockbackLeaderDamage)
+        {
+            int kPid = kv.Key;
+            while (kv.Value.Count > 0)
+            {
+                var rem = kv.Value.Dequeue();
+                int dmg = rem.Amount;
+                long lid = rem.Subject?.EntityId ?? -1;
+                _seq.Enqueue(new Seq().Do(() =>
+                {
+                    var leader = LeaderCenterOf(kPid);
+                    ShakeDamageAmount(dmg);
+                    PlayDamageEvent(rem, leader);
+                    if (dmg > 0) SpawnDamageFloat(leader, dmg, false);
+                    if (lid >= 0 && dmg > 0)
+                    {
+                        int left = _pendingLifeDelta.GetValueOrDefault(lid) - dmg;
+                        if (left > 0) _pendingLifeDelta[lid] = left;
+                        else _pendingLifeDelta.Remove(lid);
+                        ApplyMotionsToWidgets();
+                    }
+                }).Wait(0.28f));
+            }
+        }
+        _deferredKnockbackLeaderDamage.Clear();
 
         _lastEventIdx = log.Count;
     }
@@ -2285,6 +2362,244 @@ public partial class BattleScreenRoot : Control
             .Wait(0.22f));
     }
 
+    private static bool TryReadAutoEvolveStep(List<VmEvent> visualBatch, int index, out VmEvent evolveEv, out bool isSuper, out int nextIndex)
+    {
+        evolveEv = null;
+        isSuper = false;
+        nextIndex = index;
+        if (index >= visualBatch.Count) return false;
+
+        var cur = visualBatch[index];
+        if (cur.IsManualEvolve) return false;
+
+        if (cur.Kind == CoreEvent.OnEvolve)
+        {
+            if (index + 1 < visualBatch.Count
+                && visualBatch[index + 1].Kind == CoreEvent.OnSuperEvolve
+                && !visualBatch[index + 1].IsManualEvolve
+                && visualBatch[index + 1].Subject?.EntityId == cur.Subject?.EntityId)
+            {
+                evolveEv = visualBatch[index + 1];
+                isSuper = true;
+                nextIndex = index + 2;
+                return true;
+            }
+            evolveEv = cur;
+            isSuper = false;
+            nextIndex = index + 1;
+            return true;
+        }
+
+        if (cur.Kind == CoreEvent.OnSuperEvolve)
+        {
+            evolveEv = cur;
+            isSuper = true;
+            nextIndex = index + 1;
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 检测从 start 开始是否存在由同一效果/同一来源连续触发的多个不同随从的能力自动进化（或自动超进化）序列。
+    /// 手动进化绝不匹配；遇到不同类型事件、不同能力激活或同一随从重复进化时立即停止，确保后续触发因果顺序不变。
+    /// </summary>
+    private static bool TryMatchAutoEvolveWave(
+        List<VmEvent> visualBatch,
+        int start,
+        out List<VmEvent> evolveEvents,
+        out bool waveIsSuper,
+        out int end)
+    {
+        evolveEvents = null;
+        waveIsSuper = false;
+        end = start;
+        if (start >= visualBatch.Count) return false;
+
+        int j = start;
+        object firstAb = null;
+        long firstAbSrc = -1;
+
+        var first = visualBatch[start];
+        if (first.Kind == CoreEvent.OnAbilityActivated)
+        {
+            if (!TryReadAutoEvolveStep(visualBatch, start + 1, out _, out _, out _))
+                return false;
+            firstAb = first.ActivatedAbility;
+            firstAbSrc = first.Subject?.EntityId ?? -1;
+            j = start + 1;
+        }
+        else if (!TryReadAutoEvolveStep(visualBatch, start, out _, out _, out _))
+        {
+            return false;
+        }
+
+        if (!TryReadAutoEvolveStep(visualBatch, j, out var firstEvo, out bool expectedSuper, out int nextIdx))
+            return false;
+
+        long firstObjSrc = firstEvo.Object?.EntityId ?? -1;
+        long firstSid = firstEvo.Subject?.EntityId ?? -1;
+        if (firstSid < 0) return false;
+
+        var list = new List<VmEvent> { firstEvo };
+        var seenIds = new HashSet<long> { firstSid };
+        j = nextIdx;
+
+        while (j < visualBatch.Count)
+        {
+            if (TryReadAutoEvolveStep(visualBatch, j, out var stepEvo, out bool stepSuper, out int stepNext))
+            {
+                long stepSid = stepEvo.Subject?.EntityId ?? -1;
+                long stepObjSrc = stepEvo.Object?.EntityId ?? -1;
+                if (stepSuper == expectedSuper
+                    && stepObjSrc == firstObjSrc
+                    && stepSid >= 0
+                    && seenIds.Add(stepSid))
+                {
+                    list.Add(stepEvo);
+                    j = stepNext;
+                    continue;
+                }
+                break;
+            }
+
+            var cur = visualBatch[j];
+            if (cur.Kind == CoreEvent.OnAbilityActivated
+                && firstAb != null
+                && ReferenceEquals(cur.ActivatedAbility, firstAb)
+                && (cur.Subject?.EntityId ?? -1) == firstAbSrc
+                && TryReadAutoEvolveStep(visualBatch, j + 1, out var bridgedEvo, out bool bridgedSuper, out int bridgedNext))
+            {
+                long bSid = bridgedEvo.Subject?.EntityId ?? -1;
+                long bObjSrc = bridgedEvo.Object?.EntityId ?? -1;
+                if (bridgedSuper == expectedSuper
+                    && bObjSrc == firstObjSrc
+                    && bSid >= 0
+                    && seenIds.Add(bSid))
+                {
+                    list.Add(bridgedEvo);
+                    j = bridgedNext;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        if (list.Count < 2) return false;
+        evolveEvents = list;
+        waveIsSuper = expectedSuper;
+        end = j;
+        return true;
+    }
+
+    /// <summary>
+    /// 将同一效果引起的多个随从能力自动进化/自动超进化合并为同一拍并行播放，
+    /// 队列仅等待这一整批并行动画播完一次，随后按原顺序继续执行进化触发的后续事件。
+    /// </summary>
+    private void EnqueueAutoEvolveWave(List<VmEvent> rawWave, List<VmEvent> evolveEvents, bool isSuper)
+    {
+        // 先将本批全部目标挂入「未播进化」账本，保持进化前立绘与身材，直到统一翻面中点同帧变身
+        foreach (var ev in evolveEvents)
+        {
+            long sid = ev.Subject?.EntityId ?? -1;
+            if (sid >= 0) _pendingEvolveVisual.Add(sid);
+        }
+
+        VmEvent firstAbEv = rawWave.FirstOrDefault(e => e.Kind == CoreEvent.OnAbilityActivated);
+        var trackIds = new List<long>(evolveEvents.Count);
+
+        _seq.Enqueue(new Seq()
+            .MarkBlocking(false)
+            .Do(() =>
+            {
+                if (firstAbEv != null)
+                {
+                    var cardDef = firstAbEv.Subject?.Snapshot?.Def
+                               ?? _ctrl.State.CardDefOf(firstAbEv.Subject?.Snapshot?.CardId ?? 0);
+                    int abPid = firstAbEv.PlayerId >= 0 ? firstAbEv.PlayerId : (firstAbEv.Subject?.Snapshot?.PlayerId ?? 1);
+                    if (cardDef != null && firstAbEv.ActivatedAbility != null)
+                        _toastStack?.PushToast(cardDef, firstAbEv.ActivatedAbility, abPid);
+                    long abSid = firstAbEv.Subject?.EntityId ?? -1;
+                    if (abSid >= 0 && firstAbEv.Subject?.Snapshot?.Zone == ZoneRef.Board)
+                        _anims.PlayTriggerGlow(abSid);
+                }
+
+                float totalDur = isSuper ? 0.78f : 0.72f;
+                bool shakePlayed = false;
+
+                foreach (var ev in evolveEvents)
+                {
+                    long sid = ev.Subject?.EntityId ?? -1;
+                    if (sid >= 0) _evolvingElevatedIds.Add(sid);
+                }
+                ApplyMotionsToWidgets();
+
+                foreach (var ev in evolveEvents)
+                {
+                    var itemEv = ev;
+                    long itemSid = itemEv.Subject?.EntityId ?? -1;
+                    int itemOwnerPid = itemEv.Subject?.Snapshot?.PlayerId ?? (itemEv.PlayerId >= 0 ? itemEv.PlayerId : 1);
+
+                    if (itemSid >= 0)
+                    {
+                        trackIds.Add(itemSid);
+                        _anims.PlayEvolve(
+                            itemSid,
+                            super: isSuper,
+                            isManual: false,
+                            duration: totalDur,
+                            onFlipMidpoint: () =>
+                            {
+                                Vector2 c = CenterOf(itemEv.Subject, itemOwnerPid) + new Vector2(0f, isSuper ? -88f : -74f);
+                                _vfx.PlayEvolve(c, isSuper);
+                                SpawnBurst(
+                                    c,
+                                    isSuper ? 34 : 28,
+                                    isSuper ? 210f : 180f,
+                                    isSuper ? new Color("C084FC") : new Color("F59E0B"),
+                                    isSuper ? 0.75f : 0.70f,
+                                    isSuper ? -40f : -30f,
+                                    isSuper ? 3.6f : 3.4f);
+                                _pendingEvolveVisual.Remove(itemSid);
+                                ApplyMotionsToWidgets();
+                            },
+                            onSlamImpact: () =>
+                            {
+                                Vector2 basePos = CenterOf(itemEv.Subject, itemOwnerPid) + new Vector2(0f, BoardUnitWidget.UnitH * 0.36f);
+                                _vfx.PlayEvolveSlamImpact(basePos, isManual: false, isSuper: isSuper);
+                                if (!shakePlayed)
+                                {
+                                    shakePlayed = true;
+                                    _battleBackdrop?.PlayEvolveImpact(isSuper ? 4.5f : 3.8f, 0.11f);
+                                }
+                            },
+                            onFinished: () =>
+                            {
+                                _pendingEvolveVisual.Remove(itemSid);
+                                _evolvingElevatedIds.Remove(itemSid);
+                                ApplyMotionsToWidgets();
+                            },
+                            peakOffsetOverride: null);
+                    }
+                    else
+                    {
+                        Vector2 c = CenterOf(itemEv.Subject, itemOwnerPid);
+                        _vfx.PlayEvolve(c, isSuper);
+                        SpawnBurst(
+                            c,
+                            isSuper ? 32 : 26,
+                            isSuper ? 200f : 170f,
+                            isSuper ? new Color("C084FC") : new Color("F59E0B"),
+                            isSuper ? 0.70f : 0.65f,
+                            isSuper ? -40f : -30f,
+                            isSuper ? 3.5f : 3.2f);
+                    }
+                }
+            })
+            .WaitWhile(() => trackIds.Any(id => _anims.IsTrackRunning(id))));
+    }
+
     private void EnqueueBuffWave(List<VmEvent> wave)
     {
         // 先把整波次的身材/护盾增量统一记入视觉账本，播放瞬间全员同帧跳变
@@ -2449,8 +2764,11 @@ public partial class BattleScreenRoot : Control
     private Seq NewCombatPresentationSeq()
         => _shotLegacyCombatBlocking ? new Seq().MarkBlocking() : new Seq();
 
-    private void EnqueueCombatResults(List<VmEvent> direct)
+    private readonly Dictionary<int, Queue<VmEvent>> _deferredKnockbackLeaderDamage = new();
+
+    private void ReserveCombatResultDeltas(List<VmEvent> direct)
     {
+        if (direct == null) return;
         foreach(var ev in direct)
         {
             long id=ev.Subject?.EntityId??-1;
@@ -2459,43 +2777,51 @@ public partial class BattleScreenRoot : Control
             if(id>=0 && ev.Kind==CoreEvent.OnKeywordModified)
                 _pendingCombatBarrierBreak[id]=_pendingCombatBarrierBreak.GetValueOrDefault(id)+1;
         }
-        _seq.Enqueue(NewCombatPresentationSeq().Do(()=>
+    }
+
+    private void PlayCombatResultBeatNow(List<VmEvent> beat)
+    {
+        if (beat == null || beat.Count == 0) return;
+        if(_shotFxDiagnostics)GD.Print($"[combat-show] result-beat frame={Engine.GetProcessFrames()} events={beat.Count} damage={beat.Count(e=>e.Kind==CoreEvent.OnDamaged&&e.Amount>0)}");
+        ShakeDamageBeat(beat);
+        foreach(var ev in beat)
         {
-            if(_shotFxDiagnostics)GD.Print($"[combat-show] result-beat frame={Engine.GetProcessFrames()} events={direct.Count} damage={direct.Count(e=>e.Kind==CoreEvent.OnDamaged&&e.Amount>0)}");
-            ShakeDamageBeat(direct);
-            // Direct results remain in native order, but health deltas are
-            // displayed in one beat only after both full attack effects.
-            foreach(var ev in direct)
+            long id=ev.Subject?.EntityId??-1;
+            int owner=ev.Subject?.Snapshot?.PlayerId??(ev.PlayerId>=0?ev.PlayerId:1);
+            Vector2 c=CenterOf(ev.Subject,owner);
+            if(_shotFxDiagnostics)GD.Print($"[combat-show] result frame={Engine.GetProcessFrames()} kind={ev.Kind} id={id} amount={ev.Amount}");
+            if(ev.Kind==CoreEvent.OnDamaged && ev.Amount>0)
             {
-                long id=ev.Subject?.EntityId??-1;
-                int owner=ev.Subject?.Snapshot?.PlayerId??(ev.PlayerId>=0?ev.PlayerId:1);
-                Vector2 c=CenterOf(ev.Subject,owner);
-                if(_shotFxDiagnostics)GD.Print($"[combat-show] result frame={Engine.GetProcessFrames()} kind={ev.Kind} id={id} amount={ev.Amount}");
-                if(ev.Kind==CoreEvent.OnDamaged && ev.Amount>0)
-                {
-                    PlayDamageEvent(ev,c);
-                    SpawnDamageFloat(c,ev.Amount,false);
-                    AdjustPendingCombatLife(id,-ev.Amount);
-                }
-                else if(ev.Kind==CoreEvent.OnHealed && ev.Amount>0)
-                {
-                    _vfx.PlayHeal(c,ev.Amount);
-                    SpawnDamageFloat(c,ev.Amount,true);
-                    AdjustPendingCombatLife(id,ev.Amount);
-                }
-                else if(ev.Kind==CoreEvent.OnKeywordModified)
-                {
-                    if(id>=0)
-                    {
-                        int pending=_pendingCombatBarrierBreak.GetValueOrDefault(id)-1;
-                        if(pending<=0)_pendingCombatBarrierBreak.Remove(id);else _pendingCombatBarrierBreak[id]=pending;
-                    }
-                    _vfx.PlayBarrierBreak(c);
-                    SpawnBurst(c,14,115f,new Color("38BDF8"),.45f,-15f,2.8f);
-                }
+                PlayDamageEvent(ev,c);
+                SpawnDamageFloat(c,ev.Amount,false);
+                if(id>=0 && !_hoveringAttackers.ContainsKey(id)) _anims.PlayHitShake(id);
+                AdjustPendingCombatLife(id,-ev.Amount);
             }
-            ApplyMotionsToWidgets();
-        }).Wait(direct.Count>0 ? .42f : 0f));
+            else if(ev.Kind==CoreEvent.OnHealed && ev.Amount>0)
+            {
+                _vfx.PlayHeal(c,ev.Amount);
+                SpawnDamageFloat(c,ev.Amount,true);
+                AdjustPendingCombatLife(id,ev.Amount);
+            }
+            else if(ev.Kind==CoreEvent.OnKeywordModified)
+            {
+                if(id>=0)
+                {
+                    int pending=_pendingCombatBarrierBreak.GetValueOrDefault(id)-1;
+                    if(pending<=0)_pendingCombatBarrierBreak.Remove(id);else _pendingCombatBarrierBreak[id]=pending;
+                }
+                _vfx.PlayBarrierBreak(c);
+                SpawnBurst(c,14,115f,new Color("38BDF8"),.45f,-15f,2.8f);
+            }
+        }
+        ApplyMotionsToWidgets();
+    }
+
+    private void EnqueueCombatResults(List<VmEvent> direct)
+    {
+        ReserveCombatResultDeltas(direct);
+        _seq.Enqueue(NewCombatPresentationSeq().Do(() => PlayCombatResultBeatNow(direct))
+            .Wait(direct.Count>0 ? .42f : 0f));
     }
 
     private void EnqueueDamageWave(List<VmEvent> wave)
@@ -2633,8 +2959,9 @@ public partial class BattleScreenRoot : Control
         return result;
     }
 
-    private void RevealEntries(IReadOnlyList<VisualEntry> entries)
+    private bool ReflowExistingForEntries(IReadOnlyList<VisualEntry> entries)
     {
+        bool anyShifted = false;
         foreach (var e in entries) _pendingEnterIds.Remove(e.Subject.EntityId);
         foreach (var side in entries.GroupBy(e => e.PlayerId))
         {
@@ -2647,11 +2974,25 @@ public partial class BattleScreenRoot : Control
             foreach (var (id, target) in ComputeVisualSlotTargets(pid))
             {
                 if (!_unitTops.TryGetValue(id, out var top)) continue;
-                if (arriving.Contains(id)) _anims.PinAtOldSlot(id, target, top);
-                else offsets[id] = target - top;
+                if (arriving.Contains(id))
+                {
+                    _anims.PinAtOldSlot(id, target, top);
+                }
+                else
+                {
+                    Vector2 delta = target - top;
+                    if (delta.LengthSquared() > 4f) anyShifted = true;
+                    offsets[id] = delta;
+                }
             }
             _anims.PlayLayoutReflowTo(offsets);
         }
+        return anyShifted;
+    }
+
+    private void RevealEntries(IReadOnlyList<VisualEntry> entries)
+    {
+        ReflowExistingForEntries(entries);
         foreach (var entry in entries)
             _anims.PlayEnter(entry.Subject.EntityId, BoardUnitWidget.UnitH);
         if (_shotFxDiagnostics) GD.Print($"[vfx-shot] reveal group={entries.Count}");
@@ -2661,27 +3002,35 @@ public partial class BattleScreenRoot : Control
     {
         float duration = entries.Max(e => e.Profile.Duration);
         Dictionary<long, Vector2> centers = null;
-        bool revealed = false;
+        bool existingShifted = false;
         var visuals = new (EntryFxProfile profile, Vector2 center, float progress)[entries.Length];
-        _seq.Enqueue(new Seq().Then(new Anim(duration, Ease.Linear, t =>
-        {
-            if (centers == null)
+        // 先让既有随从让道移位，再在新随从真正出场落位的那一刻同步播放出场特效与新棋子入场动画！
+        _seq.Enqueue(new Seq()
+            .Do(() =>
             {
                 centers = PredictEntryCenters(entries);
-                if (_shotFxDiagnostics) GD.Print($"[vfx-shot] local batch={entries.Length} duration={duration:F2} ids={string.Join(",", entries.Select(e => e.Profile.Template))}");
-            }
-            if (!revealed && t >= .45f) { revealed = true; RevealEntries(entries); }
-            for (int i = 0; i < entries.Length; i++)
+                existingShifted = ReflowExistingForEntries(entries);
+                if (_shotFxDiagnostics) GD.Print($"[vfx-shot] local batch={entries.Length} duration={duration:F2} shifted={existingShifted} ids={string.Join(",", entries.Select(e => e.Profile.Template))}");
+            })
+            .ThenIf(() => existingShifted, new Anim(0.16f, Ease.Linear, _ => { }))
+            .Do(() =>
             {
-                var e = entries[i];
-                visuals[i] = (e.Profile, centers[e.Subject.EntityId], t);
-            }
-            _vfx?.DisplayLocalEntries(visuals);
-        }, () =>
-        {
-            if (!revealed) RevealEntries(entries);
-            _vfx?.DisplayLocalEntries(null);
-        })));
+                foreach (var entry in entries)
+                    _anims.PlayEnter(entry.Subject.EntityId, BoardUnitWidget.UnitH);
+                if (_shotFxDiagnostics) GD.Print($"[vfx-shot] reveal group={entries.Length}");
+            })
+            .Then(new Anim(duration, Ease.Linear, t =>
+            {
+                for (int i = 0; i < entries.Length; i++)
+                {
+                    var e = entries[i];
+                    visuals[i] = (e.Profile, centers[e.Subject.EntityId], t);
+                }
+                _vfx?.DisplayLocalEntries(visuals);
+            }, () =>
+            {
+                _vfx?.DisplayLocalEntries(null);
+            })));
     }
 
     private void QueueFullscreenEntry(VisualEntry entry)
@@ -2855,12 +3204,33 @@ public partial class BattleScreenRoot : Control
                     return new Vector2(0f, -20f);
                 }));
                 if (knock)
+                {
+                    // 取出此前暂扣的敌方主战者 1 点超进化穿透伤害，严格等到棋子撞上主战者中心的这一帧才同步结算！
+                    VmEvent deferredLeaderDmg = null;
+                    if (_deferredKnockbackLeaderDamage.TryGetValue(ownerPid, out var dq) && dq.Count > 0)
+                        deferredLeaderDmg = dq.Dequeue();
                     leave.Do(() =>
                     {
                         var leader = LeaderCenterOf(ownerPid);
                         _vfx.PlayDestroy(leader);
                         SpawnBurst(leader, 24, 165f, new Color("C084FC"), 0.65f);
-                    }).Wait(0.12f);
+                        if (deferredLeaderDmg != null)
+                        {
+                            int dmg = deferredLeaderDmg.Amount;
+                            long lid = deferredLeaderDmg.Subject?.EntityId ?? -1;
+                            ShakeDamageAmount(dmg);
+                            PlayDamageEvent(deferredLeaderDmg, leader);
+                            if (dmg > 0) SpawnDamageFloat(leader, dmg, false);
+                            if (lid >= 0 && dmg > 0)
+                            {
+                                int left = _pendingLifeDelta.GetValueOrDefault(lid) - dmg;
+                                if (left > 0) _pendingLifeDelta[lid] = left;
+                                else _pendingLifeDelta.Remove(lid);
+                                ApplyMotionsToWidgets();
+                            }
+                        }
+                    }).Wait(0.24f);
+                }
                 _seq.Enqueue(leave.Do(() => FinishDeparture(sid, ownerPid)).Wait(0.22f));
                 break;
             }
@@ -3125,11 +3495,16 @@ public partial class BattleScreenRoot : Control
                 if (!_visualRows[ownerPid].Contains(sid))
                     _anims.PrepareEnter(sid, BoardUnitWidget.UnitH);
 
+                bool shifted = false;
                 _seq.Enqueue(new Seq()
                     .Do(() =>
                     {
                         _pendingEnterIds.Remove(sid);
-                        TriggerBoardReflow(ownerPid, sid);
+                        shifted = TriggerBoardReflow(ownerPid, sid);
+                    })
+                    .ThenIf(() => shifted, new Anim(0.16f, Ease.Linear, _ => { }))
+                    .Do(() =>
+                    {
                         Vector2 c = CenterOf(ev.Subject, ownerPid);
                         _vfx.PlayEnterField(c);
                         SpawnBurst(c + new Vector2(0f, BoardUnitWidget.UnitH * 0.4f),
@@ -3160,24 +3535,9 @@ public partial class BattleScreenRoot : Control
 
             case CoreEvent.OnDraw:
             {
-                // 只有我方抽牌才播「飞进手牌区」的动画。
-                // 先将刚抽到的牌记入 _pendingDrawIds 暂不显现在手牌中，待飞入动画落地后再销账并 RebuildHand，
-                // 彻底根除「牌先瞬移到手上再播抽牌动画」的视觉穿帮。
+                // 取消冗余的卡背飞入动画（手牌区自身已有卡片加入动画，避免重复播放）
                 bool isMine = ev.PlayerId < 0 || ev.PlayerId == _ctrl.MyPlayerId;
-
-                if (isMine)
-                {
-                    long drawnSid = sid;
-                    if (drawnSid >= 0) _pendingDrawIds.Add(drawnSid);
-                    _seq.Enqueue(new Seq()
-                        .Then(CreateDrawFlyIn())
-                        .Do(() =>
-                        {
-                            if (drawnSid >= 0) _pendingDrawIds.Remove(drawnSid);
-                            RebuildHand();
-                        }));
-                }
-                else
+                if (!isMine)
                 {
                     // 敌方抽牌：只在屏幕右上（敌方牌库计数）给一个轻微提示
                     _seq.Enqueue(new Seq()
@@ -3240,8 +3600,9 @@ public partial class BattleScreenRoot : Control
                 if (sid >= 0) _pendingEvolveVisual.Add(sid);
                 bool isManualEvo = ev.IsManualEvolve;
 
+                // 仅「手动进化」阻塞玩家输入；能力自动进化不锁输入，允许玩家正常预操作！
                 _seq.Enqueue(new Seq()
-                    .MarkBlocking(true)
+                    .MarkBlocking(isManualEvo)
                     .Do(() =>
                     {
                         // 仅「手动进化」播放主战者进化动画/视频；能力效果自动进化只播随从棋子自身进化动画
@@ -3249,26 +3610,38 @@ public partial class BattleScreenRoot : Control
                         float totalDur = leaderDur > 0.65f ? leaderDur : 0.72f;
                         if (sid >= 0)
                         {
+                            Vector2? peakOff = ComputeAllyManualEvolvePeakOffset(ev.Subject, ownerPid, isManualEvo);
                             _evolvingElevatedIds.Add(sid);
                             ApplyMotionsToWidgets();
                             _anims.PlayEvolve(
                                 sid,
                                 super: false,
+                                isManual: isManualEvo,
                                 duration: totalDur,
                                 onFlipMidpoint: () =>
                                 {
-                                    Vector2 c = CenterOf(ev.Subject, ownerPid);
+                                    Vector2 c = CenterOf(ev.Subject, ownerPid) + (peakOff ?? new Vector2(0f, isManualEvo ? -108f : -74f));
                                     _vfx.PlayEvolve(c, false);
                                     SpawnBurst(c, 28, 180f, new Color("F59E0B"), 0.70f, -30f, 3.4f);
                                     _pendingEvolveVisual.Remove(sid);
                                     ApplyMotionsToWidgets();
+                                },
+                                onSlamImpact: () =>
+                                {
+                                    Vector2 basePos = CenterOf(ev.Subject, ownerPid) + new Vector2(0f, BoardUnitWidget.UnitH * 0.36f);
+                                    _vfx.PlayEvolveSlamImpact(basePos, isManual: isManualEvo, isSuper: false);
+                                    if (isManualEvo)
+                                        _battleBackdrop?.PlayEvolveImpact(10.5f, 0.20f);
+                                    else
+                                        _battleBackdrop?.PlayEvolveImpact(3.5f, 0.10f);
                                 },
                                 onFinished: () =>
                                 {
                                     _pendingEvolveVisual.Remove(sid);
                                     _evolvingElevatedIds.Remove(sid);
                                     ApplyMotionsToWidgets();
-                                });
+                                },
+                                peakOffsetOverride: peakOff);
                         }
                         else
                         {
@@ -3287,8 +3660,9 @@ public partial class BattleScreenRoot : Control
                 if (sid >= 0) _pendingEvolveVisual.Add(sid);
                 bool isManualSuperEvo = ev.IsManualEvolve;
 
+                // 仅「手动超进化」阻塞玩家输入；能力自动超进化不锁输入，允许玩家正常预操作！
                 _seq.Enqueue(new Seq()
-                    .MarkBlocking(true)
+                    .MarkBlocking(isManualSuperEvo)
                     .Do(() =>
                     {
                         // 仅「手动超进化」播放主战者进化动画/视频；能力效果自动超进化只播随从棋子自身动画
@@ -3296,26 +3670,46 @@ public partial class BattleScreenRoot : Control
                         float totalDur = leaderDur > 0.65f ? leaderDur : 0.78f;
                         if (sid >= 0)
                         {
+                            Vector2? peakOff = ComputeAllyManualEvolvePeakOffset(ev.Subject, ownerPid, isManualSuperEvo);
                             _evolvingElevatedIds.Add(sid);
                             ApplyMotionsToWidgets();
                             _anims.PlayEvolve(
                                 sid,
                                 super: true,
+                                isManual: isManualSuperEvo,
                                 duration: totalDur,
                                 onFlipMidpoint: () =>
                                 {
-                                    Vector2 c = CenterOf(ev.Subject, ownerPid);
+                                    Vector2 c = CenterOf(ev.Subject, ownerPid) + (peakOff ?? new Vector2(0f, isManualSuperEvo ? -124f : -88f));
                                     _vfx.PlayEvolve(c, true);
                                     SpawnBurst(c, 34, 210f, new Color("C084FC"), 0.75f, -40f, 3.6f);
                                     _pendingEvolveVisual.Remove(sid);
                                     ApplyMotionsToWidgets();
+                                },
+                                onWindupStart: () =>
+                                {
+                                    if (isManualSuperEvo)
+                                    {
+                                        Vector2 airCenter = CenterOf(ev.Subject, ownerPid) + (peakOff ?? new Vector2(0f, -124f));
+                                        _vfx.PlaySuperEvolveCharge(airCenter, 0.30f);
+                                    }
+                                },
+                                onSlamImpact: () =>
+                                {
+                                    Vector2 basePos = CenterOf(ev.Subject, ownerPid) + new Vector2(0f, BoardUnitWidget.UnitH * 0.36f);
+                                    _vfx.PlayEvolveSlamImpact(basePos, isManual: isManualSuperEvo, isSuper: true);
+                                    if (isManualSuperEvo)
+                                        _battleBackdrop?.PlayEvolveImpact(15.5f, 0.25f);
+                                    else
+                                        _battleBackdrop?.PlayEvolveImpact(4.0f, 0.10f);
                                 },
                                 onFinished: () =>
                                 {
                                     _pendingEvolveVisual.Remove(sid);
                                     _evolvingElevatedIds.Remove(sid);
                                     ApplyMotionsToWidgets();
-                                });
+                                },
+                                peakOffsetOverride: peakOff);
                         }
                         else
                         {
@@ -3332,20 +3726,45 @@ public partial class BattleScreenRoot : Control
         }
     }
 
+    /// <summary>
+    /// 己方手动进化/超进化时，将进化中棋子平滑移至画面左上角安全区（约 22% 宽、31% 高），
+    /// 彻底避让中右侧主战者全屏演出且不被屏幕边缘或左上角按钮裁切；敌方进化与能力自动进化返回 null 保持原位。
+    /// </summary>
+    private Vector2? ComputeAllyManualEvolvePeakOffset(EntityRef? subject, int ownerPid, bool isManual)
+    {
+        if (!isManual || _ctrl == null || ownerPid != _ctrl.MyPlayerId || subject == null)
+            return null;
+        var vp = GetEffectiveViewportSize();
+        Vector2 targetCenter = new(vp.X * 0.24f, vp.Y * 0.38f);
+        Vector2 slotCenter = CenterOf(subject, ownerPid);
+        return targetCenter - slotCenter;
+    }
+
     /// <summary>供实机截图自检：手动触发一次主战者进化全屏演出并快进到中段关键帧。</summary>
     // Explicit DevShot-only native engine gate. Never fabricate an evolution event:
     // use the existing director fixture and normal controller entry point.
-    internal void NativeLeaderEvolveForShot(bool super)
+    internal void NativeLeaderEvolveForShot(bool super, bool observeEnemy = false, bool cleanBoard = false)
     {
         if (_ctrl == null || !_ctrl.IsDirectorMode || _ctrl.IsInMulligan) { GetTree().Quit(3);return; }
         int seat = _ctrl.State.ActivePlayer;
-        var e = _ctrl.Board(seat).FirstOrDefault(x=>super ? _ctrl.Runner.Turns.CanSuperEvolve(seat,x) : _ctrl.Runner.Turns.CanEvolve(seat,x));
+        var e = _ctrl.Board(seat).FirstOrDefault(x => !x.IsEvolved && (super
+            ? _ctrl.Runner.Turns.CanSuperEvolve(seat, x)
+            : _ctrl.Runner.Turns.CanEvolve(seat, x)));
         if(e==null || !_ctrl.TryEvolve(e,super) || !e.IsEvolved || (super && !e.IsSuperEvolved))
         {
             GD.PushError("[leader-native-proof] FAIL actual legal evolution");
             GetTree().Quit(3);return;
         }
         GD.Print($"[leader-native-proof] PASS seat={seat} id={e.EntityId} super={super}");
+        // The controller has already accepted the active player's action.
+        // Change the viewing seat before the queued animation starts.
+        if (observeEnemy) _ctrl.DirectorTogglePerspective();
+        if (cleanBoard)
+        {
+            if (_directorBar != null) _directorBar.Visible = false;
+            if (_godHandLayer != null) _godHandLayer.Visible = false;
+        }
+        GD.Print($"[leader-proof] active={seat} observer={_ctrl.MyPlayerId} clean={cleanBoard}");
         Rebuild();
     }
 
@@ -3360,6 +3779,50 @@ public partial class BattleScreenRoot : Control
         }
     }
 
+    public void PreviewEvolveFrameShowcaseForShot()
+    {
+        var list = _ctrl?.Board(0);
+        if (list == null || list.Count == 0) return;
+        var wardKw = _ctrl.Schema.Keyword("ward");
+        for (int i = 0; i < list.Count; i++)
+        {
+            var u = list[i];
+            if (i == 1) { u.IsEvolved = true; u.IsSuperEvolved = false; }
+            else if (i == 2) { u.IsEvolved = true; u.IsSuperEvolved = true; }
+            else if (i == 3) { u.IsEvolved = true; u.IsSuperEvolved = false; u.Keywords.Add(wardKw); }
+            else if (i == 4) { u.IsEvolved = true; u.IsSuperEvolved = true; u.Keywords.Add(wardKw); }
+        }
+        Rebuild();
+    }
+
+    public void PreviewEvolveSlamForShot(bool isSuper = false)
+    {
+        var list = _ctrl?.Board(0);
+        if (list == null || list.Count == 0) return;
+        var target = list[list.Count / 2];
+        long sid = target.EntityId;
+        _evolvingElevatedIds.Add(sid);
+        _anims.PlayEvolve(
+            sid,
+            super: isSuper,
+            isManual: true,
+            duration: 0.72f,
+            onSlamImpact: () =>
+            {
+                Vector2 center = _unitCenters.TryGetValue(sid, out var uc) ? uc : new Vector2(Size.X * 0.5f, Size.Y * 0.60f);
+                Vector2 basePos = center + new Vector2(0f, BoardUnitWidget.UnitH * 0.36f);
+                _vfx.PlayEvolveSlamImpact(basePos, isManual: true, isSuper: isSuper);
+                _battleBackdrop?.PlayEvolveImpact(isSuper ? 16.0f : 12.5f, isSuper ? 0.24f : 0.20f);
+            });
+        // 快进至砸地后 ~0.07s（棋子稳稳钉死原位 + 灰尘云团/冲击环/裂纹火星清晰展开）
+        for (int i = 0; i < 33; i++)
+        {
+            _anims.Step(0.02f);
+            _vfx._Process(0.02);
+        }
+        ApplyMotionsToWidgets();
+    }
+
     /// <summary>与随从进化动画同帧并发触发主战者全屏进化演出，返回演出总时长（秒）。</summary>
     private float TriggerLeaderEvolveCutIn(int playerId, bool isSuper, bool commitEvolution=true)
     {
@@ -3372,7 +3835,7 @@ public partial class BattleScreenRoot : Control
 
         bool isEnemy = playerId != _ctrl.MyPlayerId;
         var medallion = isEnemy ? _foeLeader : _allyLeader;
-        return _leaderEvolveOverlay.Play(charId, isSuper, isEnemy, medallion,commitEvolution);
+        return _leaderEvolveOverlay.Play(charId, isSuper, playerId, isEnemy, medallion, commitEvolution);
     }
 
     /// <summary>敌方手牌区中心（顶部约 (265,4) 起的一排牌背）。</summary>
@@ -3534,7 +3997,7 @@ public partial class BattleScreenRoot : Control
         => entity?.Snapshot?.Def ?? _lastBoardEntities.GetValueOrDefault(entity?.EntityId??-1)?.Def
             ?? _ctrl.State.CardDefOf(entity?.Snapshot?.CardId??0);
 
-    private void EnqueueCombatCasts(VmEvent clash,int actualCounter)
+    private void EnqueueCombatCasts(VmEvent clash,int actualCounter,List<VmEvent> directResults=null)
     {
         long id=clash.Subject?.EntityId??-1;
         if(id<0)return;
@@ -3542,6 +4005,32 @@ public partial class BattleScreenRoot : Control
         var outgoing=_shotAttackProfile??BattleFxProfiles.Attack(CombatFxDef(clash.Subject),_ctrl.State.Pool?.PoolId);
         bool counter=clash.Object?.EntityId>=0 && clash.Object?.Snapshot?.Zone!=ZoneRef.Leader
             && (clash.SecondaryAmount>0 || actualCounter>0);
+
+        List<VmEvent> defenderBeat = null;
+        List<VmEvent> attackerBeat = null;
+        if (directResults != null && directResults.Count > 0)
+        {
+            ReserveCombatResultDeltas(directResults);
+            if (counter)
+            {
+                defenderBeat = new List<VmEvent>();
+                attackerBeat = new List<VmEvent>();
+                foreach (var r in directResults)
+                {
+                    long rId = r.Subject?.EntityId ?? -1;
+                    // 归属守方反击造成的攻方受击/破盾放在反击命中后，其余（守方受击/破盾及吸血等）紧贴攻方命中后立刻播
+                    if (rId == id && r.Kind != CoreEvent.OnHealed)
+                        attackerBeat.Add(r);
+                    else
+                        defenderBeat.Add(r);
+                }
+            }
+            else
+            {
+                defenderBeat = directResults;
+            }
+        }
+
         var seq=NewCombatPresentationSeq().WaitWhile(()=>ProfileAttackPending)
             .Do(()=>
             {
@@ -3552,6 +4041,12 @@ public partial class BattleScreenRoot : Control
             .ThenIf(()=>!_hoveringAttackers.ContainsKey(id),CreateAttackLift(id,clash.Object))
             .Then(CreateProfiledAttackAnim(clash.Subject,clash.Object,owner,outgoing,false))
             .WaitWhile(()=>ProfileAttackPending);
+        if (defenderBeat is { Count: > 0 })
+        {
+            var capDef = defenderBeat;
+            seq.Do(() => PlayCombatResultBeatNow(capDef))
+               .Wait(counter ? 0.24f : 0.36f);
+        }
         if(counter)
         {
             // Defender's own deterministic template and palette, not the
@@ -3559,6 +4054,12 @@ public partial class BattleScreenRoot : Control
             var incoming=BattleFxProfiles.Attack(CombatFxDef(clash.Object),_ctrl.State.Pool?.PoolId);
             seq.Then(CreateProfiledAttackAnim(clash.Object,clash.Subject,1-owner,incoming,true))
                 .WaitWhile(()=>ProfileAttackPending);
+            if (attackerBeat is { Count: > 0 })
+            {
+                var capAtk = attackerBeat;
+                seq.Do(() => PlayCombatResultBeatNow(capAtk))
+                   .Wait(0.32f);
+            }
         }
         _seq.Enqueue(seq);
     }
@@ -3855,29 +4356,53 @@ public partial class BattleScreenRoot : Control
             }));
     }
 
-    private Anim CreateDrawFlyIn()
+    private Anim CreateDrawFlyIn(Action<Vector2> onTargetResolved = null)
     {
         if (_overlayLayer == null)
             return new Anim(0f, Ease.Linear, _ => { });
 
-        var vp = GetEffectiveViewportSize();
-        var card = new PanelContainer();
-        card.AddThemeStyleboxOverride("panel", SvWbTheme.MakePanelBox(
-            SvWbTheme.BgHover, SvWbTheme.AccentCyan, 8, 2, 10));
-        card.Size = new Vector2(64, 88);
-        var from = new Vector2(vp.X + 20f, vp.Y - 124f);
-        var to = new Vector2(vp.X - 160f, vp.Y - 110f);
-        card.Position = from;
-        card.MouseFilter = MouseFilterEnum.Ignore;
-        card.ZIndex = 57;
-        _overlayLayer.AddChild(card);
+        // 延迟到本步真正开始播放的那一帧才创建飞牌节点并计算实时目标槽位，
+        // 避免入队时提前生成卡片、或目标坐标与实际手牌托盘脱节。
+        PanelContainer card = null;
+        Vector2 from = default;
+        Vector2 to = default;
 
-        return new Anim(0.22f, Ease.OutCubic, v =>
+        return new Anim(0.24f, Ease.OutCubic, v =>
         {
+            if (card == null)
+            {
+                if (_overlayLayer == null || !IsInstanceValid(_overlayLayer)) return;
+                var vp = GetEffectiveViewportSize();
+                float tExp = Ease.OutCubic(Mathf.Clamp(_handAnim, 0f, 1f));
+                float cardW = Mathf.Lerp(96f, 146f, tExp);
+                float cardH = Mathf.Lerp(126f, 193f, tExp);
+                card = new PanelContainer();
+                card.AddThemeStyleboxOverride("panel", SvWbTheme.MakePanelBox(
+                    SvWbTheme.BgHover, SvWbTheme.AccentGold, 8, 2, 10));
+                card.Size = new Vector2(cardW * 0.78f, cardH * 0.78f);
+                from = new Vector2(vp.X - 20f, vp.Y - cardH - 36f);
+                if (_handRect.Size.X > 10f && _handRect.Size.Y > 10f)
+                {
+                    float tx = Mathf.Clamp(_handRect.Position.X + _handRect.Size.X - cardW - 10f,
+                                           _handRect.Position.X + 10f, vp.X - cardW - 16f);
+                    float ty = _handRect.Position.Y + 7f;
+                    to = new Vector2(tx, ty);
+                }
+                else
+                {
+                    to = new Vector2(vp.X - 180f, vp.Y - cardH - 15f);
+                }
+                onTargetResolved?.Invoke(to);
+                card.Position = from;
+                card.MouseFilter = MouseFilterEnum.Ignore;
+                card.ZIndex = 57;
+                _overlayLayer.AddChild(card);
+            }
             if (!IsInstanceValid(card)) return;
             card.Position = from.Lerp(to, v);
-            card.Modulate = new Color(1, 1, 1, 1f - Mathf.Max(0f, (v - 0.7f) / 0.3f));
-        }, () => { if (IsInstanceValid(card)) card.QueueFree(); });
+            card.Scale = Vector2.One * Mathf.Lerp(0.86f, 1.0f, v);
+            card.Modulate = new Color(1, 1, 1, 1f - Mathf.Max(0f, (v - 0.82f) / 0.18f));
+        }, () => { if (card != null && IsInstanceValid(card)) card.QueueFree(); });
     }
 
     private static IEnumerable<BoardUnitWidget> BoardUnitsOf(Node container)
@@ -4422,8 +4947,9 @@ public partial class BattleScreenRoot : Control
         return targets;
     }
 
-    private void TriggerBoardReflow(int playerId, long enteringId = -1)
+    private bool TriggerBoardReflow(int playerId, long enteringId = -1)
     {
+        bool anyShifted = false;
         var row = _visualRows[playerId];
         if (enteringId >= 0 && _pendingLeaveIds.Contains(enteringId) && !row.Contains(enteringId))
             row.Add(enteringId);
@@ -4434,9 +4960,14 @@ public partial class BattleScreenRoot : Control
             if (id == enteringId)
                 _anims.PinAtOldSlot(id, target, top);
             else
-                offsets[id] = target - top;
+            {
+                Vector2 delta = target - top;
+                if (delta.LengthSquared() > 4f) anyShifted = true;
+                offsets[id] = delta;
+            }
         }
         _anims.PlayLayoutReflowTo(offsets);
+        return anyShifted;
     }
 
     /// <summary>该点是否落在某个合法候选（棋子 / 主战者）上。</summary>
@@ -6579,7 +7110,7 @@ public partial class BattleScreenRoot : Control
     // ComputeSlotTopLeft（算「槽位左上角」用于位移补算）与 LayoutBattlefield
     // （真正摆放 HBoxContainer）必须共用同一组常量 ——
     // 早先一个写 96f、一个写 64f，导致攻击/破坏时视觉替身瞬间下跳 32 像素。
-    private const int UnitSpacing = 26;
+    private const int UnitSpacing = 32;
     private const float FoeRowGap = 80f;
     private const float AllyRowGap = 96f;
     private const float HandTrayBottomGap = 8f;

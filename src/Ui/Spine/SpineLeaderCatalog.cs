@@ -85,7 +85,7 @@ public static class SpineLeaderCatalog
 
     private static readonly HashSet<string> StoryEnemyIds = new(StringComparer.OrdinalIgnoreCase)
     {
-        "8007", "9011", "9013", "9015", "9016", "9017"
+        "9011", "9013", "9015", "9016", "9017"
     };
 
     private static readonly object LockObj = new();
@@ -256,6 +256,23 @@ public static class SpineLeaderCatalog
         _ => "",
     };
 
+    // Story variant 1334 has only allied a clips. Its declared base 1004
+    // has the same idle and all three b clips. Keep the entire original rig
+    // together: the two exports differ in slot names and atlas packing.
+    internal static SpineLeaderEntry OpponentModel(string id)
+    {
+        if (id != "spine:class_1334") return null;
+        var variant = All.FirstOrDefault(x => x.Id == id);
+        if (variant?.BaseSkinId != 1004) return null;
+        var basis = All.FirstOrDefault(x => x.Id == "spine:class_1004");
+        if (basis == null || !IsPackagedFront(variant.RawCode, variant.SkelPath)
+            || !IsPackagedFront(basis.RawCode, basis.SkelPath)) return null;
+        return basis;
+    }
+
+    private static bool IsPackagedFront(string code, string path)
+        => Gen2NativePrefabCatalog.Bind(Gen2NativePrefabCatalog.Find(code)?.Front, path) != null;
+
     private static void EnsureScanned()
     {
         if (_cached != null) return;
@@ -290,6 +307,9 @@ public static class SpineLeaderCatalog
                                 || baseName.EndsWith("_beijing", StringComparison.OrdinalIgnoreCase)
                                 || baseName.StartsWith("vs_", StringComparison.OrdinalIgnoreCase))
                                 continue;
+                            // This specific export contains only shop_* clips. Leave
+                            // custom replacements under the same filename usable.
+                            if (baseName == "class_8007" && IsPackagedFront(baseName, skel)) continue;
 
                             string atlas = Path.Combine(target, baseName + ".atlas");
                             if (!File.Exists(atlas)) continue;

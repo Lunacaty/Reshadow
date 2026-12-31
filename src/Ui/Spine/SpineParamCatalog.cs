@@ -17,6 +17,18 @@ namespace ShadowverseFan.Ui.Spine;
 /// </summary>
 public static class SpineParamCatalog
 {
+    // Preserve the native start delay and return curve. The actual Spine
+    // track length controls playback on both sides of the board.
+    internal static (float Delay, float Return) EvolutionTiming(
+        string code, LeaderSpineParam param, string motion, float duration)
+    {
+        var staging = param?.FindEvolveStaging(motion);
+        bool fast = code != "class_100000" && (code.Contains("10000") || code == "class_1105");
+        float delay = Math.Max(0, param?.EvolveVfx?.StartDelayFrame ?? 1) / 30f;
+        float close = (fast ? .2f : .5f) + (staging?.EvolveOutOffsetFrame ?? 0) / 30f;
+        return (delay, MathF.Min(duration, MathF.Max(.01f, close)));
+    }
+
     public sealed class IntervalDefine
     {
         public float Aspect { get; init; }
@@ -48,6 +60,10 @@ public static class SpineParamCatalog
 
     public sealed class BgControllerParam
     {
+        internal readonly record struct MaskKey(float Time, float Value, float InSlope, float OutSlope,
+            float InWeight, float OutWeight);
+        internal MaskKey[] Curve { get; init; } = Array.Empty<MaskKey>();
+        public bool ShowPostProcessing { get; init; } = true;
         public float ProcessTime { get; init; } = 1.0f;
         public float WipeScaleInitialValue { get; init; } = 4.0f;
         public Vector2 MaskOffset { get; init; } = new(0.5f, 0.5f);
@@ -56,6 +72,43 @@ public static class SpineParamCatalog
         public bool UseEmissionColor { get; init; }
         public Color EmissionColor { get; init; } = new(1f, 0.85f, 0.4f, 1f);
         public float EmissionPower { get; init; }
+
+        // LeaderSkinBgController.StartProcess tweens the mask scale to zero
+        // using the exported Unity AnimationCurve. Weighted tangents also
+        // change the time coordinate, so invert that cubic before sampling.
+        internal float MaskScaleAt(float seconds)
+        {
+            if (!ShowPostProcessing || ProcessTime <= 0f || seconds >= ProcessTime) return 0f;
+            float t = Math.Clamp(seconds / ProcessTime, 0f, 1f);
+            // Unity clamps to the final key outside the authored interval.
+            // Several short wipes end at 0.5 or 0.6, before the tween ends.
+            float progress = Curve.Length > 0 ? Curve[^1].Value : t;
+            for (int i = 1; i < Curve.Length; i++)
+            {
+                var a = Curve[i - 1];
+                var b = Curve[i];
+                float span = b.Time - a.Time;
+                if (span <= 0f || t > b.Time) continue;
+                float x = Math.Clamp((t - a.Time) / span, 0f, 1f);
+                float lo = 0, hi = 1;
+                for (int j = 0; j < 16; j++)
+                {
+                    float u = (lo + hi) * .5f;
+                    if (Cubic(0, a.OutWeight, 1f - b.InWeight, 1, u) < x) lo = u;
+                    else hi = u;
+                }
+                progress = Cubic(a.Value, a.Value + span * a.OutWeight * a.OutSlope,
+                    b.Value - span * b.InWeight * b.InSlope, b.Value, (lo + hi) * .5f);
+                break;
+            }
+            return WipeScaleInitialValue * (1f - Math.Clamp(progress, 0f, 1f));
+        }
+
+        private static float Cubic(float a, float b, float c, float d, float t)
+        {
+            float v = 1f - t;
+            return v * v * (v * a + 3f * t * b) + t * t * (3f * v * c + t * d);
+        }
     }
 
     public sealed class AnimationComponentParam
@@ -555,7 +608,9 @@ public static class SpineParamCatalog
         {
             bgCtrl = new BgControllerParam
             {
-                ProcessTime = bg.TryGetProperty("_processTime", out var pt) && pt.ValueKind == JsonValueKind.Number ? MathF.Max(0.15f, pt.GetSingle()) : 1.0f,
+                ShowPostProcessing = OptionalBool(bg, "_showPostProcessing") ?? true,
+                Curve = ReadMaskCurve(bg),
+                ProcessTime = bg.TryGetProperty("_processTime", out var pt) && pt.ValueKind == JsonValueKind.Number ? MathF.Max(0f, pt.GetSingle()) : 1.3f,
                 WipeScaleInitialValue = bg.TryGetProperty("_wipeScaleInitialValue", out var ws) && ws.ValueKind == JsonValueKind.Number ? ws.GetSingle() : 4.0f,
                 MaskOffset = ReadVec2(bg, "_maskOffset", new Vector2(0.5f, 0.5f)),
                 BackEffectOffset = ReadVec3(bg, "BackEffectOffset"),
@@ -676,6 +731,25 @@ public static class SpineParamCatalog
         float y = v.TryGetProperty("y", out var yv) && yv.ValueKind == JsonValueKind.Number ? yv.GetSingle() : 0f;
         float z = v.TryGetProperty("z", out var zv) && zv.ValueKind == JsonValueKind.Number ? zv.GetSingle() : 0f;
         return new Vector3(x, y, z);
+    }
+
+    private static BgControllerParam.MaskKey[] ReadMaskCurve(JsonElement bg)
+    {
+        if (!bg.TryGetProperty("_processCurve", out var curve) || curve.ValueKind != JsonValueKind.Object
+            || !curve.TryGetProperty("m_Curve", out var keys) || keys.ValueKind != JsonValueKind.Array)
+            return Array.Empty<BgControllerParam.MaskKey>();
+        var result = new List<BgControllerParam.MaskKey>();
+        foreach (var key in keys.EnumerateArray())
+        {
+            if (key.ValueKind != JsonValueKind.Object) continue;
+            float Read(string name, float fallback = 0f) => key.TryGetProperty(name, out var v)
+                && v.ValueKind == JsonValueKind.Number && v.TryGetSingle(out float f) && float.IsFinite(f) ? f : fallback;
+            int mode = (int)Read("weightedMode");
+            result.Add(new(Read("time"), Read("value"), Read("inSlope"), Read("outSlope"),
+                (mode & 1) != 0 ? Read("inWeight", 1f / 3f) : 1f / 3f,
+                (mode & 2) != 0 ? Read("outWeight", 1f / 3f) : 1f / 3f));
+        }
+        return result.ToArray();
     }
 
     private static Color ReadHdrColor(JsonElement obj, string prop, Color fallback)

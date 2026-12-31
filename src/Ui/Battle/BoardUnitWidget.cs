@@ -120,7 +120,7 @@ public partial class BoardUnitWidget : Control
     // 适当缩小场上棋子比例，为放大后的动态主战者留出协调空间。
     private const float W = 104f;
     private const float H = 134f;
-    private const float DrawScale = 0.96f;
+    private const float DrawScale = 1.03f;
     public const float UnitW = W * DrawScale;
     public const float UnitH = H * DrawScale;
 
@@ -130,15 +130,18 @@ public partial class BoardUnitWidget : Control
     // attack-hit particles (those intentionally cross the field).
     // Conservative horizontal footprint of the same persistent shapes.
     // Partial neighboring columns should not unnecessarily suppress a lift.
+    // 超进化棋子单侧水平外展量（总宽比普通棋子宽 15px，同时立绘内框、绿框与守护盾全部同步加宽）
+    private const float SupExpand = 7.5f;
+
     internal float OutlinePaddingX()
     {
         using var managedTrace = BattleFrameTrace.MeasureManaged("unit.outline");
-        float pad=5f;
-        if (_showAttackGlow && !_dimmed) pad=Mathf.Max(pad,14f);
-        if (_isCandidate) pad=Mathf.Max(pad,10f);
-        if (_isAttackLegal || _isAttackHovered) pad=Mathf.Max(pad,7f);
-        if (Entity != null && !HideEvolveVisual && (Entity.IsEvolved || Entity.IsSuperEvolved))
-            pad=Mathf.Max(pad,8f);
+        float pad = 16f; // 攻防徽章优雅部分出框（左下/右下外探）
+        if (_showAttackGlow && !_dimmed) pad=Mathf.Max(pad,18f);
+        if (_isCandidate) pad=Mathf.Max(pad,12f);
+        if (_isAttackLegal || _isAttackHovered) pad=Mathf.Max(pad,9f);
+        if (Entity != null && !HideEvolveVisual && Entity.IsSuperEvolved) pad=Mathf.Max(pad,22f);
+        else if (Entity != null && !HideEvolveVisual && Entity.IsEvolved) pad=Mathf.Max(pad,18f);
         var schema=CurrentController?.Schema;
         var st=CurrentController?.State;
         bool canDirect=BoardKeywordReadGuard.CanReadDirect(st);
@@ -153,22 +156,19 @@ public partial class BoardUnitWidget : Control
     internal Vector2 OutlinePaddingY()
     {
         using var managedTrace = BattleFrameTrace.MeasureManaged("unit.outline");
-        float top = 4f, bottom = 4f;
+        float top = 4f, bottom = 14f; // 攻防徽章部分下探出框
         var schema = CurrentController?.Schema;
         var st = CurrentController?.State;
         bool canDirect=BoardKeywordReadGuard.CanReadDirect(st);
         bool Has(string word) => Entity != null && schema != null &&
             BoardKeywordReadGuard.Has(st,Entity,schema.Keyword(word),canDirect);
-        if (Has("ward")) top = Mathf.Max(top, 9f);
+        if (Has("ward")) top = Mathf.Max(top, 5f);
+        if (Entity != null && !HideEvolveVisual && Entity.IsSuperEvolved) { top = Mathf.Max(top, 18f); bottom = Mathf.Max(bottom, 18f); }
+        else if (Entity != null && !HideEvolveVisual && Entity.IsEvolved) { top = Mathf.Max(top, 15f); bottom = Mathf.Max(bottom, 16f); }
         if ((!HideBarrierVisual && (ForceBarrierVisual || Has("barrier"))) || Has("ambush") || Has("intimidate")
             || Has("aura") || Has("immune_effects") || Has("immune_effects_except_stats")
             || Has("immune_damage") || Has("immune_ability_damage") || Has("immune_combat_damage"))
         { top = Mathf.Max(top, 7f); bottom = Mathf.Max(bottom, 7f); }
-        if (Entity != null && !HideEvolveVisual && (Entity.IsEvolved || Entity.IsSuperEvolved))
-        {
-            top = Mathf.Max(top, Entity.IsSuperEvolved ? 9f : 7f);
-            bottom = Mathf.Max(bottom, Entity.IsSuperEvolved ? 8f : 6f);
-        }
         if (_showAttackGlow && !_dimmed) { top = Mathf.Max(top, 17f); bottom = Mathf.Max(bottom, 12f); }
         if (_isCandidate) { top = Mathf.Max(top, 10f); bottom = Mathf.Max(bottom, 10f); }
         if (_isAttackLegal) { top = Mathf.Max(top, 7f); bottom = Mathf.Max(bottom, 7f); }
@@ -307,10 +307,85 @@ public partial class BoardUnitWidget : Control
         QueueRedraw();
     }
 
+    private static Shader _flip3DShader;
+    private ShaderMaterial _flip3DMat;
+
+    private static Shader GetFlip3DShader()
+    {
+        return _flip3DShader ??= new Shader
+        {
+            Code = """
+            shader_type canvas_item;
+            uniform vec2 card_center = vec2(0.0);
+            uniform vec2 card_half = vec2(60.0, 80.0);
+            uniform float yaw_rad = 0.0;
+            uniform float focal_len = 560.0;
+            uniform float sheen_super = 0.0;
+            varying vec2 v_norm;
+            varying vec2 v_uv_q;
+            varying float v_q;
+            varying vec4 v_vert_col;
+
+            void vertex() {
+                vec2 p = VERTEX - card_center;
+                v_norm = p / max(card_half, vec2(1.0));
+                float cy = cos(yaw_rad);
+                float sy = sin(yaw_rad);
+                float x3 = p.x * cy;
+                float z3 = p.x * sy;
+                float persp = focal_len / max(110.0, focal_len - z3);
+                VERTEX = card_center + vec2(x3 * persp, p.y * persp);
+                v_q = persp;
+                v_uv_q = UV * persp;
+                v_vert_col = COLOR;
+            }
+
+            void fragment() {
+                // 射影几何透视校正纹理采样（v_uv_q / v_q），彻底消除 2D 梯形透视下的仿射 UV 对角线扭动；
+                // yaw==0 时 v_q==1.0、persp_uv==UV，与默认输出 100% 恒等，无亮度跳变。
+                vec2 persp_uv = v_uv_q / max(v_q, 0.0001);
+                COLOR = texture(TEXTURE, persp_uv) * v_vert_col;
+                float s = sin(yaw_rad);
+                float tilt2 = s * s;
+                if (tilt2 > 0.0004 && COLOR.a > 0.01) {
+                    float diag = v_norm.x * 0.85 + v_norm.y * 0.32;
+                    float band_pos = s * 1.25;
+                    float band = exp(-pow((diag - band_pos) * 3.4, 2.0));
+                    vec3 sheen_col = mix(vec3(1.0, 0.94, 0.76), vec3(0.88, 0.80, 1.0), sheen_super);
+                    COLOR.rgb += sheen_col * (band * tilt2 * 0.26);
+                }
+            }
+            """
+        };
+    }
+
+    private void SyncFlip3DMaterial(in UnitMotion mo)
+    {
+        if (MathF.Abs(mo.FlipYaw) > 0.002f)
+        {
+            _flip3DMat ??= new ShaderMaterial { Shader = GetFlip3DShader() };
+            if (!ReferenceEquals(Material, _flip3DMat))
+                Material = _flip3DMat;
+            // DrawSetTransform(origin, 0, scale) 作用于 MODEL_MATRIX，进入 vertex() 的 VERTEX 为未缩放局部坐标 (0..W, 0..H)：
+            // 旋转中心必须严格固定为局部几何正中 (W*0.5, H*0.5)，确保垂直中线在整个旋转与回弹中 0 像素漂移、左右严格对称！
+            var localHalf = new Vector2(W * 0.5f, H * 0.5f);
+            _flip3DMat.SetShaderParameter("card_center", localHalf);
+            _flip3DMat.SetShaderParameter("card_half", localHalf);
+            _flip3DMat.SetShaderParameter("yaw_rad", mo.FlipYaw);
+            _flip3DMat.SetShaderParameter("focal_len", W * 4.8f);
+            _flip3DMat.SetShaderParameter("sheen_super", mo.FlipSheenSuper);
+        }
+        else if (Material != null)
+        {
+            Material = null;
+        }
+    }
+
     public void ApplyMotion(UnitMotion m)
     {
         bool changed = !_motion.Equals(m);
         _motion = m;
+        SyncFlip3DMaterial(in _motion);
         if (changed) QueueRedraw();
     }
 
@@ -366,8 +441,8 @@ public partial class BoardUnitWidget : Control
 
         // 棋子、选中底座、关键词和触发光使用同一个局部坐标系。
         var mo = _motion;
-        float squeeze = Mathf.Abs(Mathf.Cos(Mathf.Pi * mo.FlipX));
-        var motionScale = new Vector2(mo.Scale * squeeze, mo.Scale);
+        float squeeze = MathF.Abs(mo.FlipYaw) > 0.002f ? 1f : Mathf.Abs(Mathf.Cos(Mathf.Pi * mo.FlipX));
+        var motionScale = new Vector2(mo.Scale * (1f + mo.SquashX) * squeeze, mo.Scale * (1f + mo.SquashY));
         var origin = mo.Offset + mo.LayoutOffset + PivotOffset * (Vector2.One - motionScale);
         var scale = motionScale * DrawScale;
         DrawSetTransform(origin, 0, scale);
@@ -381,18 +456,34 @@ public partial class BoardUnitWidget : Control
         if (_showAttackGlow && !_dimmed) DrawAttackWaves();
         DrawCardFrame(clanCol, def);
 
-        DrawArtwork(clanCol, def, isAmulet);
+        int evoTier = (!HideEvolveVisual && Entity != null)
+            ? (Entity.IsSuperEvolved ? 2 : Entity.IsEvolved ? 1 : 0)
+            : 0;
+        bool isSup = evoTier >= 2;
+        DrawArtwork(clanCol, def, isAmulet, isSup);
+        if (evoTier > 0) DrawEvolveArchFinish(evoTier);
+        if (HasEffectiveKeyword("ward")) DrawWard(isSup);
+        // 顶部稀有度肩饰与三颗宝石：左右斜肩两颗小菱形宝石三档均保留（超进化同步贴合加宽斜肩）；
+        // 仅将最上方正中间那颗大宝石在进化/超进化时替换为多棱面切割宝石 + 周期星芒闪烁
         Color rim = RarityRim(def);
         float middle = W * .5f;
+        float shoulderShift = isSup ? SupExpand : 0f;
         foreach (int side in new[] { -1, 1 })
         {
-            var p = new Vector2(middle, 7);
-            DrawPolyline([p + new Vector2(side * 6, 0), p + new Vector2(side * 24, 4),
-                p + new Vector2(side * 34, 17)], rim.Lightened(.45f), 1.4f, true);
-            SunCourt.Gem(this, p + new Vector2(side * 24, 4), 3, 4, rim);
+            var p = new Vector2(middle, isSup ? 6f : 7f);
+            DrawPolyline([p + new Vector2(side * 6, 0), p + new Vector2(side * (24f + shoulderShift), 4),
+                p + new Vector2(side * (34f + shoulderShift), 17)], rim.Lightened(.45f), 1.4f, true);
+            SunCourt.Gem(this, p + new Vector2(side * (24f + shoulderShift), 4), 3, 4, rim);
         }
-        SunCourt.Gem(this, new(middle, 6), 10, 7, rim);
-        SunCourt.Gem(this, new(middle, 6), 5, 5, clanCol.Darkened(.28f));
+        if (evoTier == 0)
+        {
+            SunCourt.Gem(this, new(middle, 6), 10, 7, rim);
+            SunCourt.Gem(this, new(middle, 6), 5, 5, clanCol.Darkened(.28f));
+        }
+        else
+        {
+            DrawEvolveTopGem(evoTier);
+        }
 
         if (def.Kind == CardKind.Follower)
         {
@@ -409,71 +500,26 @@ public partial class BoardUnitWidget : Control
             int shownAtk = Math.Max(0, Entity.Attack + VisualAttackOffset - evoAtk);
             // VisualLifeOffset 是**已扣但未播**的伤害，符号为正表示「补回去」。
             int shownLife = Math.Max(0, Entity.Life + VisualLifeOffset - evoLife);
+            int shownMaxLife = Math.Max(1, Entity.MaxLife - evoLife);
 
-            // 攻防数字按 Buff / 受伤变色：+2/+2 变绿、掉血变红，
-            // 否则玩家看不出这个随从被加强过还是被打残了。
+            // 攻防数字按 Buff / 受伤变色：
+            // 生命只要低于当前上限（含身材增益抬高后的上限）一律显示红色，即使当前血量恰好等于原始防御也不显示白色；
+            // 满血且高于原始防御显示绿色，满血且低于原始防御显示红色，其余白色。
             Color atkCol = shownAtk > def.BaseAttack ? new Color("4ADE80")
                          : shownAtk < def.BaseAttack ? new Color("F87171") : Colors.White;
-            Color lifeCol = shownLife > def.BaseLife ? new Color("4ADE80")
+            Color lifeCol = shownLife < shownMaxLife ? new Color("F87171")
+                          : shownLife > def.BaseLife ? new Color("4ADE80")
                           : shownLife < def.BaseLife ? new Color("F87171") : Colors.White;
-            DrawSwordBadge(new Vector2(16f, H - 22f), shownAtk, font, atkCol);
-            DrawShieldBadge(new Vector2(W - 16f, H - 22f), shownLife, font, lifeCol);
+            // 攻防徽章像原版一样优雅部分出框（左下/右下约 30~35% 探出边框之外），超进化随加宽框同步外移，底部正中宽裕留给谢幕曲/必杀等小标
+            float badgeX = isSup ? (8.5f - SupExpand) : 8.5f;
+            float badgeY = H - 14.5f;
+            DrawSwordBadge(new Vector2(badgeX, badgeY), shownAtk, font, atkCol, evoTier);
+            DrawShieldBadge(new Vector2(W - badgeX, badgeY), shownLife, font, lifeCol, evoTier);
         }
 
-        DrawAbilityBadge(new Vector2(W * 0.5f, H - 12f), font);
+        DrawAbilityBadge(new Vector2(W * 0.5f, H - 11f), font);
 
         if (isAmulet) DrawCountdown(def, font);
-
-        if (!HideEvolveVisual && (Entity.IsEvolved || Entity.IsSuperEvolved))
-        {
-            bool isSup = Entity.IsSuperEvolved;
-            float ep = 0.74f + 0.26f * Mathf.Sin(_pulseTime * (isSup ? 4.8f : 3.2f));
-            float cx = W * 0.5f;
-
-            if (isSup)
-            {
-                // 超进化：星界紫金三层呼吸流光圆角框 + 沿框巡游星点 + 顶部星翼冠
-                DrawRoundedGlow(new Rect2(-4f, -4f, W + 8f, H + 8f), 12f, new Color(0.68f, 0.30f, 1.0f, 0.24f * ep), 6.5f);
-                DrawRoundedGlow(new Rect2(-1.5f, -1.5f, W + 3f, H + 3f), 10f, new Color(0.84f, 0.48f, 1.0f, 0.88f * ep), 3.0f);
-                DrawRoundedGlow(new Rect2(1.5f, 1.5f, W - 3f, H - 3f), 8f, new Color(0.55f, 0.94f, 1.0f, 0.78f * ep), 1.4f);
-
-                // 顶部星翼紫金冠徽
-                DrawLine(new Vector2(cx - 22f, 2f), new Vector2(cx - 8f, -3f), new Color(0.95f, 0.82f, 1f, 0.92f), 2.2f);
-                DrawLine(new Vector2(cx + 22f, 2f), new Vector2(cx + 8f, -3f), new Color(0.95f, 0.82f, 1f, 0.92f), 2.2f);
-                var crown = new[] { new Vector2(cx, -8f), new Vector2(cx + 8f, 0f), new Vector2(cx, 7f), new Vector2(cx - 8f, 0f) };
-                var crownIn = new[] { new Vector2(cx, -4.5f), new Vector2(cx + 4.5f, 0f), new Vector2(cx, 4f), new Vector2(cx - 4.5f, 0f) };
-                DrawColoredPolygon(crown, new Color(0.76f, 0.34f, 1.0f, 0.98f));
-                DrawColoredPolygon(crownIn, new Color(1.0f, 0.96f, 0.82f, 0.98f));
-
-                // 2 颗沿边框巡游的白金流光星点
-                float perim = 2f * (W + H);
-                for (int k = 0; k < 2; k++)
-                {
-                    float d = ((_pulseTime * 95f + k * perim * 0.5f) % perim + perim) % perim;
-                    Vector2 sp = d < W ? new Vector2(d, 0f)
-                               : d < W + H ? new Vector2(W, d - W)
-                               : d < 2f * W + H ? new Vector2(W - (d - W - H), H)
-                               : new Vector2(0f, H - (d - 2f * W - H));
-                    DrawCircle(sp, 4.2f, new Color(0.72f, 0.94f, 1.0f, 0.45f * ep));
-                    DrawCircle(sp, 2.0f, new Color(1f, 1f, 1f, 0.95f));
-                }
-            }
-            else
-            {
-                // 普通进化：华丽鎏金双层圆角框 + 顶部鎏金羽徽 + 四角星点
-                DrawRoundedGlow(new Rect2(-3f, -3f, W + 6f, H + 6f), 11f, new Color(0.98f, 0.74f, 0.16f, 0.20f * ep), 5.0f);
-                DrawRoundedGlow(new Rect2(-0.8f, -0.8f, W + 1.6f, H + 1.6f), 9f, new Color(0.98f, 0.80f, 0.22f, 0.92f * ep), 2.6f);
-                DrawRoundedGlow(new Rect2(2f, 2f, W - 4f, H - 4f), 7f, new Color(1.0f, 0.95f, 0.72f, 0.62f * ep), 1.2f);
-
-                // 顶部鎏金菱形羽徽
-                DrawLine(new Vector2(cx - 17f, 1.5f), new Vector2(cx - 6f, -2f), new Color(1f, 0.88f, 0.42f, 0.9f), 2.0f);
-                DrawLine(new Vector2(cx + 17f, 1.5f), new Vector2(cx + 6f, -2f), new Color(1f, 0.88f, 0.42f, 0.9f), 2.0f);
-                var gem = new[] { new Vector2(cx, -6.5f), new Vector2(cx + 6.5f, 0f), new Vector2(cx, 5.5f), new Vector2(cx - 6.5f, 0f) };
-                var gemIn = new[] { new Vector2(cx, -3.5f), new Vector2(cx + 3.2f, 0f), new Vector2(cx, 3f), new Vector2(cx - 3.2f, 0f) };
-                DrawColoredPolygon(gem, new Color(0.96f, 0.72f, 0.14f, 0.98f));
-                DrawColoredPolygon(gemIn, new Color(1.0f, 0.97f, 0.82f, 0.98f));
-            }
-        }
 
         // 候选态：金色呼吸瞄准圈。
         // 这是 SelectTarget 挂起时给玩家的唯一视觉线索 ——
@@ -620,58 +666,101 @@ public partial class BoardUnitWidget : Control
         new(0, H - 4), new(0, 35), new(W * .21f, 5), new(W * .5f, 0),
         new(W * .79f, 5), new(W, 35), new(W, H - 4), new(0, H - 4)
     ];
+    private static readonly Vector2[] SuperReadyRim =
+    [
+        new(-SupExpand - 1f, H - 3), new(-SupExpand - 1f, 35), new(W * .20f - SupExpand, 4), new(W * .5f, -1.5f),
+        new(W * .80f + SupExpand, 4), new(W + SupExpand + 1f, 35), new(W + SupExpand + 1f, H - 3), new(-SupExpand - 1f, H - 3)
+    ];
     private readonly Vector2[] _crestWave = new Vector2[ReadyRim.Length];
 
     private void DrawAttackWaves()
     {
+        bool isSup = !HideEvolveVisual && Entity != null && Entity.IsSuperEvolved;
+        var rim = isSup ? SuperReadyRim : ReadyRim;
         var hue = _canAttackLeader ? new Color("00F794") : new Color("FFB600");
         var edge = _canAttackLeader ? new Color("B9FFE0") : new Color("FFF593");
         float phase = (Time.GetTicksMsec() % 1800) / 1800f;
         var center = new Vector2(W * .5f, H * .5f);
-        DrawPolyline(ReadyRim, new Color(hue, .36f), 14, true);
-        DrawPolyline(ReadyRim, hue, 8, true);
-        DrawPolyline(ReadyRim, edge, 4, true);
+        DrawPolyline(rim, new Color(hue, .36f), 14, true);
+        DrawPolyline(rim, hue, 8, true);
+        DrawPolyline(rim, edge, 4, true);
         for (int n = 0; n < 2; n++)
         {
             float t = (phase + n * .5f) % 1;
             float size = 1 + (.055f + .148f * t);
-            for (int k = 0; k < ReadyRim.Length; k++)
-                _crestWave[k] = center + (ReadyRim[k] - center) * size;
+            for (int k = 0; k < rim.Length; k++)
+                _crestWave[k] = center + (rim[k] - center) * size;
             float alpha = Mathf.Sin(t * Mathf.Pi) * (1 - .55f * t);
             DrawPolyline(_crestWave, new Color(hue, .50f * alpha), 6 - 3 * t, true);
             DrawPolyline(_crestWave, new Color(edge, alpha), 2.5f - t, true);
         }
     }
 
-    // 珐琅盾徽与两条向上收拢的护翼，保留立绘、攻防数字和其他关键词的位置。
-    private void DrawWard()
+    /// <summary>
+    /// 原版风格守护护盾：紧贴棋子内框的饱满发光双层柠檬金盾形光环，
+    /// 内部 100% 透明零遮挡人物脸部，底尖自然收于攻/血徽章与底部核心徽章之后。
+    /// </summary>
+    private void DrawWard(bool isSuper = false)
     {
-        Vector2 c = new(W * .5f, 5);
-        var pearl = new Color("FFF5D9");
-        var metal = new Color("CA8841");
-        for (int side = -1; side <= 1; side += 2)
-        {
-            Vector2[] wing = [c + new Vector2(10 * side, -2), c + new Vector2(31 * side, 1),
-                c + new Vector2(49 * side, 27), c + new Vector2(50 * side, 66),
-                c + new Vector2(45 * side, 44), c + new Vector2(43 * side, 29),
-                c + new Vector2(27 * side, 8), c + new Vector2(9 * side, 5)];
-            DrawPolygon(wing, [metal, pearl, metal, pearl, SunCourt.Gold, pearl, pearl, metal]);
-            DrawPolyline([..wing, wing[0]], SunCourt.Bronze, 1.3f, true);
-            DrawPolyline([wing[0],wing[1],wing[2],wing[3]], pearl, 1.65f, true);
-        }
-        if (SunCourt.FlowArt("01_ward_shield") is {} badge)
-        {
-            DrawTextureRect(badge, new Rect2(c.X - 11, c.Y - 12, 22, 26), false);
-            return;
-        }
-        Vector2[] shield = [c + new Vector2(0,-12),c + new Vector2(13,-8),c + new Vector2(11,5),
-            c + new Vector2(0,16),c + new Vector2(-11,5),c + new Vector2(-13,-8)];
-        DrawPolyline([..shield, shield[0]], SunCourt.Ink, 4, true);
-        DrawPolygon(shield, [pearl, new Color("FFFDEB"), new Color("E8B65F"), metal, pearl, pearl]);
-        DrawPolyline([..shield, shield[0]], SunCourt.Gold, 2, true);
-        DrawPolyline([c + new Vector2(-7,-2), c + new Vector2(0,6), c + new Vector2(7,-2)],
-            SunCourt.Bronze, 3, true);
-        SunCourt.Gem(this, c + Vector2.Up * 3, 3.5f, 4, SunCourt.Wine);
+        float t = (Time.GetTicksMsec() % 2400) / 2400f;
+        float breath = 0.84f + 0.16f * Mathf.Sin(t * Mathf.Tau);
+        float cx = W * 0.5f;
+        float ex = isSuper ? SupExpand : 0f;
+
+        // 外主盾环（平滑 10 点经典盾形，紧贴左右内框，超进化同步加宽）
+        Vector2[] outer =
+        [
+            new(cx, 11f),
+            new(W - 8f + ex, 27f),
+            new(W - 7.5f + ex, 58f),
+            new(W - 11f + ex, 84f),
+            new(W - 21f + ex * 0.8f, 108f),
+            new(cx, H - 14f),
+            new(21f - ex * 0.8f, 108f),
+            new(11f - ex, 84f),
+            new(7.5f - ex, 58f),
+            new(8f - ex, 27f),
+        ];
+
+        // 内细亮环（严格向中心内缩 ~4px 形成精致双线发光盾环）
+        Vector2[] inner =
+        [
+            new(cx, 15.5f),
+            new(W - 12f + ex, 30f),
+            new(W - 11.5f + ex, 58f),
+            new(W - 15f + ex, 82f),
+            new(W - 24.5f + ex * 0.8f, 104.5f),
+            new(cx, H - 19f),
+            new(24.5f - ex * 0.8f, 104.5f),
+            new(15f - ex, 82f),
+            new(11.5f - ex, 58f),
+            new(12f - ex, 30f),
+        ];
+
+        Vector2[] outerLoop = [..outer, outer[0]];
+        Vector2[] innerLoop = [..inner, inner[0]];
+
+        // 1) 柔和宽广的柠檬金外发光晕 + 极轻暗底影（兼顾浅色纯白卡面清晰辨识）
+        DrawPolyline(outerLoop, new Color(0.84f, 0.94f, 0.22f, 0.24f * breath), 11.5f, true);
+        DrawPolyline(outerLoop, new Color(0.92f, 0.98f, 0.30f, 0.34f * breath), 7.0f, true);
+        DrawPolyline(outerLoop, new Color(0.14f, 0.16f, 0.04f, 0.22f * breath), 5.2f, true);
+
+        // 2) 明亮饱满的暖柠檬金主盾边（3.2px）+ 中心白金高光丝
+        DrawPolyline(outerLoop, new Color(0.94f, 0.99f, 0.34f, 0.95f * breath), 3.2f, true);
+        DrawPolyline(outerLoop, new Color(1.0f, 1.0f, 0.86f, 0.88f * breath), 1.2f, true);
+
+        // 3) 紧贴内侧的精致细亮白金内环（双线发光盾环，内部 100% 透明不遮脸！）
+        DrawPolyline(innerLoop, new Color(0.88f, 0.96f, 0.28f, 0.36f * breath), 3.0f, true);
+        DrawPolyline(innerLoop, new Color(1.0f, 1.0f, 0.90f, 0.88f * breath), 1.3f, true);
+    }
+
+    private bool HasEffectiveKeyword(string kw)
+    {
+        var e = Entity;
+        var schema = CurrentController?.Schema;
+        if (e == null || schema == null) return false;
+        var st = CurrentController?.State;
+        return BoardKeywordReadGuard.Has(st, e, schema.Keyword(kw), BoardKeywordReadGuard.CanReadDirect(st));
     }
 
     /// <summary>绘制关键词外框与角落徽章。</summary>
@@ -712,7 +801,7 @@ public partial class BoardUnitWidget : Control
                 DrawTextureRect(ring, new Rect2(W * 0.5f - 66, H * 0.5f - 66, 132, 132), false);
         }
 
-        if (Has("ward")) DrawWard();
+        // 守护护盾已在立绘与攻/血徽章之间绘制，确保底尖自然收于徽章之后且不遮挡数字
 
         // 关键词徽章（毁灭 / 虹吸 / 免进化点 / 多次攻击）已统一移到
         // DrawAbilityBadge 的底部正中轮播里 —— 画在左下角会挡住攻击力数字。
@@ -772,37 +861,138 @@ public partial class BoardUnitWidget : Control
     private void DrawCardFrame(Color clanCol, CardDef def)
     {
         using var managedTrace = BattleFrameTrace.MeasureManaged("unit.cardFrame");
-        // 1) 外描边：比主框外扩 2px 的深色边 —— 让框从战场底色里分离出来。
-        Vector2[] outer =
-        {
-            new(1f, 36f),
-            new(W * 0.22f - 2f, 6f),
-            new(W * 0.5f, 0f),
-            new(W * 0.78f + 2f, 6f),
-            new(W - 1f, 36f),
-            new(W - 1f, H - 4f),
-            new(1f, H - 4f),
-        };
-        DrawPolyline([..outer, outer[0]], new Color("30160866"), 6, true);
-        DrawColoredPolygon(outer, SunCourt.Ink);
+        bool isSup = !HideEvolveVisual && Entity != null && Entity.IsSuperEvolved;
 
-        // 2) 主框：稀有度色（与手牌稀有度配色一致）。
-        // 桌面上卡很小，只染最外一圈 —— 整块铺满稀有度色会让场面花掉。
-        Vector2[] frame =
+        if (isSup)
         {
-            new(3f, 34f),
-            new(W * 0.22f, 8f),
-            new(W * 0.5f, 2f),
-            new(W * 0.78f, 8f),
-            new(W - 3f, 34f),
-            new(W - 3f, H - 6f),
-            new(3f, H - 6f),
-        };
-        var rim = RarityRim(def);
-        var shine = rim.Lightened(.65f);
-        var low = rim.Darkened(.36f);
-        DrawPolygon(frame, [low, shine, rim, shine, low, rim, rim]);
-        DrawPolyline([..frame, frame[0]], rim, 1.7f, true);
+            // 超进化专属：明显加宽的阶梯双层皇冠拱盾轮廓（左右各外展 7.5px），按 4 档稀有度定制高阶配色
+            Vector2[] supOuter =
+            {
+                new(1f - SupExpand, 36f),
+                new(W * 0.22f - 2f - SupExpand, 6f),
+                new(W * 0.5f, -1.5f),
+                new(W * 0.78f + 2f + SupExpand, 6f),
+                new(W - 1f + SupExpand, 36f),
+                new(W - 1f + SupExpand, H - 3f),
+                new(1f - SupExpand, H - 3f),
+            };
+            DrawPolyline([..supOuter, supOuter[0]], new Color("220B3878"), 6.5f, true);
+            DrawColoredPolygon(supOuter, SunCourt.Ink);
+
+            Vector2[] supFrame =
+            {
+                new(3f - SupExpand, 34.5f),
+                new(W * 0.22f - SupExpand, 8f),
+                new(W * 0.5f, 0.5f),
+                new(W * 0.78f + SupExpand, 8f),
+                new(W - 3f + SupExpand, 34.5f),
+                new(W - 3f + SupExpand, H - 5f),
+                new(3f - SupExpand, H - 5f),
+            };
+
+            // 按 4 档稀有度（铜/银/金/虹）分别定制超进化主框色，绝不统一涂紫！
+            int rar = def?.Rarity ?? 1;
+            Color[] supCols;
+            Color supEdge, supFiligree;
+            switch (rar)
+            {
+                case 1: // 铜：赤铜耀金渐变
+                    supCols = [new("6E3A16"), new("F59E42"), new("FDE68A"), new("F59E42"), new("6E3A16"), new("B45309"), new("B45309")];
+                    supEdge = new Color("F59E0B");
+                    supFiligree = new Color("FEF3C7CC");
+                    break;
+                case 2: // 银：星银铂白渐变
+                    supCols = [new("475569"), new("E2E8F0"), new("FFFFFF"), new("E2E8F0"), new("475569"), new("94A3B8"), new("94A3B8")];
+                    supEdge = new Color("E2E8F0");
+                    supFiligree = new Color("FFFFFFDD");
+                    break;
+                case 3: // 金：圣耀鎏金渐变
+                    supCols = [new("854D0E"), new("FACC15"), new("FEF9C3"), new("FACC15"), new("854D0E"), new("CA8A04"), new("CA8A04")];
+                    supEdge = new Color("FDE047");
+                    supFiligree = new Color("FFFBEBEE");
+                    break;
+                default: // 虹（4）：极光虹紫渐变
+                    supCols = [new("4C1D95"), new("C084FC"), new("67E8F9"), new("FDE047"), new("4C1D95"), new("9333EA"), new("7C3AED")];
+                    supEdge = new Color("C084FC");
+                    supFiligree = new Color("E0F2FEEE");
+                    break;
+            }
+            DrawPolygon(supFrame, supCols);
+            DrawPolyline([..supFrame, supFrame[0]], supEdge, 2.0f, true);
+
+            // 加宽框体内部的阶梯金属细刻线（增强厚重雕花质感）
+            Vector2[] supStep =
+            {
+                new(4.5f - SupExpand, 36.5f),
+                new(W * 0.23f - SupExpand, 10.5f),
+                new(W * 0.5f, 4.0f),
+                new(W * 0.77f + SupExpand, 10.5f),
+                new(W - 4.5f + SupExpand, 36.5f),
+                new(W - 4.5f + SupExpand, H - 6.5f),
+                new(4.5f - SupExpand, H - 6.5f),
+            };
+            DrawPolyline([..supStep, supStep[0]], supFiligree, 1.15f, true);
+
+            // 超进化同步加宽的内描边与内底（与立绘 InnerOutline(isAmulet, isSuper: true) 严丝合缝零黑缝）
+            Vector2[] supBevel =
+            {
+                new(4f - SupExpand, 38f),
+                new(W * 0.24f - 2f - SupExpand, 14f),
+                new(W * 0.5f, 8f),
+                new(W * 0.76f + 2f + SupExpand, 14f),
+                new(W - 4f + SupExpand, 38f),
+                new(W - 4f + SupExpand, H - 7f),
+                new(4f - SupExpand, H - 7f),
+            };
+            DrawColoredPolygon(supBevel, SunCourt.Ink);
+
+            Vector2[] supInner =
+            {
+                new(6f - SupExpand, 36f),
+                new(W * 0.24f - SupExpand, 12f),
+                new(W * 0.5f, 6f),
+                new(W * 0.76f + SupExpand, 12f),
+                new(W - 6f + SupExpand, 36f),
+                new(W - 6f + SupExpand, H - 9f),
+                new(6f - SupExpand, H - 9f),
+            };
+            DrawColoredPolygon(supInner, new Color("161228"));
+            DrawPolyline(new[] { supInner[1], supInner[2], supInner[3] }, new Color(1f, 1f, 1f, 0.34f), 1f);
+            return;
+        }
+        else
+        {
+            // 1) 外描边：比主框外扩 2px 的深色边 —— 让框从战场底色里分离出来。
+            Vector2[] outer =
+            {
+                new(1f, 36f),
+                new(W * 0.22f - 2f, 6f),
+                new(W * 0.5f, 0f),
+                new(W * 0.78f + 2f, 6f),
+                new(W - 1f, 36f),
+                new(W - 1f, H - 4f),
+                new(1f, H - 4f),
+            };
+            DrawPolyline([..outer, outer[0]], new Color("30160866"), 6, true);
+            DrawColoredPolygon(outer, SunCourt.Ink);
+
+            // 2) 主框：100% 保留原本铜/银/金/虹稀有度配色，绝不被进化覆盖
+            Vector2[] frame =
+            {
+                new(3f, 34f),
+                new(W * 0.22f, 8f),
+                new(W * 0.5f, 2f),
+                new(W * 0.78f, 8f),
+                new(W - 3f, 34f),
+                new(W - 3f, H - 6f),
+                new(3f, H - 6f),
+            };
+            var rim = RarityRim(def);
+            var shine = rim.Lightened(.65f);
+            var low = rim.Darkened(.36f);
+            DrawPolygon(frame, [low, shine, rim, shine, low, rim, rim]);
+            DrawPolyline([..frame, frame[0]], rim, 1.7f, true);
+        }
 
         // 3) 内描边：比内框外扩 2px 的深色边 —— 让立绘不直接压在主框上。
         Vector2[] bevel =
@@ -833,6 +1023,284 @@ public partial class BoardUnitWidget : Control
         // 5) 顶部内高光：沿内框上沿的一道 1px 浅线，给框一点立体感。
         DrawPolyline(new[] { inner[1], inner[2], inner[3] },
                      new Color(1f, 1f, 1f, 0.30f), 1f);
+    }
+
+    private static readonly Vector2[] EvoArchFrame =
+    [
+        new(3f, 34f),
+        new(W * 0.22f, 8f),
+        new(W * 0.5f, 2f),
+        new(W * 0.78f, 8f),
+        new(W - 3f, 34f),
+        new(W - 3f, H - 6f),
+        new(3f, H - 6f),
+    ];
+
+    private static readonly Vector2[] EvoArchInner =
+    [
+        new(6f, 36f),
+        new(W * 0.24f, 12f),
+        new(W * 0.5f, 6f),
+        new(W * 0.76f, 12f),
+        new(W - 6f, 36f),
+        new(W - 6f, H - 9f),
+        new(6f, H - 9f),
+    ];
+
+    private static readonly Vector2[] SupEvoArchInner =
+    [
+        new(6f - SupExpand, 36f),
+        new(W * 0.24f - SupExpand, 12f),
+        new(W * 0.5f, 6f),
+        new(W * 0.76f + SupExpand, 12f),
+        new(W - 6f + SupExpand, 36f),
+        new(W - 6f + SupExpand, H - 9f),
+        new(6f - SupExpand, H - 9f),
+    ];
+
+    /// <summary>
+    /// 进化/超进化立绘内框流光氛围（严格贴合 7 顶点内框，超进化同步加宽）。
+    /// </summary>
+    private void DrawEvolveArchFinish(int evoTier)
+    {
+        float breath = 0.76f + 0.24f * Mathf.Sin(_pulseTime * (evoTier >= 2 ? 3.4f : 2.3f));
+        var arch = evoTier >= 2 ? SupEvoArchInner : EvoArchInner;
+        Vector2[] innerLoop = [..arch, arch[0]];
+
+        if (evoTier >= 2)
+        {
+            var glowRect = new Rect2(7f - SupExpand, H - 52f, W - 14f + SupExpand * 2f, 42f);
+            SunCourt.Fade(this, glowRect, new Color(0.55f, 0.25f, 0.96f, 0f), new Color(0.62f, 0.28f, 0.98f, 0.34f * breath));
+            SunCourt.Fade(this, new Rect2(7f - SupExpand, H - 30f, W - 14f + SupExpand * 2f, 20f), new Color(0.40f, 0.88f, 1f, 0f), new Color(0.48f, 0.92f, 1f, 0.20f * breath));
+
+            DrawPolyline(innerLoop, new Color(0.74f, 0.36f, 1.0f, 0.90f * breath), 2.6f, true);
+            DrawPolyline(innerLoop, new Color(0.90f, 0.98f, 1.0f, 0.88f * breath), 1.3f, true);
+
+            DrawArchGlint(arch, (_pulseTime * 0.24f) % 1f, 0.16f,
+                          new Color(0.84f, 0.52f, 1.0f, 0.88f), new Color(1f, 1f, 1f, 0.98f), 2.6f);
+            DrawArchGlint(arch, (_pulseTime * 0.24f + 0.5f) % 1f, 0.14f,
+                          new Color(0.45f, 0.94f, 1.0f, 0.82f), new Color(1f, 0.96f, 0.72f, 0.96f), 2.0f);
+
+            float[] xs = [13f - SupExpand, 21f - SupExpand, W - 21f + SupExpand, W - 13f + SupExpand, W * 0.5f];
+            for (int i = 0; i < xs.Length; i++)
+            {
+                float phase = (_pulseTime * (0.32f + i * 0.06f) + i * 0.23f) % 1f;
+                float y = (H - 14f) - phase * (i == 4 ? 26f : 56f);
+                float a = Mathf.Sin(phase * Mathf.Pi) * 0.92f;
+                float sr = (i % 2 == 0 ? 3.8f : 2.8f);
+                var sp = new Vector2(xs[i] + Mathf.Sin(_pulseTime * 2f + i) * 1.5f, y);
+                Color sc = i % 2 == 0 ? new Color(1f, 0.96f, 0.72f, a) : new Color(0.82f, 0.96f, 1f, a);
+                DrawLine(sp + new Vector2(-sr, 0), sp + new Vector2(sr, 0), sc, 1.4f);
+                DrawLine(sp + new Vector2(0, -sr), sp + new Vector2(0, sr), sc, 1.4f);
+            }
+        }
+        else
+        {
+            SunCourt.Fade(this, new Rect2(7f, H - 44f, W - 14f, 34f),
+                          new Color(0.98f, 0.76f, 0.16f, 0f), new Color(0.98f, 0.76f, 0.16f, 0.28f * breath));
+
+            DrawPolyline(innerLoop, new Color(0.98f, 0.74f, 0.14f, 0.88f * breath), 2.1f, true);
+            DrawPolyline(innerLoop, new Color(1.0f, 0.96f, 0.72f, 0.76f * breath), 1.0f, true);
+            DrawArchGlint(arch, (_pulseTime * 0.16f) % 1f, 0.13f,
+                          new Color(0.98f, 0.78f, 0.18f, 0.74f), new Color(1.0f, 0.98f, 0.86f, 0.94f), 2.1f);
+
+            float[] xs = [15f, W - 15f, W * 0.5f];
+            for (int i = 0; i < xs.Length; i++)
+            {
+                float phase = (_pulseTime * (0.28f + i * 0.07f) + i * 0.37f) % 1f;
+                float y = (H - 14f) - phase * (i == 2 ? 22f : 48f);
+                float a = Mathf.Sin(phase * Mathf.Pi) * 0.88f;
+                var sp = new Vector2(xs[i], y);
+                DrawCircle(sp, 2.2f, new Color(1f, 0.88f, 0.38f, a));
+                DrawCircle(sp, 1.0f, new Color(1f, 0.99f, 0.90f, a));
+            }
+        }
+    }
+
+    /// <summary>
+    /// 纯代码按 SunCourt 几何金属画风在棋子拱顶绘制多棱面切割宝石 + 爪镶底座 + 周期镜面星芒高光闪烁（无翅膀）。
+    /// </summary>
+    private void DrawEvolveTopGem(int evoTier)
+    {
+        bool isSup = evoTier >= 2;
+        Vector2 ctr = new(W * 0.5f, isSup ? 2.5f : 3.2f);
+        float phaseOff = ((Entity?.EntityId ?? 0) % 97) * 1.37f;
+        float tNow = _pulseTime + phaseOff;
+        float breath = 0.74f + 0.26f * Mathf.Sin(tNow * (isSup ? 3.2f : 2.3f));
+
+        // 1) 柔和底层周期呼吸辉光（同步缩小 ~22% 更精致贴合拱顶）
+        if (isSup)
+        {
+            DrawCircle(ctr, 15.5f, new Color(0.68f, 0.38f, 1.0f, 0.24f * breath));
+            DrawCircle(ctr, 10.0f, new Color(0.92f, 0.96f, 1.0f, 0.28f * breath));
+        }
+        else
+        {
+            DrawCircle(ctr, 11.5f, new Color(1.0f, 0.80f, 0.20f, 0.24f * breath));
+        }
+
+        // 2) 八角爪镶金属底座（缩小 ~22%，精致嵌合 7 顶点拱顶不压顶）
+        float bx = isSup ? 10.8f : 8.8f;
+        float by = isSup ? 11.6f : 9.5f;
+        static Vector2[] OctPoly(Vector2 c, float rx, float ry, float k = 0.52f) =>
+        [
+            c + new Vector2(0, -ry),
+            c + new Vector2(rx * k, -ry * k),
+            c + new Vector2(rx, 0),
+            c + new Vector2(rx * k, ry * k),
+            c + new Vector2(0, ry),
+            c + new Vector2(-rx * k, ry * k),
+            c + new Vector2(-rx, 0),
+            c + new Vector2(-rx * k, -ry * k),
+        ];
+
+        var bezelInk = OctPoly(ctr, bx + 1.5f, by + 1.5f, 0.56f);
+        DrawColoredPolygon(bezelInk, SunCourt.Ink);
+
+        var bezelMetal = OctPoly(ctr, bx, by, 0.56f);
+        Color[] bezelCols = isSup
+            ? [new("FFFFFF"), new("E9D5FF"), new("C084FC"), new("7C3AED"), new("4C1D95"), new("6D28D9"), new("C084FC"), new("F5F3FF")]
+            : [new("FFF7C2"), new("FDE047"), new("EAB308"), new("A16207"), new("713F12"), new("92400E"), new("EAB308"), new("FEF08A")];
+        DrawPolygon(bezelMetal, bezelCols);
+        DrawPolyline([..bezelMetal, bezelMetal[0]],
+            isSup ? new Color("F5F3FFDD") : new Color("FFFBEBDD"), 1.0f, true);
+
+        // 内暗槽（衬托宝石通透悬浮感）
+        float gx = isSup ? 8.2f : 6.6f;
+        float gy = isSup ? 8.9f : 7.2f;
+        DrawColoredPolygon(OctPoly(ctr, gx + 0.9f, gy + 0.9f, 0.54f), isSup ? new Color("1E0B38") : new Color("2E1706"));
+
+        // 3) 多棱面切割宝石本体（8 边外冠 + 4/8 个明暗递进切面 + 中央平整台面 + 左上镜面反光）
+        var outerGem = OctPoly(ctr, gx, gy, 0.55f);
+        var tableGem = OctPoly(ctr, gx * 0.52f, gy * 0.52f, 0.55f);
+
+        Color[] crownFacets = isSup
+            ? [
+                new("E0F2FE"), // 上右冰青白
+                new("DDD6FE"), // 右上亮薰衣草
+                new("C084FC"), // 右下紫晶
+                new("7E22CE"), // 下右深紫晶
+                new("4C1D95"), // 下左幽紫
+                new("6D28D9"), // 左下皇室紫
+                new("A78BFA"), // 左上亮紫
+                new("FFFFFF"), // 上左高光白青
+              ]
+            : [
+                new("FEF9C3"), // 上右香槟金
+                new("FDE047"), // 右上明金
+                new("F59E0B"), // 右下琥珀
+                new("B45309"), // 下右深琥珀
+                new("78350F"), // 下左焦糖金
+                new("92400E"), // 左下暗金
+                new("D97706"), // 左上暖金
+                new("FFFBEB"), // 上左高光白金
+              ];
+
+        for (int i = 0; i < 8; i++)
+        {
+            int next = (i + 1) % 8;
+            DrawColoredPolygon([outerGem[i], outerGem[next], tableGem[next], tableGem[i]], crownFacets[i]);
+        }
+
+        // 中央台面渐变（通透明亮）
+        Color[] tableCols = isSup
+            ? [new("FFFFFF"), new("E0F2FE"), new("E9D5FF"), new("C084FC"), new("A855F7"), new("C4B5FD"), new("E0F2FE"), new("FFFFFF")]
+            : [new("FFFFFF"), new("FEF9C3"), new("FDE047"), new("F59E0B"), new("D97706"), new("F59E0B"), new("FEF08A"), new("FFFFFF")];
+        DrawPolygon(tableGem, tableCols);
+
+        // 左上切面镜面反光三角（钻石光泽灵魂）
+        DrawColoredPolygon([tableGem[7], tableGem[0], tableGem[1], ctr + new Vector2(-1.2f, -0.5f)],
+            new Color(1f, 1f, 1f, isSup ? 0.72f : 0.62f));
+
+        // 精细棱面刻线
+        Color ridgeCol = isSup ? new Color(1f, 1f, 1f, 0.52f) : new Color(1f, 0.97f, 0.80f, 0.48f);
+        DrawPolyline([..tableGem, tableGem[0]], ridgeCol, 0.9f, true);
+        for (int i = 0; i < 8; i += 2)
+            DrawLine(outerGem[i], tableGem[i], ridgeCol, 0.85f, true);
+
+        // 4 枚金属小镶爪紧扣四角（同步缩放更精致）
+        Color prongCol = isSup ? new Color("F8FAFC") : new Color("FEF08A");
+        for (int i = 1; i < 8; i += 2)
+        {
+            Vector2 p = outerGem[i];
+            DrawCircle(p, isSup ? 1.45f : 1.25f, SunCourt.Ink);
+            DrawCircle(p, isSup ? 0.95f : 0.80f, prongCol);
+        }
+
+        // 4) 周期镜面四角星芒闪烁（每 ~2.6s / ~2.1s 亮起 0.45s，尺寸同步比例微调）
+        float period = isSup ? 2.1f : 2.6f;
+        float flashDur = 0.45f;
+        float cyc = tNow % period;
+        if (cyc < flashDur)
+        {
+            float u = cyc / flashDur;
+            float env = Mathf.Sin(u * Mathf.Pi);
+            float env2 = env * env;
+            Vector2 sp = ctr + new Vector2(isSup ? 3.2f : 2.5f, isSup ? -3.2f : -2.5f);
+            DrawDiamondSparkle(sp, (isSup ? 10.2f : 7.6f) * (0.45f + 0.55f * env), u * 0.42f, env2,
+                               isSup ? new Color(0.88f, 0.97f, 1f, env2) : new Color(1f, 0.97f, 0.72f, env2));
+        }
+        // 超进化错峰副星芒（左下方切面）
+        if (isSup)
+        {
+            float cyc2 = (tNow + period * 0.48f) % period;
+            if (cyc2 < 0.36f)
+            {
+                float u2 = cyc2 / 0.36f;
+                float env = Mathf.Sin(u2 * Mathf.Pi);
+                Vector2 sp2 = ctr + new Vector2(-3.8f, 2.5f);
+                DrawDiamondSparkle(sp2, 6.4f * (0.45f + 0.55f * env), -u2 * 0.35f, env * env,
+                                   new Color(0.92f, 0.78f, 1f, env * env));
+            }
+        }
+    }
+
+    private void DrawDiamondSparkle(Vector2 center, float radius, float angle, float alpha, Color tint)
+    {
+        if (alpha <= 0.02f || radius <= 0.5f) return;
+        float c = Mathf.Cos(angle), s = Mathf.Sin(angle);
+        Vector2 ax1 = new Vector2(c, s) * radius;
+        Vector2 ax2 = new Vector2(-s, c) * (radius * 0.85f);
+        DrawLine(center - ax1, center + ax1, tint with { A = alpha * 0.95f }, 1.8f);
+        DrawLine(center - ax2, center + ax2, tint with { A = alpha * 0.95f }, 1.8f);
+        DrawLine(center - ax1 * 0.7f, center + ax1 * 0.7f, new Color(1f, 1f, 1f, alpha), 1.0f);
+        DrawLine(center - ax2 * 0.7f, center + ax2 * 0.7f, new Color(1f, 1f, 1f, alpha), 1.0f);
+        DrawCircle(center, radius * 0.24f, new Color(1f, 1f, 1f, alpha));
+    }
+
+    private void DrawArchGlint(Vector2[] poly, float headNorm, float spanNorm, Color outerCol, Color coreCol, float width)
+    {
+        int n = poly.Length;
+        float totalLen = 0f;
+        Span<float> segLen = stackalloc float[n];
+        for (int i = 0; i < n; i++)
+        {
+            segLen[i] = poly[i].DistanceTo(poly[(i + 1) % n]);
+            totalLen += segLen[i];
+        }
+        if (totalLen <= 1f) return;
+
+        const int steps = 8;
+        var pts = new Vector2[steps + 1];
+        for (int s = 0; s <= steps; s++)
+        {
+            float u = headNorm - spanNorm * (1f - s / (float)steps);
+            float d = ((u % 1f) + 1f) % 1f * totalLen;
+            Vector2 pt = poly[0];
+            for (int i = 0; i < n; i++)
+            {
+                if (d <= segLen[i] || i == n - 1)
+                {
+                    float frac = segLen[i] > 0.001f ? d / segLen[i] : 0f;
+                    pt = poly[i].Lerp(poly[(i + 1) % n], Mathf.Clamp(frac, 0f, 1f));
+                    break;
+                }
+                d -= segLen[i];
+            }
+            pts[s] = pt;
+        }
+        DrawPolyline(pts, outerCol, width, true);
+        DrawPolyline(pts[(steps / 2)..], coreCol, width * 0.55f, true);
     }
 
     /// <summary>
@@ -873,7 +1341,7 @@ public partial class BoardUnitWidget : Control
         internal bool Matches(Texture2D actual)
             =>_source.TryGetTarget(out var source)&&ReferenceEquals(source,actual);
     }
-    private static readonly Dictionary<(int, bool, bool), ClippedArtEntry> _clippedCache = new();
+    private static readonly Dictionary<(int, bool, bool, bool), ClippedArtEntry> _clippedCache = new();
 
     /// <summary>
     /// 玩家切换了某卡的立绘版本（原画⇄异画）时调用：
@@ -963,14 +1431,14 @@ public partial class BoardUnitWidget : Control
         return BoardArtRasterizer.CompareWithLegacy(img,art,FitSourceRect(tex.GetSize(),art.Size),poly,SpanAt);
     }
 
-    private static Texture2D GetClippedArt(int cardId, bool isAmulet, bool evolved,Texture2D tex)
+    private static Texture2D GetClippedArt(int cardId, bool isAmulet, bool evolved, Texture2D tex, bool isSuper = false)
     {
-        var key = (cardId, isAmulet, evolved);
+        var key = (cardId, isAmulet, evolved, isSuper);
         if(_clippedCache.TryGetValue(key,out var hit)&&hit.Matches(tex))return hit.Clip;
         using var clipTrace=BattleFrameTrace.Measure("art.boardClipCold");
         if(tex==null)return null;
 
-        if(CanUsePreparedBoardClip())
+        if(!isSuper && CanUsePreparedBoardClip())
         {
             using var prepared=CardArtLoader.TryTakePreparedBoardClip(cardId,tex,isAmulet);
             if(prepared!=null)
@@ -1006,8 +1474,8 @@ public partial class BoardUnitWidget : Control
         using var img=converted;
         if (img == null) { _clippedCache[key] = new ClippedArtEntry(tex,null); return null; }
 
-        var art = OutlineBounds(InnerOutline(isAmulet));
-        var poly = InnerOutline(isAmulet);
+        var poly = InnerOutline(isAmulet, isSuper);
+        var art = OutlineBounds(poly);
         var src = FitSourceRect(tex.GetSize(), art.Size);
 
         // 3 倍超采样（187 号文档 专题一 ②）：
@@ -1064,11 +1532,11 @@ public partial class BoardUnitWidget : Control
         }
     }
 
-    private void DrawArtClippedToOutline(Texture2D tex, Rect2 dst, Rect2 src, bool isAmulet)
+    private void DrawArtClippedToOutline(Texture2D tex, Rect2 dst, Rect2 src, bool isAmulet, bool isSuper = false)
     {
         const int ROW = 2;
         int rows = Mathf.CeilToInt(dst.Size.Y / ROW);
-        var poly = InnerOutline(isAmulet);
+        var poly = InnerOutline(isAmulet, isSuper);
 
         for (int i = 0; i < rows; i++)
         {
@@ -1216,30 +1684,48 @@ public partial class BoardUnitWidget : Control
             };
         }
 
-        // 随从：与 DrawFollowerArch 的 inner 多边形一致，再内缩 2px
+        return InnerOutline(false, false);
+    }
+
+    private static Vector2[] InnerOutline(bool isAmulet, bool isSuper = false)
+    {
+        if (isAmulet)
+        {
+            return new Vector2[]
+            {
+                new(9f, 38f),
+                new(W * 0.24f, 14f),
+                new(W * 0.5f, 8f),
+                new(W * 0.76f, 14f),
+                new(W - 9f, 38f),
+                new(W - 9f, H - 11f),
+                new(9f, H - 11f),
+            };
+        }
+
+        // 随从：与 DrawCardFrame 的 inner 多边形一致，超进化同步外展 SupExpand 确保立绘严丝合缝无黑缝
+        float ex = isSuper ? SupExpand : 0f;
         return new Vector2[]
         {
-            new(9f, 38f),
-            new(W * 0.24f, 14f),
-            new(W * 0.5f, 8f),
-            new(W * 0.76f, 14f),
-            new(W - 9f, 38f),
-            new(W - 9f, H - 11f),
-            new(9f, H - 11f),
+            new(7f - ex, 37f),
+            new(W * 0.24f - ex, 13f),
+            new(W * 0.5f, 7f),
+            new(W * 0.76f + ex, 13f),
+            new(W - 7f + ex, 37f),
+            new(W - 7f + ex, H - 10f),
+            new(7f - ex, H - 10f),
         };
     }
 
-    private void DrawArtwork(Color clanCol, CardDef def, bool isAmulet)
+    private void DrawArtwork(Color clanCol, CardDef def, bool isAmulet, bool isSuper = false)
     {
         using var managedTrace = BattleFrameTrace.MeasureManaged("unit.artwork");
-        // 立绘区域必须是**内框的外接矩形**，不能手写常量。
-        // 之前写死 Rect2(8,14,W-16,H-30)，而内框顶点在 y=7 ——
-        // 拱顶那 7px 根本没画立绘，露出底色，看起来就是「上方有黑色缺口」。
-        var art = OutlineBounds(InnerOutline(isAmulet));
+        var art = OutlineBounds(InnerOutline(isAmulet, isSuper));
 
         // 进化后换进化立绘：Entity.IsEvolved 的用 <id>_e.png，
         // 没有进化立绘的卡回落进化前（LoadEvolved 返回 null）。
-        bool wantEvolved = Entity?.IsEvolved == true;
+        // 进化翻面动画到达 90° 中点前（HideEvolveVisual == true）必须保持进化前立绘，绝不提前换图！
+        bool wantEvolved = !HideEvolveVisual && Entity?.IsEvolved == true;
         var tex = wantEvolved
             ? ShadowverseFan.Ui.CardArtLoader.LoadEvolved(def.CardId)
               ?? ShadowverseFan.Ui.CardArtLoader.Load(def.CardId)
@@ -1274,7 +1760,7 @@ public partial class BoardUnitWidget : Control
             //
             // 行高 2px 足够 —— 棋子只有 96 宽，再细肉眼也看不出阶梯。
             // 预裁切缓存：命中时每帧只剩 1 次 DrawTextureRect。
-            var clipped = GetClippedArt(def.CardId, isAmulet, wantEvolved,tex);
+            var clipped = GetClippedArt(def.CardId, isAmulet, wantEvolved, tex, isSuper);
             if (clipped != null)
             {
                 DrawTextureRect(clipped, art, false);
@@ -1282,14 +1768,14 @@ public partial class BoardUnitWidget : Control
             }
 
             // 缓存不可用（图片读不出来）时退回扫描线，至少不会白块。
-            DrawArtClippedToOutline(tex, art, new Rect2(sx, sy, sw, sh), isAmulet);
+            DrawArtClippedToOutline(tex, art, new Rect2(sx, sy, sw, sh), isAmulet, isSuper);
             return;
         }
 
         // 没有立绘的卡（DIY 卡、新卡）也要按拱形轮廓画，
         // 不能画成一块方形黑底 —— 那样一眼就能看出「这张卡没做」。
         // 逐行裁切到轮廓内，与有立绘的卡保持同一种外形。
-        DrawProceduralArtClipped(clanCol, art, isAmulet);
+        DrawProceduralArtClipped(clanCol, art, isAmulet, isSuper);
     }
 
     /// <summary>
@@ -1298,11 +1784,11 @@ public partial class BoardUnitWidget : Control
     /// 内容用职业色做主调：上暗下亮 + 同心圆纹样，
     /// 让「这是什么职业的随从」在桌面上也能一眼分辨。
     /// </summary>
-    private void DrawProceduralArtClipped(Color clanCol, Rect2 box, bool isAmulet)
+    private void DrawProceduralArtClipped(Color clanCol, Rect2 box, bool isAmulet, bool isSuper = false)
     {
         const int ROW = 2;
         int rows = Mathf.CeilToInt(box.Size.Y / ROW);
-        var poly = InnerOutline(isAmulet);
+        var poly = InnerOutline(isAmulet, isSuper);
 
         Color top = clanCol.Darkened(0.45f).Lerp(new Color("141020"), 0.30f);
         Color bot = clanCol.Darkened(0.20f).Lerp(new Color("0B0F1A"), 0.35f);
@@ -1354,14 +1840,14 @@ public partial class BoardUnitWidget : Control
         return inside;
     }
 
-    private void DrawSwordBadge(Vector2 c, int atk, Font font, Color numCol)
+    private void DrawSwordBadge(Vector2 c, int atk, Font font, Color numCol, int evolveTier = 0)
     {
-        SunCourt.StatBadge(this, c, true, atk, font, numCol);
+        SunCourt.StatBadge(this, c, true, atk, font, numCol, 1f, evolveTier);
     }
 
-    private void DrawShieldBadge(Vector2 c, int life, Font font, Color numCol)
+    private void DrawShieldBadge(Vector2 c, int life, Font font, Color numCol, int evolveTier = 0)
     {
-        SunCourt.StatBadge(this, c, false, life, font, numCol);
+        SunCourt.StatBadge(this, c, false, life, font, numCol, 1f, evolveTier);
     }
 
     /// <summary>徽章轮换计时（秒）。</summary>

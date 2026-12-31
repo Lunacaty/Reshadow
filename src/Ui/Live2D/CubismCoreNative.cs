@@ -207,6 +207,9 @@ public static unsafe class CubismCoreNative
     public static extern byte** csmGetDrawableIds(IntPtr model);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int* csmGetDrawableParentPartIndices(IntPtr model);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern byte* csmGetDrawableConstantFlags(IntPtr model);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]

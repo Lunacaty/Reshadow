@@ -10,12 +10,11 @@ namespace ShadowverseFan.Ui.Battle;
 
 /// <summary>
 /// 战斗顶层全屏主战者进化演出层（无裁切、非阻塞，与随从进化动画完全并发同步播放）：
-///   · Spine 主战者：脱离拱形框并放大，播放自带进化动画（普通进化优先 10_extra_a1..a3，
-///     超进化优先 10_extra_b1..b3；若有 _bg/_beijing 伴生特效则同步叠底播放），
-///     播完后平滑收回到主战者拱形框并恢复 00_idle 待机。
+///   · 一代按情绪表和角色类型播放，二代按敌我侧选择 a/b，普通和超进化共用计数。
+///     切回战场时将同一副骨架交回头像框，剩余动作在框内播完再转待机。
 ///   · 非 Spine 主战者（如罗赛尔 Live2D 或静态立绘）：附带轻度脱框放大与进化辉光，
 ///     并触发拱框内微动反应，安全兼容零报错。
-///   · 我方与敌方进化均支持，敌方主战者同样保持正立放大演出。
+///   · 敌方按原版在拱框内演出。
 /// </summary>
 public partial class LeaderEvolveOverlay : Control
 {
@@ -24,15 +23,20 @@ public partial class LeaderEvolveOverlay : Control
     private const float StartDelaySeconds = 1f / 30f;
     private const float PopInDuration = 0.22f;
     private const float DefaultRetractDuration = 0.50f;
-    private const float FastRetractDuration = 0.20f;
     private const float VideoFadeInDuration = 0.20f;
-    private const float VideoFadeOutDuration = 0.25f;
+    private const float VideoFadeOutDuration = 0.20f;
+    private const float TailFadeOutDuration = 0.20f;
     private const float StaticCutInDuration = 0.96f;
+
+    private float TailFadeAlpha => _totalDuration > 0f
+        ? Math.Clamp((_totalDuration - _elapsed) / TailFadeOutDuration, 0f, 1f)
+        : 1f;
 
     public event Action<string> OnVoiceEvent;
 
-    private int _manualEvoCountAlly;
-    private int _manualEvoCountEnemy;
+    // The director can switch seats between turns. Count by player, even
+    // when the same skin is on both sides of the board.
+    private readonly int[] _manualEvoCounts = new int[2];
 
     private bool _active;
     private bool _isSuper;
@@ -40,6 +44,7 @@ public partial class LeaderEvolveOverlay : Control
     private bool _isGen1CutIn;
     private Gen1BattlePrefabParam _gen1Prefab;
     private bool _gen1HighRank;
+    private bool _gen1NoShift;
     private bool _commitGen1EvolutionOnEnd;
     private Gen2NativePrefabCatalog.Prefab _nativeGen2;
     private Gen2NativePrefabCatalog.Rig _nativeFront,_nativeBack;
@@ -49,12 +54,13 @@ public partial class LeaderEvolveOverlay : Control
     private float _retractDuration = DefaultRetractDuration;
     private SpineParamCatalog.LeaderSpineParam _leaderParam;
     private SpineParamCatalog.BgControllerParam _bgCtrl;
-    private SpineParamCatalog.EvolveVfxSettings _vfxParam;
     private LeaderMedallionWidget _sourceMedallion;
 
     // Spine 演出实例（主角色 + 可选伴生背景特效）
     private SpineCutInRig _mainRig;
     private SpineCutInRig _bgRig;
+    private LeaderWaterImpact _waterImpact;
+    private LeaderTimelineEffectPlayer _extraEffects;
 
     // 外置热加载进化视频（leaders/videos/<id>_evolve.ogv）
     private VideoStreamPlayer _videoPlayer;
@@ -70,6 +76,7 @@ public partial class LeaderEvolveOverlay : Control
     private static Shader _pmaMulShader;
 
     public bool IsPlaying => _active;
+    internal bool HasManuallyEvolved(int playerId) => _manualEvoCounts[playerId] > 0;
 
     public override void _Ready()
     {
@@ -91,7 +98,8 @@ public partial class LeaderEvolveOverlay : Control
     /// 与随从进化动画同一帧并发触发主战者进化演出，并返回本次演出的精确总时长（秒）；
     /// 若该玩家未选主战角色（纯职业纹章），返回 0。
     /// </summary>
-    public float Play(string leaderCharacterId, bool isSuper, bool isEnemy, LeaderMedallionWidget sourceMedallion, bool commitEvolution=true)
+    public float Play(string leaderCharacterId, bool isSuper, int playerId, bool isEnemy,
+        LeaderMedallionWidget sourceMedallion, bool commitEvolution = true)
     {
         StopAndCleanup();
 
@@ -107,9 +115,9 @@ public partial class LeaderEvolveOverlay : Control
         if (def.HasSpineModel)
         {
             // 按原版 EvolveVfx.cs:1584：ManualEvoCount % 3 + 1 顺次轮播 10_extra_a1..a3 / 10_extra_b1..b3
-            int cumulative = (isEnemy ? _manualEvoCountEnemy : _manualEvoCountAlly)+1;
-            if(commitEvolution){if(isEnemy)_manualEvoCountEnemy=cumulative;else _manualEvoCountAlly=cumulative;}
-            int evoIndex=(cumulative-1)%3+1;
+            int cumulative = _manualEvoCounts[playerId] + 1;
+            if (commitEvolution) _manualEvoCounts[playerId] = cumulative;
+            int evoIndex = (cumulative - 1) % 3 + 1;
             string skelStem=Path.GetFileNameWithoutExtension(def.SpineSkelPath)??"";
             string skelDir=Path.GetDirectoryName(def.SpineSkelPath)??"";
             _leaderParam=def.IsGen1Spine?null:SpineParamCatalog.Find(skelStem,skelDir);
@@ -137,21 +145,24 @@ public partial class LeaderEvolveOverlay : Control
             bool bOnly=!def.IsGen1Spine&&data!=null&&
                 data.FindAnimation("10_extra_a1")==null&&data.FindAnimation("10_extra_a2")==null&&
                 data.FindAnimation("10_extra_a3")==null&&data.FindAnimation("10_extra_b1")!=null;
-            if(isEnemy||bOnly||(def.IsGen1Spine&&(def.IsNoEvolveShift||gen1Request.IsIdle)))
+            if (isEnemy || bOnly || gen1Request?.IsIdle == true)
             {
                 float duration=def.IsGen1Spine?(_sourceMedallion?.PlayGen1Request(gen1Request,commitEvolution&&def.IsEvolveSkin)??0f):(_sourceMedallion?.PlayInPlaceEvolveMotion(evoIndex)??0f);
-                GD.Print($"[leader-evolve] route={(isEnemy?"opponent-in-place":bOnly?"degraded-b-only-in-place":"gen1-no-shift-in-place")} id={leaderCharacterId} index={evoIndex} duration={duration:F3}");
+                GD.Print($"[leader-evolve] route={(isEnemy?"opponent-in-place":bOnly?"degraded-b-only-in-place":"gen1-idle-emotion")} id={leaderCharacterId} index={evoIndex} duration={duration:F3}");
                 return duration;
             }
 
             _isGen1CutIn = def.IsGen1Spine;
             _gen1Prefab = def.Gen1BattlePrefab;
-            _gen1HighRank = def.IsHighRank;
-            _vfxParam = _leaderParam?.EvolveVfx;
+            _gen1HighRank = def.IsGen1Spine && def.IsHighRank;
+            _gen1NoShift = def.IsGen1Spine && !_gen1HighRank && def.IsNoEvolveShift;
             _bgCtrl = _leaderParam?.BgController;
 
-            // 彻底根治背景遮挡角色：_bgRig.RootNode.ZIndex = 0，_mainRig.RootNode.ZIndex = 500（且批次节点不再累加 ZIndex）
-            var mainRig = SpineCutInRig.TryCreate(def.SpineSkelPath, def.SpineAtlasPath, isEnemy: false, evoIndex, zIndex: 2, OnVoiceEvent, isGen1: def.IsGen1Spine, param: _leaderParam, gen1Skin: def.Gen1InitialSkinName, gen1Request:gen1Request,native:_nativeFront);
+            // Keep every batch of the background rig below the foreground.
+            bool measureBounds = def.IsGen1Spine && (_gen1Prefab?.FrontMecanim == null || _sourceMedallion?.BattleSpine == null);
+            var mainRig = SpineCutInRig.TryCreate(def.SpineSkelPath, def.SpineAtlasPath, isEnemy: false,
+                evoIndex, zIndex: 2, OnVoiceEvent, def.IsGen1Spine, _leaderParam, def.Gen1InitialSkinName,
+                gen1Request, _nativeFront, measureBounds);
             if (mainRig != null)
             {
                 _mainRig = mainRig;
@@ -170,36 +181,45 @@ public partial class LeaderEvolveOverlay : Control
                     }
                 }
 
-                var staging = _leaderParam?.FindEvolveStaging(mainRig.ChosenAnimName);
-                int delayFrames = def.IsGen1Spine
-                    ? Math.Max(0, def.EvolutionDelayFrame)
-                    : (_vfxParam != null ? Math.Max(0, _vfxParam.StartDelayFrame) : 1);
-                _startDelay = delayFrames / 30f;
-
-                bool fastRetract = !string.Equals(skelStem, "class_100000", StringComparison.OrdinalIgnoreCase)
-                    && (skelStem.Contains("10000", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(skelStem, "class_1105", StringComparison.OrdinalIgnoreCase));
-                float baseRetract = fastRetract ? FastRetractDuration : DefaultRetractDuration;
-                float outOffsetSec = staging != null ? staging.EvolveOutOffsetFrame / 30f : 0f;
-                // BattleLeaderView.EvolutionMotionAsync: default hold 2.5,
-                // optional animation-end hold and original stage offsets.
-                // DelayOutFrame belongs to the separate VFX movement, not
-                // the leader's IntoFrame hold / return duration.
-                _retractDuration = def.IsGen1Spine ? FastRetractDuration
-                    : MathF.Max(.01f,baseRetract+outOffsetSec);
-                float animDur=mainRig.AnimDuration;
-                float hold=def.IsGen1Spine ? MathF.Max(.5f,animDur-_retractDuration)
-                    : staging?.UseAnimationFrameEnd==true ? MathF.Max(.5f,animDur-.5f) : 2.5f;
-                if(!def.IsGen1Spine&&staging!=null)
-                    hold+=staging.EvolveOffsetFrame/30f;
-                _totalDuration=_startDelay+MathF.Max(0f,hold)+_retractDuration;
-                GD.Print($"[leader-evolve] route=cut-in id={leaderCharacterId} index={evoIndex} anim={mainRig.ChosenAnimName} back={_bgRig?.ChosenAnimName??"-"} delay={_startDelay:F3} hold={hold:F3} return={_retractDuration:F3} total={_totalDuration:F3}");
+                float duration = MathF.Max(mainRig.AnimDuration, _bgRig?.AnimDuration ?? 0f);
+                if (duration <= 0f)
+                {
+                    // Some story-only prefabs contain a named clip with no keys.
+                    GD.Print($"[leader-evolve] route=empty-clip id={leaderCharacterId} anim={mainRig.ChosenAnimName}");
+                    StopAndCleanup();
+                    return 0f;
+                }
+                if (def.IsGen1Spine)
+                {
+                    int delayFrames = Math.Max(0, def.EvolutionDelayFrame);
+                    int fps = Engine.MaxFps is > 0 and <= 30 ? 30 : 60;
+                    _startDelay = _gen1HighRank ? .04f : (float)delayFrames / fps;
+                    _retractDuration = MathF.Min(duration, _gen1NoShift ? 0f : _gen1HighRank ? .24f : .30f);
+                    GD.Print($"[leader-frame] {skelStem} high={_gen1HighRank} noShift={_gen1NoShift} outDelay={_startDelay:F3}");
+                }
+                else
+                {
+                    (_startDelay, _retractDuration) = SpineParamCatalog.EvolutionTiming(
+                        skelStem, _leaderParam, mainRig.ChosenAnimName, duration);
+                    if (_bgRig != null) mainRig.FindPortraitPose(_bgRig.AnimDuration);
+                    // External hot-loaded leader particle/timeline effects (matched purely by external pack metadata, zero hardcoded class IDs).
+                    if (_nativeGen2 != null)
+                    {
+                        _waterImpact = LeaderWaterImpact.TryCreate(this, _nativeGen2.ClassId, _nativeFront?.Sha256);
+                        _extraEffects = LeaderTimelineEffectPlayer.TryCreate(this, _nativeGen2.ClassId, _nativeFront?.Sha256, mode: "evolve");
+                    }
+                }
+                // A layered rig swaps the full-screen artwork for its portrait
+                // before the Spine track ends. IntoFrameAsync restores the
+                // mask and disables the backdrop at that point. The same
+                // foreground track finishes in the medallion.
+                _totalDuration = _startDelay + MathF.Min(duration, mainRig.PortraitCue);
+                GD.Print($"[leader-evolve] route=cut-in id={leaderCharacterId} index={evoIndex} anim={mainRig.ChosenAnimName} back={_bgRig?.ChosenAnimName??"-"} delay={_startDelay:F3} front={mainRig.AnimDuration:F3} background={_bgRig?.AnimDuration ?? 0f:F3} return={_retractDuration:F3} total={_totalDuration:F3}");
 
                 _commitGen1EvolutionOnEnd=commitEvolution&&def.IsGen1Spine&&def.IsEvolveSkin;
-                if(_startDelay<=0)_sourceMedallion?.SetPortraitHiddenForCutIn(true);
                 _active = true;
                 Visible = true;
-                UpdateFrameVisual(0f);
+                UpdateFrameVisual();
                 return _totalDuration;
             }
             GD.Print($"[leader-evolve] route=missing-exact-role id={leaderCharacterId} index={evoIndex}");
@@ -231,8 +251,8 @@ public partial class LeaderEvolveOverlay : Control
                 double streamLen = _videoPlayer.GetStreamLength();
                 float dur = (double.IsFinite(streamLen) && streamLen > 0.5)
                     ? (float)streamLen
-                    : 3.2f;
-                _totalDuration = Math.Clamp(dur, 2.8f, 4.0f);
+                    : 5.0f;
+                _totalDuration = Math.Clamp(dur, 2.8f, 6.0f);
 
                 _videoMode = true;
                 _sourceMedallion?.TriggerEvolveReaction();
@@ -267,15 +287,22 @@ public partial class LeaderEvolveOverlay : Control
         return _totalDuration;
     }
 
-    public void StopAndCleanup()
+    public void StopAndCleanup() => Finish(false);
+
+    private void Finish(bool completed)
     {
         if (_sourceMedallion != null && IsInstanceValid(_sourceMedallion))
         {
             if(_commitGen1EvolutionOnEnd)_sourceMedallion.MarkGen1SkinEvolved();
-            _sourceMedallion.SetPortraitHiddenForCutIn(false);
+            _sourceMedallion.SetPortraitHiddenForCutIn(false, animateReturn: completed && _mainRig == null);
+            if (completed) _mainRig?.ReturnToPortrait(_sourceMedallion.BattleSpine, _bgRig);
         }
         _commitGen1EvolutionOnEnd=false;
         _sourceMedallion = null;
+        _waterImpact?.Stop();
+        _waterImpact = null;
+        _extraEffects?.Stop();
+        _extraEffects = null;
 
         if (_mainRig != null)
         {
@@ -299,10 +326,10 @@ public partial class LeaderEvolveOverlay : Control
         _fallbackPortraitTex = null;
         _leaderParam = null;
         _bgCtrl = null;
-        _vfxParam = null;
         _isGen1CutIn = false;
         _gen1Prefab = null;
         _gen1HighRank = false;
+        _gen1NoShift = false;
         _nativeGen2=null;_nativeFront=null;_nativeBack=null;
         _startDelay = StartDelaySeconds;
         _active = false;
@@ -319,20 +346,31 @@ public partial class LeaderEvolveOverlay : Control
         float dt = Math.Clamp((float)delta, 0f, 0.06f);
         _elapsed += dt;
 
+        if (_mainRig != null)
+        {
+            float seconds = MathF.Max(0f, _elapsed - _startDelay);
+            // A value rounded just below a slot key would flash the previous
+            // cinematic drawing in the portrait for one frame.
+            if (_elapsed + .00001f >= _totalDuration && float.IsFinite(_mainRig.PortraitCue))
+                seconds = MathF.Max(seconds, _mainRig.PortraitCue);
+            _mainRig.AdvanceTo(seconds);
+            _bgRig?.AdvanceTo(seconds);
+        }
+
         // 若视频提前播完，加速进入平滑淡出收尾
         if (_videoMode && _videoFinished && _elapsed < _totalDuration - VideoFadeOutDuration)
             _totalDuration = _elapsed + VideoFadeOutDuration;
 
-        if (_elapsed >= _totalDuration)
+        if (_elapsed + .00001f >= _totalDuration)
         {
-            StopAndCleanup();
+            Finish(true);
             return;
         }
 
-        UpdateFrameVisual(dt);
+        UpdateFrameVisual();
     }
 
-    private void UpdateFrameVisual(float dt)
+    private void UpdateFrameVisual()
     {
         Vector2 vpSize = Size.X > 10f && Size.Y > 10f ? Size : GetViewportRect().Size;
         if (vpSize.X <= 10f || vpSize.Y <= 10f) vpSize = new Vector2(1280f, 720f);
@@ -342,93 +380,63 @@ public partial class LeaderEvolveOverlay : Control
         Vector2 focusPos = new(vpSize.X * 0.50f, _isEnemy ? vpSize.Y * 0.46f : vpSize.Y * 0.52f);
 
         ComputeMotionEnvelope(out float expandT, out float alpha);
-        float cameraZoom = ComputeCameraZoom();
 
         Vector2 curCenter = startPos.Lerp(focusPos, expandT);
 
         if (_mainRig != null)
         {
             // 按 docs/274 §3.3 + docs/275 EvolveVfxVariableSettings._startDelayFrame 推进骨骼动画
-            bool started=_elapsed>=_startDelay;
+            bool started = _elapsed + .00001f >= _startDelay;
             _mainRig.RootNode.Visible=started;
             if(_bgRig!=null)_bgRig.RootNode.Visible=started;
             if(!started)return;
             _sourceMedallion?.SetPortraitHiddenForCutIn(true);
-            float animDt=MathF.Max(0f,_elapsed-_startDelay)-MathF.Max(0f,_elapsed-dt-_startDelay);
-            _mainRig.StepAnimation(animDt);
-            _bgRig?.StepAnimation(animDt);
 
             if (_isGen1CutIn)
             {
-                // 一代主战者（Spine 3.8）进化动画围绕自身 setup 包围盒播放：按包围盒自适应缩放脱框居中演出并平滑收回
-                if (_gen1Prefab?.FrontMecanim != null && _sourceMedallion != null)
+                if (_gen1Prefab?.FrontMecanim != null && _sourceMedallion?.BattleSpine is { } portrait)
                 {
-                    // Unity SpineObject.OutOfFrame uses the authored, fixed prefab root
-                    // transform, not the first pose's bounding box. High rank scales in
-                    // place (5.8x/6.5y); other characters offset by AnimationTransform.
-                    // Project into Reshadow's existing flat board, preserving common
-                    // front/back alignment without inventing the original 3D camera.
-                    var front = _gen1Prefab.FrontMecanim;
-                    var anim = _gen1Prefab.AnimationTransform;
-                    float px = MathF.Max(1,_sourceMedallion.Size.Y / 3.749f);
-                    float targetSX = _gen1HighRank ? 5.8f : 6.4f*1.3f*MathF.Abs(anim?.Scale.X??1f);
-                    float targetSY = _gen1HighRank ? 6.5f : 6.4f*1.3f*1.1207f*MathF.Abs(anim?.Scale.Y??1f);
-                    float rootSX = Mathf.Lerp(1f,targetSX,expandT)*1.003125f;
-                    float rootSY = Mathf.Lerp(1f,targetSY,expandT)*1.003125f;
-                    var targetPos = _gen1HighRank ? new Vector3(0,-.02f,-.17f) : new Vector3(3,2,-6)+(anim?.Position??Vector3.Zero);
-                    float rootX = targetPos.X * expandT;
-                    float rootY = Mathf.Lerp(-.02f,targetPos.Y,expandT);
-                    float sx = px*.01f*MathF.Abs(front.Scale.X)*rootSX;
-                    float sy = px*.01f*MathF.Abs(front.Scale.Y)*rootSY;
-                    float offX = startPos.X + (rootX+front.Position.X*rootSX)*px;
-                    float offY = startPos.Y - (rootY+front.Position.Y*rootSY-.1867f)*px;
-                    // The native ordinary cut-in also moves toward camera (z=-6). Our flat stage cannot reproduce that perspective; preserve its upper-screen presentation while keeping the authored motion/scale. 
-                    if (!_gen1HighRank) offY -= vpSize.Y*.29f*expandT;
-                    _mainRig.RenderCurrentPose(sx,offX,offY,alpha,sy);
-                    _bgRig?.RenderCurrentPose(sx,offX,offY,alpha,sy);
+                    // OutFrame opens the mask even if the entire movement was
+                    // authored in the skeleton. In that case the root stays put.
+                    var (scale, origin) = portrait.PortraitProjection(_sourceMedallion.PortraitRectInParent);
+                    float sx = scale, sy = scale;
+                    if (!_gen1NoShift)
+                    {
+                        var front = _gen1Prefab.FrontMecanim;
+                        var anim = _gen1Prefab.AnimationTransform;
+                        float px = MathF.Max(1f, _sourceMedallion.Size.Y / 3.749f);
+                        float rootX = (_gen1HighRank ? 5.8f : 6.4f * 1.3f * MathF.Abs(anim?.Scale.X ?? 1f)) * 1.003125f;
+                        float rootY = (_gen1HighRank ? 6.5f : 6.4f * 1.3f * 1.1207f * MathF.Abs(anim?.Scale.Y ?? 1f)) * 1.003125f;
+                        var pos = _gen1HighRank ? new Vector3(0,-.02f,-.17f) : new Vector3(3,2,-6) + (anim?.Position ?? Vector3.Zero);
+                        var target = startPos + new Vector2(pos.X + front.Position.X * rootX,
+                            .1867f - pos.Y - front.Position.Y * rootY) * px;
+                        // Project ordinary leaders' forward travel onto the flat board.
+                        if (!_gen1HighRank) target.Y += pos.Z * px * Mathf.Sin(Mathf.DegToRad(29f));
+                        origin = origin.Lerp(target, expandT);
+                        sx = Mathf.Lerp(scale, px * .01f * MathF.Abs(front.Scale.X) * rootX, expandT);
+                        sy = Mathf.Lerp(scale, px * .01f * MathF.Abs(front.Scale.Y) * rootY, expandT);
+                    }
+                    float tailFade = TailFadeAlpha;
+                    _mainRig.RenderCurrentPose(sx, origin.X, origin.Y, tailFade, sy);
+                    _bgRig?.RenderCurrentPose(sx, origin.X, origin.Y, tailFade, sy);
                 }
                 else
                 {
                     float baseH = MathF.Max(_mainRig.IdleBoundsH, 120f);
                     float baseW = MathF.Max(_mainRig.IdleBoundsW, 120f);
                     float fullScale = MathF.Min((vpSize.Y * .72f)/baseH,(vpSize.X*.65f)/baseW);
-                    float curScale = fullScale*Mathf.Lerp(.45f,1f,expandT)*cameraZoom;
+                    float curScale = fullScale*Mathf.Lerp(.45f,1f,expandT);
                     float cx = _mainRig.IdleBoundsX+_mainRig.IdleBoundsW*.5f;
                     float cy = _mainRig.IdleBoundsY+_mainRig.IdleBoundsH*.5f;
                     float offX=curCenter.X-cx*curScale,offY=curCenter.Y+cy*curScale;
-                    _mainRig.RenderCurrentPose(curScale,offX,offY,alpha);
-                    _bgRig?.RenderCurrentPose(curScale,offX,offY,alpha);
+                    float rigAlpha = alpha * TailFadeAlpha;
+                    _mainRig.RenderCurrentPose(curScale,offX,offY,rigAlpha);
+                    _bgRig?.RenderCurrentPose(curScale,offX,offY,rigAlpha);
                 }
             }
             else
             {
-                // 二代主骨架与 _bg 共享同一官方 1920×1080 (0, 540) 舞台坐标系与统一 SpineDisplayParam._scale + 运镜倍率！
-                // （不再按 IdleBoundsH 缩小主骨架，彻底根治主骨架内置背景缩成屏幕中央矩形邮票的问题）
-                // SpineDisplayParam.AdjustByParamInHome is not called for battle. Keep
-                // the custom board's common stage mapping, not the unrelated home scale.
-                float stageBase = MathF.Max(vpSize.X / 1920f, vpSize.Y / 1080f);
-                float sharedScale = stageBase * cameraZoom;
-                float sharedOffX = vpSize.X * 0.5f;
-                // 原版 SpineDisplayParam._additionalOffset.y ≈ -0.50 使主骨架 Y=0 锚在屏幕底边略下方，
-                // 兼顾高大角色（如 class_100000 headY=1183）不裁头与常规角色（headY≈520..740）居中展示！
-                float sharedOffY = vpSize.Y * 1.12f;
-
-                // Common flat stage calibration: standard original .15 prefab × .01
-                // asset scale has the previous stage framing. Other skins keep their
-                // exact relative original TRS, rather than forced identical raw units.
-                float nativePixelsPerUnit=sharedScale/(.15f*.01f);
-                _mainRig.RenderCurrentPose(sharedScale,sharedOffX,sharedOffY,alpha,native:_nativeFront,nativePixels:nativePixelsPerUnit);
-
-                if (_bgRig != null)
-                {
-                    // 伴生背景与主骨架严格同缩放、同底边原点 Y=0（仅对极小局部背景做覆盖下限兜底）
-                    float scaleRatio=_leaderParam!=null&&_leaderParam.MainScale>0
-                        ?_leaderParam.BgScale/_leaderParam.MainScale:1f;
-                    float bgScale=sharedScale*scaleRatio;
-                    float bgOffX=sharedOffX,bgOffY=sharedOffY;
-                    float bgAlpha=alpha;
-                    _bgRig.RenderCurrentPose(bgScale,bgOffX,bgOffY,bgAlpha,native:_nativeBack,nativePixels:nativePixelsPerUnit);
-                }
+                DrawGen2Pose(vpSize, expandT);
             }
         }
 
@@ -442,29 +450,45 @@ public partial class LeaderEvolveOverlay : Control
         return new Vector2(vpSize.X * 0.5f, _isEnemy ? 84f : vpSize.Y - 84f);
     }
 
-    /// <summary>
-    /// 复刻原版 EvolveVfx.AspectSpineScalingAsync 两段式平滑推拉运镜：
-    ///   延迟 SpineScaleDelay/60f 后推近至 1.08x（高阶）或 1.05x（普通），收尾前缓落至 1.02x。
-    /// </summary>
-    private float ComputeCameraZoom()
+    private void DrawGen2Pose(Vector2 viewport, float outside)
     {
-        if (_isEnemy) return 1f;
-        float delay = (_vfxParam != null ? Math.Max(0, _vfxParam.SpineScaleDelay) : 4) / 60f;
-        bool skipTween = _vfxParam != null && _vfxParam.IsSkipChangeSpineScaling;
-        float peakZoom = _bgRig != null ? 1.08f : 1.05f;
-        if (_elapsed < delay) return 1f;
-        if (skipTween) return peakZoom;
-
-        float t = _elapsed - delay;
-        float holdEnd = MathF.Max(0.45f, _totalDuration - _retractDuration - delay);
-        if (t < 0.36f)
+        // The supplied AspectSetting defaults both Spine scales to 1. The
+        // field/card camera push is separate from the leader's cut-in layer.
+        // Use one vertical reference for both rigs, even on ultrawide boards.
+        var rect = _sourceMedallion?.PortraitRectInParent ?? new Rect2();
+        float stage = viewport.Y / 1080f;
+        var origin = new Vector2(viewport.X * .5f, viewport.Y + rect.Size.Y * .5f);
+        float pixels = stage / (.15f * .01f);
+        var portrait = _sourceMedallion?.BattleSpine?.BattleProjection(rect);
+        var front = Projection(_nativeFront);
+        if (front is { } p && portrait is { } home && outside < 1f && !float.IsFinite(_mainRig.PortraitCue))
         {
-            float u = Math.Clamp(t / 0.36f, 0f, 1f);
-            float easeOut = 1f - MathF.Pow(1f - u, 3f);
-            return Mathf.Lerp(1f, peakZoom, easeOut);
+            front = new(home.X.Lerp(p.X, outside), home.Y.Lerp(p.Y, outside), home.Origin.Lerp(p.Origin, outside));
         }
-        float u2 = Math.Clamp((t - 0.36f) / MathF.Max(0.3f, holdEnd - 0.36f), 0f, 1f);
-        return Mathf.Lerp(peakZoom, 1.02f, u2);
+        float tailFade = TailFadeAlpha;
+        _mainRig.RenderCurrentPose(stage, origin.X, origin.Y, tailFade, projection: front);
+        _waterImpact?.Draw(_elapsed, origin, pixels);
+        _extraEffects?.Draw(_elapsed, origin, pixels);
+        if (_bgRig == null) return;
+
+        float ratio = _leaderParam?.MainScale > 0f ? _leaderParam.BgScale / _leaderParam.MainScale : 1f;
+        float wipe = _bgCtrl?.MaskScaleAt(_elapsed - _startDelay) ?? 0f;
+        Vector4 mask = wipe > 0f ? new Vector4(_bgCtrl.MaskOffset.X, 1f - _bgCtrl.MaskOffset.Y,
+            wipe * viewport.X / viewport.Y, wipe) : Vector4.Zero;
+        Color edge = _bgCtrl?.UseEmissionColor == true ? _bgCtrl.EmissionColor * _bgCtrl.EmissionPower : Colors.Black;
+        _bgRig.RenderCurrentPose(stage * ratio, origin.X, origin.Y, tailFade, projection: Projection(_nativeBack),
+            mask: mask, edge: new Vector3(edge.R, edge.G, edge.B));
+
+        Gen2NativePrefabCatalog.Projection? Projection(Gen2NativePrefabCatalog.Rig rig)
+        {
+            if (rig == null) return null;
+            var matrix = rig.CutInTransform;
+            var x = matrix.Basis.X;
+            var y = matrix.Basis.Y;
+            float units = rig.AssetScale * pixels;
+            return new(new Vector2(x.X, -x.Y) * units, new Vector2(y.X, -y.Y) * units,
+                origin + new Vector2(matrix.Origin.X, -matrix.Origin.Y) * pixels);
+        }
     }
 
     /// <summary>
@@ -474,7 +498,30 @@ public partial class LeaderEvolveOverlay : Control
     /// </summary>
     private void ComputeMotionEnvelope(out float expandT, out float alpha)
     {
-        float motionElapsed=_mainRig!=null?MathF.Max(0f,_elapsed-_startDelay):_elapsed;
+        if (_isGen1CutIn)
+        {
+            float t = MathF.Max(0f, _elapsed - _startDelay);
+            float remaining = _totalDuration - _elapsed;
+            float into = _retractDuration - remaining;
+            // SpineObject.OutFrame / WaitReturnFrame. Only the backdrop
+            // dims here. The actor stays opaque across both mask changes.
+            float duration = _gen1HighRank ? .24f : .30f;
+            if (into >= duration) expandT = 0f;
+            else if (into > 0f) expandT = 1f - MathF.Pow(2f, 10f * (into / duration - 1f));
+            else expandT = t >= .30f ? 1f : 1f - MathF.Pow(2f, -10f * t / .30f);
+            alpha = Math.Clamp(remaining / .15f, 0f, 1f);
+            return;
+        }
+        if (_mainRig != null)
+        {
+            // Gen2 OutFrame applies its transform immediately. IntoFrameAsync
+            // uses InExpo, restoring the mask and the default root at the end.
+            float remaining = MathF.Max(0, _totalDuration - _elapsed);
+            expandT = remaining >= _retractDuration ? 1f : 1f - MathF.Pow(2f, -10f * remaining / _retractDuration);
+            alpha = 1f;
+            return;
+        }
+        float motionElapsed = _elapsed;
         if (motionElapsed < PopInDuration)
         {
             float u = Math.Clamp(motionElapsed / PopInDuration, 0f, 1f);
@@ -501,27 +548,39 @@ public partial class LeaderEvolveOverlay : Control
 
     public override void _Draw()
     {
-        if (!_active||(_mainRig!=null&&_elapsed<_startDelay)) return;
+        if (!_active || (_mainRig != null && !_mainRig.RootNode.Visible)) return;
 
         Vector2 vpSize = Size.X > 10f && Size.Y > 10f ? Size : GetViewportRect().Size;
         ComputeMotionEnvelope(out float expandT, out float alpha);
+
+        if (_mainRig != null)
+        {
+            // Original EvolveVfx field mask. Do not paint extra discs or
+            // opaque letterbox bands over the authored layers.
+            float t = Math.Clamp((_elapsed - _startDelay) / .15f, 0f, 1f);
+            float exit = Math.Clamp((_totalDuration - _elapsed) / (_isGen1CutIn ? .30f : .70f), 0f, 1f);
+            float opacity = (_isGen1CutIn ? .48f : .70f) * t * t * t * (1 - MathF.Pow(1 - exit, 3f));
+            DrawRect(new Rect2(Vector2.Zero, vpSize), new Color(0f, 0f, 0f, opacity));
+            return;
+        }
 
         Color glowCol = (_bgCtrl != null && _bgCtrl.UseEmissionColor)
             ? _bgCtrl.EmissionColor
             : (_isSuper ? new Color("A855F7") : new Color("F59E0B"));
         Vector2 focusPos = new(vpSize.X * 0.50f, _isEnemy ? vpSize.Y * 0.46f : vpSize.Y * 0.52f);
 
+        float tailFade = TailFadeAlpha;
         // 1) 复刻原版三条管线的战场压暗与柔和暗角（敌方轻量化不压暗全屏）
         if (!_isEnemy)
         {
             float dimIn = Math.Clamp(_elapsed / 0.15f, 0f, 1f);
             float maxDim = _bgRig != null ? 0.68f : 0.48f;
-            float dimAlpha = maxDim * dimIn * alpha;
+            float dimAlpha = maxDim * dimIn * alpha * tailFade;
             if (dimAlpha > 0.005f)
                 DrawRect(new Rect2(Vector2.Zero, vpSize), new Color(0.02f, 0.02f, 0.05f, dimAlpha));
 
             // 柔和暗角（0.5s 淡入）
-            float vigIn = Math.Clamp(_elapsed / 0.50f, 0f, 1f) * alpha;
+            float vigIn = Math.Clamp(_elapsed / 0.50f, 0f, 1f) * alpha * tailFade;
             if (vigIn > 0.005f)
             {
                 float band = vpSize.Y * 0.14f;
@@ -529,21 +588,10 @@ public partial class LeaderEvolveOverlay : Control
                 DrawRect(new Rect2(0, vpSize.Y - band, vpSize.X, band), new Color(0f, 0f, 0f, 0.38f * vigIn));
             }
 
-            // 高阶带 LeaderSkinBgController：复刻 StartProcess() 径向展开辉光环（时长 _processTime）
-            if (_bgCtrl != null && _elapsed < _bgCtrl.ProcessTime)
-            {
-                float u = Math.Clamp(_elapsed / MathF.Max(0.2f, _bgCtrl.ProcessTime), 0f, 1f);
-                float ease = 1f - MathF.Pow(1f - u, 3f);
-                float ringR = Mathf.Lerp(vpSize.Y * 0.15f, vpSize.X * 0.78f, ease);
-                float ringA = (1f - u) * 0.55f * alpha;
-                Vector2 wipeCenter = new(vpSize.X * _bgCtrl.MaskOffset.X, vpSize.Y * (1f - _bgCtrl.MaskOffset.Y));
-                if (ringA > 0.005f)
-                    DrawArc(wipeCenter, ringR, 0f, Mathf.Tau, 48, new Color(glowCol.R, glowCol.G, glowCol.B, ringA), 14f * (1f - u * 0.6f), true);
-            }
         }
 
         // 轻度进化高光衬底（保证与随从进化动画同屏清晰可读）
-        float bgAlpha = (_isEnemy ? 0.18f : 0.24f) * expandT * alpha;
+        float bgAlpha = (_isEnemy ? 0.18f : 0.24f) * expandT * alpha * tailFade;
         if (bgAlpha > 0.005f)
         {
             DrawCircle(focusPos, vpSize.Y * 0.46f, new Color(glowCol.R, glowCol.G, glowCol.B, bgAlpha * 0.55f));
@@ -594,12 +642,11 @@ public partial class LeaderEvolveOverlay : Control
     private sealed class SpineCutInRig : IDisposable
     {
         private SkeletonData _data;
+        private string _assetKey;
+        private AnimationState.TrackEntryEventDelegate _voiceHandler;
         private Skeleton _skeleton;
         private AnimationState _state;
         private bool _useClipping = true;
-        private Bone _trackBone;
-        private float _trackBaseX;
-        private float _trackBaseY;
         private readonly SkeletonClipping _clipper = new();
         private readonly List<CutInBatchNode> _batches = new();
         private float[] _worldVerts = new float[1024];
@@ -608,18 +655,48 @@ public partial class LeaderEvolveOverlay : Control
         public Node2D RootNode { get; private set; }
         public string ChosenAnimName { get; private set; } = "";
         public float AnimDuration { get; private set; } = 2.0f;
+        private float _portraitKey = float.PositiveInfinity;
+        public float PortraitCue => _portraitKey / _state.TimeScale;
+
+        public void FindPortraitPose(float backgroundDuration)
+        {
+            // The bulk slot change in the last third of the backdrop is
+            // authored at different frames on different rigs. Keep the exact
+            // Spine timestamp so the camera and slot change share a frame.
+            // A full reset can key every slot several times (class_100000).
+            // Prefer the key that removes more cinematic layers on a tie.
+            var counts = new Dictionary<float, (int Total, int Hidden)>();
+            float from = backgroundDuration * (2f / 3f) * _state.TimeScale;
+            (int Total, int Hidden) peak = default;
+            foreach (var timeline in _state.GetCurrent(0).Animation.Timelines)
+            {
+                if (timeline is not AttachmentTimeline slots) continue;
+                for (int i = 0; i < slots.Frames.Length; ++i)
+                {
+                    float time = slots.Frames[i];
+                    if (time < from) continue;
+                    counts.TryGetValue(time, out var count);
+                    count.Total++;
+                    if (slots.AttachmentNames[i] == null) count.Hidden++;
+                    counts[time] = count;
+                    if (count.CompareTo(peak) <= 0) continue;
+                    peak = count;
+                    _portraitKey = time;
+                }
+            }
+        }
+
         public float IdleBoundsX { get; private set; }
         public float IdleBoundsY { get; private set; }
         public float IdleBoundsW { get; private set; } = 1000f;
         public float IdleBoundsH { get; private set; } = 1200f;
-        public float AnimBoundsX { get; private set; } = -960f;
-        public float AnimBoundsY { get; private set; } = -540f;
-        public float AnimBoundsW { get; private set; } = 1920f;
-        public float AnimBoundsH { get; private set; } = 1080f;
 
-        public static SpineCutInRig TryCreate(string skelPath, string atlasPath, bool isEnemy, int evoIndex, int zIndex, Action<string> onVoiceEvent = null, bool isGen1 = false, SpineParamCatalog.LeaderSpineParam param = null, string gen1Skin = null, Gen1LeaderMotionPolicy.MotionRequest gen1Request=null,Gen2NativePrefabCatalog.Rig native=null)
+        public static SpineCutInRig TryCreate(string skelPath, string atlasPath, bool isEnemy, int evoIndex,
+            int zIndex, Action<string> onVoiceEvent, bool isGen1, SpineParamCatalog.LeaderSpineParam param,
+            string gen1Skin, Gen1LeaderMotionPolicy.MotionRequest gen1Request, Gen2NativePrefabCatalog.Rig native,
+            bool measureBounds)
         {
-            var rig = LoadBase(skelPath, atlasPath, zIndex, onVoiceEvent, isGen1, false, param, gen1Skin,native);
+            var rig = LoadBase(skelPath, atlasPath, zIndex, onVoiceEvent, isGen1, false, param, gen1Skin, native, measureBounds);
             if (rig == null) return null;
 
             string animName = isGen1?gen1Request?.MotionName:PickEvolveAnimation(rig._data, isEnemy, evoIndex, false);
@@ -665,35 +742,12 @@ public partial class LeaderEvolveOverlay : Control
 
             if(isGen1)SpineViewportWidget.ApplyExactGen1Face(rig._skeleton,gen1Face);
             rig.StartAnimation(animName);
-            rig.MeasureAnimationPeakBounds(animName);
             return rig;
         }
 
-        private void MeasureAnimationPeakBounds(string animName)
-        {
-            if (_skeleton == null || _state == null) return;
-            float[] tmp = Array.Empty<float>();
-            float sampleT = MathF.Min(MathF.Max(AnimDuration * 0.30f, 0.35f), 1.0f);
-            _skeleton.SetToSetupPose();
-            _state.ClearTracks();
-            _state.SetAnimation(0, animName, false);
-            _state.Update(sampleT);
-            _state.Apply(_skeleton);
-            _skeleton.Update(0f);
-            _skeleton.UpdateWorldTransform(Skeleton.Physics.Reset);
-            _skeleton.GetBounds(out float bx, out float by, out float bw, out float bh, ref tmp);
-            if (bw >= 100f && bh >= 100f && !float.IsNaN(bw) && !float.IsNaN(bh))
-            {
-                AnimBoundsX = bx;
-                AnimBoundsY = by;
-                AnimBoundsW = bw;
-                AnimBoundsH = bh;
-            }
-            // 还原回 t=0 准备正式播放
-            StartAnimation(animName);
-        }
-
-        private static SpineCutInRig LoadBase(string skelPath, string atlasPath, int zIndex, Action<string> onVoiceEvent, bool isGen1, bool isBack, SpineParamCatalog.LeaderSpineParam param, string gen1Skin, Gen2NativePrefabCatalog.Rig native)
+        private static SpineCutInRig LoadBase(string skelPath, string atlasPath, int zIndex,
+            Action<string> onVoiceEvent, bool isGen1, bool isBack, SpineParamCatalog.LeaderSpineParam param,
+            string gen1Skin, Gen2NativePrefabCatalog.Rig native, bool measureBounds = false)
         {
             var cached = SpineAssetCache.GetOrLoad(skelPath, atlasPath);
             if (cached == null) return null;
@@ -702,8 +756,11 @@ public partial class LeaderEvolveOverlay : Control
             try
             {
                 rig._data = cached.SkeletonData;
+                rig._assetKey = cached.Key;
                 rig._skeleton = new Skeleton(rig._data);
-                SpineViewportWidget.ApplyPreferredSkin(rig._skeleton, rig._data, isGen1 ? gen1Skin : native?.Skin ?? (isBack ? param?.BgInitialSkinName : param?.InitialSkinName));
+                SpineViewportWidget.ApplyPreferredSkin(rig._skeleton, rig._data,
+                    isGen1 ? gen1Skin : native?.Skin ?? (isBack ? param?.BgInitialSkinName : param?.InitialSkinName),
+                    isGen1 || isBack ? null : Path.GetFileNameWithoutExtension(skelPath));
                 rig._skeleton.ScaleX = (native?.FlipX ?? (isBack ? param?.BgInitialFlipX : param?.MainInitialFlipX)) == true ? -1f : 1f;
                 rig._skeleton.ScaleY = (native?.FlipY ?? (isBack ? param?.BgInitialFlipY : param?.MainInitialFlipY)) == true ? -1f : 1f;
                 rig._useClipping = native?.UseClipping ?? (isBack ? param?.BgUseClipping : param?.MainUseClipping) ?? true;
@@ -712,7 +769,7 @@ public partial class LeaderEvolveOverlay : Control
                 rig._state.TimeScale = MathF.Max(0.01f, native?.TimeScale ?? (isBack ? param?.BgTimeScale : param?.TimeScale) ?? 1f);
                 if (onVoiceEvent != null)
                 {
-                    rig._state.Event += (_, e) =>
+                    rig._voiceHandler = (_, e) =>
                     {
                         if (e?.Data == null || string.IsNullOrEmpty(e.Data.Name)) return;
                         string raw = e.Data.Name;
@@ -720,10 +777,13 @@ public partial class LeaderEvolveOverlay : Control
                         string key = slash >= 0 && slash + 1 < raw.Length ? raw.Substring(slash + 1) : raw;
                         if (!string.IsNullOrEmpty(key)) onVoiceEvent(key);
                     };
+                    rig._state.Event += rig._voiceHandler;
                 }
                 rig.RootNode = new Node2D { ZIndex = zIndex };
 
-                // 先用 00_idle 首帧测算人物本体真实包围盒与主躯干骨骼基准位置
+                // Only a legacy leader with missing prefab data needs
+                // measured bounds. Authored rigs start on their actual clip.
+                if (!measureBounds) return rig;
                 var idle = rig._data.FindAnimation("00_idle")
                         ?? rig._data.FindAnimation("idle")
                         ?? rig._data.FindAnimation("1_JP/00_idle");
@@ -746,13 +806,6 @@ public partial class LeaderEvolveOverlay : Control
                     rig.IdleBoundsH = bh;
                 }
 
-                rig._trackBone = FindPrimaryBodyBone(rig._skeleton);
-                if (rig._trackBone != null)
-                {
-                    rig._trackBaseX = rig._trackBone.WorldX;
-                    rig._trackBaseY = rig._trackBone.WorldY;
-                }
-
                 return rig;
             }
             catch (Exception ex)
@@ -763,40 +816,18 @@ public partial class LeaderEvolveOverlay : Control
             }
         }
 
-        private static Bone FindPrimaryBodyBone(Skeleton skel)
+        public void AdvanceTo(float seconds)
         {
-            string[] exactNames =
-            {
-                "ALL_body", "body_all", "body_1", "body1", "Norma_ALL",
-                "ALL", "all", "ALL_sc_upper", "ALL_X", "body_all_X"
-            };
-            foreach (var name in exactNames)
-            {
-                var b = skel.FindBone(name);
-                if (b != null) return b;
-            }
-            foreach (var b in skel.Bones)
-            {
-                string low = b.Data.Name.ToLowerInvariant();
-                if (low.Contains("body") || low.Contains("waist") || low.Contains("hip") || low.Contains("torso"))
-                    return b;
-            }
-            return skel.RootBone;
-        }
-
-        public void GetBodyDisplacement(out float dx, out float dy)
-        {
-            if (_trackBone == null) { dx = 0f; dy = 0f; return; }
-            dx = _trackBone.WorldX - _trackBaseX;
-            dy = _trackBone.WorldY - _trackBaseY;
-        }
-
-        public void StepAnimation(float dt)
-        {
-            if (_skeleton == null || _state == null) return;
+            // Resolve equality on the actual end key even at non-integral frame rates.
+            // Each rig stops at its own endpoint while its companion continues.
+            var track = _state.GetCurrent(0);
+            float target = seconds + .00001f >= AnimDuration
+                ? track.AnimationEnd : seconds * _state.TimeScale;
+            float dt = (target - track.TrackTime) / _state.TimeScale;
             if (dt > 0f)
             {
                 _state.Update(dt);
+                track.TrackTime = target;
                 _state.Apply(_skeleton);
                 _skeleton.Update(dt);
                 _skeleton.UpdateWorldTransform(Skeleton.Physics.Update);
@@ -839,12 +870,11 @@ public partial class LeaderEvolveOverlay : Control
             return exact!=null&&exact.Duration>.05f?exact.Name:null;
         }
 
-        public void RenderCurrentPose(float scale, float offX, float offY, float globalAlpha, float scaleY = -1f, Gen2NativePrefabCatalog.Rig native=null,float nativePixels=0f)
+        public void RenderCurrentPose(float scale, float offX, float offY, float globalAlpha, float scaleY = -1f,
+            Gen2NativePrefabCatalog.Projection? projection = null, Vector4 mask = default, Vector3 edge = default)
         {
             if(scaleY<=0f)scaleY=scale;
-            Vector2 Map(float x,float y)=>native!=null&&nativePixels>0f
-                ?native.Project(new Vector2(x,y),new Vector2(offX,offY),nativePixels,true)
-                :new Vector2(offX+x*scale,offY-y*scaleY);
+            Vector2 Map(float x,float y) => projection?.Map(x, y) ?? new Vector2(offX+x*scale,offY-y*scaleY);
             if (_skeleton == null || _state == null || RootNode == null || !GodotObject.IsInstanceValid(RootNode))
                 return;
 
@@ -880,14 +910,15 @@ public partial class LeaderEvolveOverlay : Control
                 bool pma;
                 float r, g, b, a;
 
+                // Spine resolves sequence frames and UVs in ComputeWorldVertices, before the texture lookup.
                 if (att is RegionAttachment region)
                 {
+                    EnsureVerts(8);
+                    region.ComputeWorldVertices(slot, _worldVerts, 0, 2);
                     var ar = region.Region as AtlasRegion;
                     tex = ar?.page?.rendererObject as Texture2D;
                     if (tex == null) { _clipper.ClipEnd(slot); continue; }
                     pma = ar.page.pma;
-                    EnsureVerts(8);
-                    region.ComputeWorldVertices(slot, _worldVerts, 0, 2);
                     worldVertsLen = 8;
                     uvs = region.UVs;
                     triangles = QuadTriangles;
@@ -895,13 +926,13 @@ public partial class LeaderEvolveOverlay : Control
                 }
                 else if (att is MeshAttachment mesh)
                 {
+                    worldVertsLen = mesh.WorldVerticesLength;
+                    EnsureVerts(worldVertsLen);
+                    mesh.ComputeWorldVertices(slot, 0, worldVertsLen, _worldVerts, 0, 2);
                     var ar = mesh.Region as AtlasRegion;
                     tex = ar?.page?.rendererObject as Texture2D;
                     if (tex == null) { _clipper.ClipEnd(slot); continue; }
                     pma = ar.page.pma;
-                    worldVertsLen = mesh.WorldVerticesLength;
-                    EnsureVerts(worldVertsLen);
-                    mesh.ComputeWorldVertices(slot, 0, worldVertsLen, _worldVerts, 0, 2);
                     uvs = mesh.UVs;
                     triangles = mesh.Triangles;
                     r = mesh.R; g = mesh.G; b = mesh.B; a = mesh.A;
@@ -993,6 +1024,7 @@ public partial class LeaderEvolveOverlay : Control
                 {
                     // 严格依赖 RootNode 子树顺序（ZIndex=0），彻底杜绝 _bgRig 批次累加 ZIndex 反超 _mainRig 遮挡角色！
                     bNode.ZIndex = 0;
+                    bNode.SetWipe(mask, edge);
                     bNode.QueueRedraw();
                 }
             }
@@ -1021,6 +1053,13 @@ public partial class LeaderEvolveOverlay : Control
             return node;
         }
 
+        public void ReturnToPortrait(SpineViewportWidget portrait, SpineCutInRig back)
+        {
+            if (portrait == null) return;
+            if (_voiceHandler != null) _state.Event -= _voiceHandler;
+            portrait.ResumeAfterCutIn(_assetKey, _skeleton, _state, back?._skeleton, back?._state);
+        }
+
         public void Dispose()
         {
             if (RootNode != null && GodotObject.IsInstanceValid(RootNode))
@@ -1031,7 +1070,6 @@ public partial class LeaderEvolveOverlay : Control
             _data = null;
             _skeleton = null;
             _state = null;
-            _trackBone = null;
         }
     }
 
@@ -1046,6 +1084,15 @@ public partial class LeaderEvolveOverlay : Control
         private BlendMode _appliedBlend = (BlendMode)(-1);
         private bool _appliedPma;
         private bool _appliedHasDark;
+        private Vector4 _lastWipe;
+
+        public void SetWipe(Vector4 mask, Vector3 edge)
+        {
+            if (_lastWipe == mask || Material is not ShaderMaterial shader) return;
+            if (_lastWipe == Vector4.Zero) shader.SetShaderParameter("edge_light", edge);
+            shader.SetShaderParameter("battle_wipe", mask);
+            _lastWipe = mask;
+        }
 
         public void Reset(Texture2D tex, BlendMode blend, bool pma, bool hasDark, Color darkCol)
         {
@@ -1061,6 +1108,7 @@ public partial class LeaderEvolveOverlay : Control
                 _appliedPma = pma;
                 _appliedHasDark = hasDark;
                 Material = ResolveMaterial(blend, pma, hasDark);
+                _lastWipe = Vector4.Zero;
             }
             if (hasDark && Material is ShaderMaterial sm)
             {
@@ -1117,7 +1165,7 @@ public partial class LeaderEvolveOverlay : Control
             return blend switch
             {
                 BlendMode.Additive => new CanvasItemMaterial { BlendMode = CanvasItemMaterial.BlendModeEnum.Add },
-                BlendMode.Multiply => new CanvasItemMaterial { BlendMode = CanvasItemMaterial.BlendModeEnum.Mul },
+                BlendMode.Multiply => SpineViewportWidget.StraightMultiplyMaterial(),
                 BlendMode.Screen => new CanvasItemMaterial { BlendMode = CanvasItemMaterial.BlendModeEnum.Add },
                 _ => null,
             };
@@ -1150,18 +1198,35 @@ public partial class LeaderEvolveOverlay : Control
         }
     }
 
+    // The Unity mask/noise texture IDs are not mapped in the exported
+    // package. Use a soft aperture driven by the original center and curve.
+    private const string WipeCode = """
+            uniform vec4 battle_wipe = vec4(0.0);
+            uniform vec3 edge_light = vec3(0.0);
+            float cover(vec2 uv) {
+                float d = length((uv - battle_wipe.xy) * battle_wipe.zw);
+                return 1.0 - smoothstep(0.39, 0.61, d);
+            }
+            vec4 masked(vec4 c, vec2 uv) {
+                if (battle_wipe.w <= 0.0) return c;
+                float a = cover(uv);
+                return vec4(c.rgb + c.a * edge_light * (1.0 - a), c.a) * a;
+            }
+            """;
+
     private static Shader GetPmaNormalShader() => _pmaNormalShader ??= new Shader
     {
         Code = """
             shader_type canvas_item;
             render_mode blend_premul_alpha, unshaded;
+            """ + WipeCode + """
             varying vec4 v_color;
             void vertex() {
                 v_color = COLOR;
             }
             void fragment() {
                 // 精确 Spine PMA 混合（Normal + Additive 均零除法爆炸、零色块、零变黑）
-                COLOR = texture(TEXTURE, UV) * v_color;
+                COLOR = masked(texture(TEXTURE, UV) * v_color, SCREEN_UV);
             }
             """
     };
@@ -1171,6 +1236,7 @@ public partial class LeaderEvolveOverlay : Control
         Code = """
             shader_type canvas_item;
             render_mode blend_premul_alpha, unshaded;
+            """ + WipeCode + """
             uniform vec3 dark_color = vec3(0.0);
             uniform float slot_alpha = 1.0;
             varying vec4 v_color;
@@ -1181,7 +1247,7 @@ public partial class LeaderEvolveOverlay : Control
                 vec4 t = texture(TEXTURE, UV);
                 vec3 light = t.rgb * v_color.rgb;
                 vec3 dark = max(vec3(0.0), vec3(t.a) - t.rgb) * dark_color * slot_alpha;
-                COLOR = vec4(light + dark, t.a * v_color.a);
+                COLOR = masked(vec4(light + dark, t.a * v_color.a), SCREEN_UV);
             }
             """
     };
@@ -1191,6 +1257,7 @@ public partial class LeaderEvolveOverlay : Control
         Code = """
             shader_type canvas_item;
             render_mode blend_mul, unshaded;
+            """ + WipeCode + """
             varying vec4 v_color;
             void vertex() {
                 v_color = COLOR;
@@ -1198,7 +1265,7 @@ public partial class LeaderEvolveOverlay : Control
             void fragment() {
                 vec4 t = texture(TEXTURE, UV);
                 vec3 rgb = t.a > 0.001 ? clamp(t.rgb / t.a, 0.0, 1.0) : vec3(1.0);
-                float a = clamp(t.a * v_color.a, 0.0, 1.0);
+                float a = clamp(t.a * v_color.a, 0.0, 1.0) * cover(SCREEN_UV);
                 COLOR = vec4(mix(vec3(1.0), rgb * v_color.rgb, a), 1.0);
             }
             """

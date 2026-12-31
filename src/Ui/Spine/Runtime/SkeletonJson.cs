@@ -1220,6 +1220,16 @@ namespace Spine {
 			skeletonData.animations.Add(new Animation(name, timelines, duration));
 		}
 
+		// The 3.8 importer retains the numeric curve and its three optional
+		// normalized handles. A single segment table is shared by X and Y.
+		static bool ReadNormalizedCurve (Dictionary<string, object> key, CurveTimeline timeline, int frame, ref int bezier) {
+			if (!(timeline is IBoneTimeline) || !(key["curve"] is float x)) return false;
+			timeline.normalized38 = true;
+			timeline.SetBezier(bezier++, frame, 0, 0, 0, x, GetFloat(key, "c2", 0),
+				GetFloat(key, "c3", 1), GetFloat(key, "c4", 1), 1, 1);
+			return true;
+		}
+
 		static Timeline ReadTimeline (ref List<object>.Enumerator keyMapEnumerator, CurveTimeline1 timeline, float defaultValue, float scale) {
 			Dictionary<string, object> keyMap = (Dictionary<string, Object>)keyMapEnumerator.Current;
 			float time = GetFloat(keyMap, "time", 0);
@@ -1233,7 +1243,7 @@ namespace Spine {
 				Dictionary<string, object> nextMap = (Dictionary<string, Object>)keyMapEnumerator.Current;
 				float time2 = GetFloat(nextMap, "time", 0);
 				float value2 = GetFloat(nextMap, "value", defaultValue) * scale;
-				if (keyMap.ContainsKey("curve")) {
+				if (keyMap.ContainsKey("curve") && !ReadNormalizedCurve(keyMap, timeline, frame, ref bezier)) {
 					object curve = keyMap["curve"];
 					bezier = ReadCurve(curve, timeline, bezier, frame, 0, time, time2, value, value2, scale);
 				}
@@ -1258,7 +1268,7 @@ namespace Spine {
 				Dictionary<string, object> nextMap = (Dictionary<string, Object>)keyMapEnumerator.Current;
 				float time2 = GetFloat(nextMap, "time", 0);
 				float nvalue1 = GetFloat(nextMap, name1, defaultValue) * scale, nvalue2 = GetFloat(nextMap, name2, defaultValue) * scale;
-				if (keyMap.ContainsKey("curve")) {
+				if (keyMap.ContainsKey("curve") && !ReadNormalizedCurve(keyMap, timeline, frame, ref bezier)) {
 					object curve = keyMap["curve"];
 					bezier = ReadCurve(curve, timeline, bezier, frame, 0, time, time2, value1, nvalue1, scale);
 					bezier = ReadCurve(curve, timeline, bezier, frame, 1, time, time2, value2, nvalue2, scale);

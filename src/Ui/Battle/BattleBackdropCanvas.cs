@@ -13,12 +13,13 @@ internal partial class BattleBackdropCanvas : Control
     private bool _videoReady;
     // Camera-like impact on background pixels ONLY. Controls, aim endpoints,
     // hitboxes and video decoder stay at their existing exact positions.
-    private const float ImpactDuration=.22f;
-    private float _impactElapsed=ImpactDuration,_impactAmplitude;
+    private const float DefaultImpactDuration=.22f;
+    private float _impactDuration=DefaultImpactDuration;
+    private float _impactElapsed=DefaultImpactDuration,_impactAmplitude;
     private Vector2 _impactOffset;
     internal int ImpactShakeCount {get;private set;}
     internal int LastImpactDamage {get;private set;}
-    internal bool ImpactActive=>_impactElapsed<ImpactDuration;
+    internal bool ImpactActive=>_impactElapsed<_impactDuration;
     internal Vector2 ImpactOffset=>_impactOffset;
 
     internal bool PlayDamageImpact(int resolvedDamage)
@@ -26,6 +27,7 @@ internal partial class BattleBackdropCanvas : Control
         if(resolvedDamage<7)return false;
         // A single result beat, not a sum of targets; 7 is already weighty
         // while very large damage never creates an unbounded displacement.
+        _impactDuration=DefaultImpactDuration;
         _impactAmplitude=Mathf.Min(9f,4.5f+(resolvedDamage-7)*.38f);
         _impactElapsed=0;
         LastImpactDamage=resolvedDamage;ImpactShakeCount++;
@@ -33,17 +35,28 @@ internal partial class BattleBackdropCanvas : Control
         return true;
     }
 
+    /// <summary>进化猛砸落地专属屏震（不污染伤害屏震计数）。</summary>
+    internal void PlayEvolveImpact(float amplitude, float duration)
+    {
+        if (amplitude <= 0.1f || duration <= 0.02f) return;
+        _impactDuration = Mathf.Clamp(duration, 0.08f, 0.35f);
+        _impactAmplitude = Mathf.Clamp(amplitude, 1f, 22f);
+        _impactElapsed = 0f;
+        UpdateImpact(0);
+    }
+
     internal void ClearDamageImpact()
     {
-        _impactElapsed=ImpactDuration;_impactAmplitude=0;_impactOffset=Vector2.Zero;
+        _impactDuration=DefaultImpactDuration;
+        _impactElapsed=_impactDuration;_impactAmplitude=0;_impactOffset=Vector2.Zero;
         QueueRedraw();
     }
 
     private void UpdateImpact(float dt)
     {
-        if(_impactElapsed>=ImpactDuration)return;
-        _impactElapsed=Mathf.Min(ImpactDuration,_impactElapsed+Mathf.Max(0,dt));
-        float t=_impactElapsed/ImpactDuration, decay=(1-t)*(1-t);
+        if(_impactElapsed>=_impactDuration)return;
+        _impactElapsed=Mathf.Min(_impactDuration,_impactElapsed+Mathf.Max(0,dt));
+        float t=_impactElapsed/_impactDuration, decay=(1-t)*(1-t);
         // Immediate impulse, short alternating recoil, eased settle.
         _impactOffset=new Vector2(Mathf.Cos(t*15f)*_impactAmplitude,
             Mathf.Sin(t*19f+.6f)*_impactAmplitude*.46f)*decay;
@@ -52,7 +65,7 @@ internal partial class BattleBackdropCanvas : Control
 
     private Rect2 ImpactRect(Rect2 rect,Vector2 viewport)
     {
-        if(_impactElapsed>=ImpactDuration)return rect;
+        if(_impactElapsed>=_impactDuration)return rect;
         // Overscan only during impact, by the actual displacement, so even
         // tightly fitted profiles cannot expose a viewport edge.
         Vector2 offset=_impactOffset*new Vector2(viewport.X/1280f,viewport.Y/720f);
@@ -207,7 +220,7 @@ internal partial class BattleBackdropCanvas : Control
         // The screen edges echo the same single decay envelope, behind UI.
         if(ImpactActive)
         {
-            float t=_impactElapsed/ImpactDuration,fade=(1f-t)*(1f-t);
+            float t=_impactElapsed/_impactDuration,fade=(1f-t)*(1f-t);
             var edge=new Color(.94f,.81f,.56f,.28f*fade);
             var transparent=new Color(edge,0f);
             float width=(12f+_impactAmplitude)*sx;

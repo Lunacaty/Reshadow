@@ -1,0 +1,37 @@
+{
+  "Version": 3,
+  "FileReferences": {
+    "Moc": "carmilla.moc3",
+    "Textures": [
+      "carmilla.4096/texture_00.png"
+    ],
+    "DisplayInfo": "carmilla.cdi3.json",
+    "Physics": "carmilla.physics3.json",
+    "Motions": {
+      "Idle": [
+        {
+          "File": "animations/carmilla_idle.motion3.json",
+          "FadeInTime": 0.35,
+          "FadeOutTime": 0.42
+        }
+      ]
+    }
+  },
+  "Groups": [
+    {
+      "Target": "Parameter",
+      "Name": "EyeBlink",
+      "Ids": [
+        "ParamEyeLOpen",
+        "ParamEyeROpen"
+      ]
+    },
+    {
+      "Target": "Parameter",
+      "Name": "LipSync",
+      "Ids": [
+        "ParamMouthOpenY"
+      ]
+    }
+  ]
+}

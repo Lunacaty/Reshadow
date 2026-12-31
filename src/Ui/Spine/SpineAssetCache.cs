@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading.Tasks;
 using Godot;
 using Spine;
 
@@ -28,6 +30,45 @@ public static class SpineAssetCache
     private static readonly object SyncLock = new();
     private static readonly Dictionary<string, CachedAsset> Map = new(StringComparer.OrdinalIgnoreCase);
     private static readonly LinkedList<string> Lru = new();
+    private static readonly ConcurrentDictionary<string, (Image img, int origW, int origH, bool hasMipmaps)> PrewarmedImages
+        = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, byte> PrewarmInFlight = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 在后台线程预先解码 Spine 图集 PNG、4K 缩放、合通道 (_A.png) 与生成 Mipmaps，
+    /// 进入对局时主线程只需极快完成 GPU 纹理上传，大幅消除开局卡顿。
+    /// </summary>
+    public static void PrewarmAtlasAsync(string atlasPath)
+    {
+        if (string.IsNullOrWhiteSpace(atlasPath) || !File.Exists(atlasPath)) return;
+        string fullAtlas = Path.GetFullPath(atlasPath);
+        if (!PrewarmInFlight.TryAdd(fullAtlas, 1)) return;
+
+        Task.Run(() =>
+        {
+            try
+            {
+                string dir = Path.GetDirectoryName(fullAtlas) ?? "";
+                foreach (string rawLine in File.ReadLines(fullAtlas))
+                {
+                    string line = rawLine.Trim();
+                    if (line.Length == 0 || !line.EndsWith(".png", StringComparison.OrdinalIgnoreCase)) continue;
+                    string texPath = Path.Combine(dir, line);
+                    string file = Path.GetFileName(texPath);
+                    if (!File.Exists(texPath) && (file == "class_3308_Multiply.png" || file == "class_500310_Multiply.png"))
+                        texPath = Path.Combine(dir, file.Replace("_Multiply.png", ".png"));
+                    if (!File.Exists(texPath) || PrewarmedImages.ContainsKey(texPath)) continue;
+                    // 限制预热缓存上限避免占过多内存
+                    if (PrewarmedImages.Count >= 6) break;
+                    var decoded = SharedTextureLoader.DecodePageImageOffThread(texPath, generateMipmaps: true);
+                    if (decoded.img != null)
+                        PrewarmedImages[texPath] = decoded;
+                }
+            }
+            catch { }
+            finally { PrewarmInFlight.TryRemove(fullAtlas, out _); }
+        });
+    }
 
     public static CachedAsset GetOrLoad(string skelPath, string atlasPath)
     {
@@ -67,10 +108,7 @@ public static class SpineAssetCache
             {
                 string rawJson = File.ReadAllText(skelPath);
                 bool convertedFrom3x = Spine38JsonUpgrader.IsSpine38Json(rawJson);
-                string jsonText = convertedFrom3x ? Spine38JsonUpgrader.UpgradeTo42(rawJson) : rawJson;
-                var reader = new SkeletonJson(new AtlasAttachmentLoader(atlas)) { Scale = 1.0f };
-                using var sr = new StringReader(jsonText);
-                data = reader.ReadSkeletonData(sr);
+                bool legacy38 = false;
                 if (convertedFrom3x)
                 {
                     // IsSpine38Json also accepts older 3.x files. Enable this narrowly
@@ -78,9 +116,14 @@ public static class SpineAssetCache
                     int header = rawJson.IndexOf("\"spine\"", StringComparison.Ordinal);
                     int colon = rawJson.IndexOf(':', header);
                     int versionQuote = rawJson.IndexOf('"', colon);
-                    data.Legacy38RawBoneUpdates = rawJson.AsSpan(versionQuote + 1)
+                    legacy38 = rawJson.AsSpan(versionQuote + 1)
                         .StartsWith("3.8.", StringComparison.Ordinal);
                 }
+                string jsonText = convertedFrom3x ? Spine38JsonUpgrader.UpgradeTo42(rawJson, legacy38) : rawJson;
+                var reader = new SkeletonJson(new AtlasAttachmentLoader(atlas)) { Scale = 1.0f };
+                using var sr = new StringReader(jsonText);
+                data = reader.ReadSkeletonData(sr);
+                data.Legacy38RawBoneUpdates = legacy38;
             }
             else
             {
@@ -175,59 +218,28 @@ public static class SpineAssetCache
             }
             try
             {
-                byte[] bytes = File.ReadAllBytes(path);
-                using var img = new Image();
-                if (img.LoadPngFromBuffer(bytes) != Error.Ok) return;
-
-                int origW = img.GetWidth();
-                int origH = img.GetHeight();
-                string alphaPath = Path.Combine(
-                    Path.GetDirectoryName(path) ?? "",
-                    Path.GetFileNameWithoutExtension(path) + "_A.png");
-                bool separateAlpha = File.Exists(alphaPath);
-                // Gen1 separate straight RGB and alpha pages retain 4x the art
-                // texels of the old 2K cap, but 8K sources are still capped at 4K.
-                int maxDim = separateAlpha ? MaxSplitAlphaTextureDim : MaxTextureDim;
-                if (origW > maxDim || origH > maxDim)
+                Image finalImg;
+                int origW, origH;
+                if (PrewarmedImages.TryRemove(path, out var pre) && pre.img != null)
                 {
-                    float k = (float)maxDim / Math.Max(origW, origH);
-                    int nw = Math.Max(64, (int)MathF.Round(origW * k));
-                    int nh = Math.Max(64, (int)MathF.Round(origH * k));
-                    img.Resize(nw, nh, Image.Interpolation.Bilinear);
+                    finalImg = pre.img;
+                    origW = pre.origW;
+                    origH = pre.origH;
+                    if (!page.pma && !pre.hasMipmaps) finalImg.GenerateMipmaps();
+                }
+                else
+                {
+                    var decoded = DecodePageImageOffThread(path, generateMipmaps: !page.pma);
+                    if (decoded.img == null) return;
+                    finalImg = decoded.img;
+                    origW = decoded.origW;
+                    origH = decoded.origH;
                 }
 
-                // 一代主战者采用独立灰度 Alpha 通道贴图 (<name>_A.png)：合并 R 通道到主贴图 Alpha
-                Image finalImg = img;
-                Image composited = null;
-                if (separateAlpha)
-                {
-                    using var alphaImg = new Image();
-                    if (alphaImg.LoadPngFromBuffer(File.ReadAllBytes(alphaPath)) == Error.Ok)
-                    {
-                        int tw = img.GetWidth();
-                        int th = img.GetHeight();
-                        if (alphaImg.GetWidth() != tw || alphaImg.GetHeight() != th)
-                            alphaImg.Resize(tw, th, Image.Interpolation.Bilinear);
-
-                        if (img.GetFormat() != Image.Format.Rgba8) img.Convert(Image.Format.Rgba8);
-                        if (alphaImg.GetFormat() != Image.Format.Rgba8) alphaImg.Convert(Image.Format.Rgba8);
-
-                        byte[] rgbData = img.GetData();
-                        byte[] alpData = alphaImg.GetData();
-                        int len = Math.Min(rgbData.Length, alpData.Length);
-                        for (int i = 0; i + 3 < len; i += 4)
-                            rgbData[i + 3] = alpData[i]; // _A.png 灰度值在 R 通道
-
-                        composited = Image.CreateFromData(tw, th, false, Image.Format.Rgba8, rgbData);
-                        finalImg = composited;
-                    }
-                }
-
-                if (!page.pma) finalImg.GenerateMipmaps();
                 var tex = ImageTexture.CreateFromImage(finalImg);
-                composited?.Dispose();
+                finalImg.Dispose();
                 page.rendererObject = tex;
-                _loadedPages[path]=(tex,origW,origH);
+                _loadedPages[path] = (tex, origW, origH);
                 // 保持 atlas 原始逻辑宽高（若 atlas 未声明才填实际值），避免影响任何像素坐标计算
                 if (page.width <= 0) page.width = origW;
                 if (page.height <= 0) page.height = origH;
@@ -236,6 +248,60 @@ public static class SpineAssetCache
             {
                 GD.PushWarning($"[SpineCache] 贴图加载失败 ({path}): {ex.Message}");
             }
+        }
+
+        internal static (Image img, int origW, int origH, bool hasMipmaps) DecodePageImageOffThread(string path, bool generateMipmaps)
+        {
+            byte[] bytes = File.ReadAllBytes(path);
+            var img = new Image();
+            if (img.LoadPngFromBuffer(bytes) != Error.Ok)
+            {
+                img.Dispose();
+                return (null, 0, 0, false);
+            }
+
+            int origW = img.GetWidth();
+            int origH = img.GetHeight();
+            string alphaPath = Path.Combine(
+                Path.GetDirectoryName(path) ?? "",
+                Path.GetFileNameWithoutExtension(path) + "_A.png");
+            bool separateAlpha = File.Exists(alphaPath);
+            int maxDim = separateAlpha ? MaxSplitAlphaTextureDim : MaxTextureDim;
+            if (origW > maxDim || origH > maxDim)
+            {
+                float k = (float)maxDim / Math.Max(origW, origH);
+                int nw = Math.Max(64, (int)MathF.Round(origW * k));
+                int nh = Math.Max(64, (int)MathF.Round(origH * k));
+                img.Resize(nw, nh, Image.Interpolation.Bilinear);
+            }
+
+            Image finalImg = img;
+            if (separateAlpha)
+            {
+                using var alphaImg = new Image();
+                if (alphaImg.LoadPngFromBuffer(File.ReadAllBytes(alphaPath)) == Error.Ok)
+                {
+                    int tw = img.GetWidth();
+                    int th = img.GetHeight();
+                    if (alphaImg.GetWidth() != tw || alphaImg.GetHeight() != th)
+                        alphaImg.Resize(tw, th, Image.Interpolation.Bilinear);
+
+                    if (img.GetFormat() != Image.Format.Rgba8) img.Convert(Image.Format.Rgba8);
+                    if (alphaImg.GetFormat() != Image.Format.Rgba8) alphaImg.Convert(Image.Format.Rgba8);
+
+                    byte[] rgbData = img.GetData();
+                    byte[] alpData = alphaImg.GetData();
+                    int len = Math.Min(rgbData.Length, alpData.Length);
+                    for (int i = 0; i + 3 < len; i += 4)
+                        rgbData[i + 3] = alpData[i];
+
+                    finalImg = Image.CreateFromData(tw, th, false, Image.Format.Rgba8, rgbData);
+                    img.Dispose();
+                }
+            }
+
+            if (generateMipmaps) finalImg.GenerateMipmaps();
+            return (finalImg, origW, origH, generateMipmaps);
         }
 
         public void Unload(object texture)

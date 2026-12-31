@@ -1,0 +1,37 @@
+{
+  "Version": 3,
+  "FileReferences": {
+    "Moc": "velary.moc3",
+    "Textures": [
+      "velary.4096/texture_00.png"
+    ],
+    "DisplayInfo": "velary.cdi3.json",
+    "Physics": "velary.physics3.json",
+    "Motions": {
+      "Idle": [
+        {
+          "File": "animations/velary_idle.motion3.json",
+          "FadeInTime": 0.4,
+          "FadeOutTime": 0.42
+        }
+      ]
+    }
+  },
+  "Groups": [
+    {
+      "Target": "Parameter",
+      "Name": "EyeBlink",
+      "Ids": [
+        "ParamEyeLOpen",
+        "ParamEyeROpen"
+      ]
+    },
+    {
+      "Target": "Parameter",
+      "Name": "LipSync",
+      "Ids": [
+        "ParamMouthOpenY"
+      ]
+    }
+  ]
+}

@@ -297,7 +297,7 @@ public partial class TopLeftCardActionPanel : Control
 
         int currentCost = _ctrl.State.EffectiveCost(entity);
         string stat = def.Kind == CardKind.Follower
-            ? $"费用 {currentCost}  |  ⚔ {entity.Attack}  |  【盾】{entity.Life}/{entity.MaxLife}"
+            ? $"费用 {currentCost}  |  ⚔ {def.BaseAttack}  |  【盾】{def.BaseLife}"
             : $"费用 {currentCost}  |  {def.Kind}";
 
         // 兵种显示**运行时实体**的完整列表，不是卡面印刷的那一个。

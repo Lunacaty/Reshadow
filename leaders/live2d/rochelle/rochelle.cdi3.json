@@ -102,11 +102,6 @@
       "Name": "嘴巴开合"
     },
     {
-      "Id": "ParamCheek",
-      "GroupId": "",
-      "Name": "脸颊泛红"
-    },
-    {
       "Id": "ParamBodyAngleX",
       "GroupId": "",
       "Name": "身体旋转 X"
@@ -157,54 +152,14 @@
       "Name": "马尾摇动 2"
     },
     {
-      "Id": "ParamTailRSwing1",
-      "GroupId": "",
-      "Name": "马尾 R 1"
-    },
-    {
-      "Id": "ParamTailRSwing2",
-      "GroupId": "",
-      "Name": "马尾 R 2"
-    },
-    {
-      "Id": "ParamTailLSwing1",
-      "GroupId": "",
-      "Name": "马尾 L 1"
-    },
-    {
-      "Id": "ParamTailLSwing2",
-      "GroupId": "",
-      "Name": "马尾 L 2"
-    },
-    {
       "Id": "ParamPendantSwing",
       "GroupId": "",
       "Name": "挂件摇动"
     },
     {
-      "Id": "ParamEarTwitchR",
-      "GroupId": "",
-      "Name": "右耳微动"
-    },
-    {
-      "Id": "ParamEarTwitchL",
-      "GroupId": "",
-      "Name": "左耳微动"
-    },
-    {
       "Id": "ParamRibbonSwing",
       "GroupId": "",
       "Name": "领结摇动"
-    },
-    {
-      "Id": "ParamCoatFlap1",
-      "GroupId": "",
-      "Name": "衣摆翻领 1"
-    },
-    {
-      "Id": "ParamCoatFlap2",
-      "GroupId": "",
-      "Name": "衣摆翻领 2"
     },
     {
       "Id": "ParamSkirtSwing1",
@@ -215,71 +170,6 @@
       "Id": "ParamSkirtSwing2",
       "GroupId": "",
       "Name": "裙摆摇动 2"
-    },
-    {
-      "Id": "ParamRearNear",
-      "GroupId": "",
-      "Name": "后发根段惯性"
-    },
-    {
-      "Id": "ParamRearBridge",
-      "GroupId": "",
-      "Name": "后发桥段惯性"
-    },
-    {
-      "Id": "ParamRear1",
-      "GroupId": "",
-      "Name": "后发中段惯性"
-    },
-    {
-      "Id": "ParamRear2",
-      "GroupId": "",
-      "Name": "后发末梢惯性"
-    },
-    {
-      "Id": "ParamAhoge",
-      "GroupId": "",
-      "Name": "呆毛弹跳"
-    },
-    {
-      "Id": "ParamClothX",
-      "GroupId": "",
-      "Name": "衣身横向弹性"
-    },
-    {
-      "Id": "ParamClothY",
-      "GroupId": "",
-      "Name": "衣身纵向弹性"
-    },
-    {
-      "Id": "ParamJellyX",
-      "GroupId": "",
-      "Name": "虹膜果冻横向"
-    },
-    {
-      "Id": "ParamJellyYR",
-      "GroupId": "",
-      "Name": "右虹膜果冻纵向"
-    },
-    {
-      "Id": "ParamJellyYL",
-      "GroupId": "",
-      "Name": "左虹膜果冻纵向"
-    },
-    {
-      "Id": "ParamFlickR",
-      "GroupId": "",
-      "Name": "右眼尾微颤"
-    },
-    {
-      "Id": "ParamFlickL",
-      "GroupId": "",
-      "Name": "左眼尾微颤"
-    },
-    {
-      "Id": "ParamCurlSmile",
-      "GroupId": "",
-      "Name": "呆毛微笑联动"
     },
     {
       "Id": "ParamA",
@@ -310,77 +200,72 @@
       "Id": "ParamSilence",
       "GroupId": "",
       "Name": "Voice Silence"
+    },
+    {
+      "Id": "ParamHairBack",
+      "GroupId": "",
+      "Name": "发梢风向"
+    },
+    {
+      "Id": "ParamWristR",
+      "GroupId": "",
+      "Name": "右手腕"
+    },
+    {
+      "Id": "ParamWristL",
+      "GroupId": "",
+      "Name": "左手腕"
     }
   ],
   "ParameterGroups": [],
   "Parts": [
     {
-      "Id": "PartRoot",
-      "Name": "PartRoot"
+      "Id": "PartRig",
+      "Name": "Rig"
     },
     {
-      "Id": "Part_arm_L",
-      "Name": "Part_arm_L"
+      "Id": "PartHair",
+      "Name": "Hair"
     },
     {
-      "Id": "Part_arm_R",
-      "Name": "Part_arm_R"
+      "Id": "PartGown",
+      "Name": "Gown"
     },
     {
-      "Id": "Part_back_hair",
-      "Name": "Part_back_hair"
+      "Id": "PartSleeves",
+      "Name": "Sleeves"
     },
     {
-      "Id": "Part_brow_L",
-      "Name": "Part_brow_L"
+      "Id": "PartBody",
+      "Name": "Body"
     },
     {
-      "Id": "Part_brow_R",
-      "Name": "Part_brow_R"
+      "Id": "PartFace",
+      "Name": "Face"
     },
     {
-      "Id": "Part_eye_L",
-      "Name": "Part_eye_L"
+      "Id": "PartEyeR",
+      "Name": "EyeR"
     },
     {
-      "Id": "Part_eye_R",
-      "Name": "Part_eye_R"
+      "Id": "PartEyeL",
+      "Name": "EyeL"
     },
     {
-      "Id": "Part_face",
-      "Name": "Part_face"
+      "Id": "PartMouth",
+      "Name": "Mouth"
     },
     {
-      "Id": "Part_front_hair",
-      "Name": "Part_front_hair"
+      "Id": "PartJewelry",
+      "Name": "Jewelry"
     },
     {
-      "Id": "Part_leg_L",
-      "Name": "Part_leg_L"
+      "Id": "PartBangs",
+      "Name": "Bangs"
     },
     {
-      "Id": "Part_leg_R",
-      "Name": "Part_leg_R"
-    },
-    {
-      "Id": "Part_neck",
-      "Name": "Part_neck"
-    },
-    {
-      "Id": "Part_shirt",
-      "Name": "Part_shirt"
-    },
-    {
-      "Id": "Part_side_hair_L",
-      "Name": "Part_side_hair_L"
-    },
-    {
-      "Id": "Part_side_hair_R",
-      "Name": "Part_side_hair_R"
-    },
-    {
-      "Id": "Part_skirt",
-      "Name": "Part_skirt"
+      "Id": "PartSideHair",
+      "Name": "SideHair"
     }
   ],
   "CombinedParameters": [

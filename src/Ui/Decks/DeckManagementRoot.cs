@@ -20,19 +20,55 @@ public partial class DeckManagementRoot : Control
 {
     private GameSessionStore _store;
     private Control _current;
+    private AudioStreamPlayer _bgmPlayer;
+    private Settings.GameSettings _settings;
 
     public override void _Ready()
     {
         SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
-        // 代码启动兜底：在根 Control 启用 LinearWithMipmapsAnisotropic 并向全树继承，且确保主视口启用 LinearWithMipmaps
-        GetViewport().CanvasItemDefaultTextureFilter = Viewport.DefaultCanvasItemTextureFilter.LinearWithMipmaps;
+        // 代码启动兜底：主视口在非 GLES3 渲染器下显式开启 4x MSAA + LinearWithMipmaps，根 Control 启用各向异性过滤并向全树继承
+        var vp = GetViewport();
+        if (RenderingServer.GetCurrentRenderingMethod() != "gl_compatibility")
+            vp.Msaa2D = Viewport.Msaa.Msaa4X;
+        vp.CanvasItemDefaultTextureFilter = Viewport.DefaultCanvasItemTextureFilter.LinearWithMipmaps;
         TextureFilter = TextureFilterEnum.LinearWithMipmapsAnisotropic;
 
+        var userArgs = OS.GetCmdlineUserArgs();
+        bool isFixedShot = Array.Exists(userArgs,
+            a => a.Contains("shot", StringComparison.OrdinalIgnoreCase)
+              || a.Contains("resize", StringComparison.OrdinalIgnoreCase)
+              || a.Contains("evolve-preview", StringComparison.OrdinalIgnoreCase)
+              || a.Contains("gen-leader-thumbs", StringComparison.OrdinalIgnoreCase));
+
+        // 正常桌面启动时，若仍为默认 1280×720 小窗且屏幕 >= 1080p，自动升级为高清窗口并居中
+        if (!isFixedShot && DisplayServer.GetName() != "headless")
+        {
+            var curWin = DisplayServer.WindowGetSize();
+            int scr = DisplayServer.WindowGetCurrentScreen();
+            var scrSize = DisplayServer.ScreenGetSize(scr);
+            if (curWin.X <= 1280 && curWin.Y <= 720 && scrSize.X >= 1920 && scrSize.Y >= 1080)
+            {
+                var usable = DisplayServer.ScreenGetUsableRect(scr);
+                var wanted = (scrSize.X >= 2560 && scrSize.Y >= 1440)
+                    ? new Vector2I(1920, 1080)
+                    : new Vector2I(1600, 900);
+                var target = new Vector2I(
+                    Mathf.Min(wanted.X, Mathf.Max(1280, usable.Size.X - 24)),
+                    Mathf.Min(wanted.Y, Mathf.Max(720, usable.Size.Y - 48)));
+                DisplayServer.WindowSetSize(target);
+                DisplayServer.WindowSetPosition(usable.Position + (usable.Size - target) / 2);
+            }
+        }
+
         // 正常游玩开启 VSync + 60fps 上限，为录屏编码器（OBS/QQ/NVENC）留足 GPU 队列余量，避免高刷屏空跑占满 OpenGL 管线
-        bool isBench = Array.Exists(OS.GetCmdlineUserArgs(),
+        bool isBench = Array.Exists(userArgs,
             a => a.Contains("bench", StringComparison.OrdinalIgnoreCase)
               || a.Contains("trace", StringComparison.OrdinalIgnoreCase));
-        if (!isBench)
+        // 加载并应用持久化游戏设置（音量、全屏、VSync、帧率上限）
+        _settings = Settings.GameSettings.Load();
+        if (!isBench && !isFixedShot)
+            _settings.ApplyDisplay(allowWindowMode: true);
+        else if (!isBench)
         {
             DisplayServer.WindowSetVsyncMode(DisplayServer.VSyncMode.Enabled);
             Engine.MaxFps = 60;
@@ -52,6 +88,7 @@ public partial class DeckManagementRoot : Control
         {
             _store.Initialize();
             Battle.BattleFxProfiles.WarmDiyProfiles();
+            Live2D.LeaderPortraitRegistry.PrewarmCatalogsAsync();
         }
         catch (Exception ex)
         {
@@ -60,6 +97,46 @@ public partial class DeckManagementRoot : Control
         }
 
         ShowMainMenu();
+        if (!isFixedShot && DisplayServer.GetName() != "headless")
+            StartBgm();
+    }
+
+    /// <summary>外部热加载循环爵士 BGM（music/midnight_parlor.ogg）。</summary>
+    private void StartBgm()
+    {
+        try
+        {
+            string exeDir = System.IO.Path.GetDirectoryName(OS.GetExecutablePath()) ?? "";
+            string resDir = ProjectSettings.GlobalizePath("res://");
+            string[] candidates =
+            {
+                System.IO.Path.Combine(exeDir, "music", "midnight_parlor.ogg"),
+                System.IO.Path.Combine(resDir, "music", "midnight_parlor.ogg"),
+                System.IO.Path.Combine(resDir, "build", "music", "midnight_parlor.ogg"),
+            };
+            string found = Array.Find(candidates, System.IO.File.Exists);
+            if (string.IsNullOrEmpty(found)) return;
+
+            var stream = AudioStreamOggVorbis.LoadFromFile(found);
+            if (stream == null) return;
+            stream.Loop = true;
+
+            _bgmPlayer = new AudioStreamPlayer
+            {
+                Name = "GlobalBgmPlayer",
+                Stream = stream,
+                VolumeDb = -10f,
+                ProcessMode = ProcessModeEnum.Always,
+            };
+            AddChild(_bgmPlayer);
+            _settings?.ApplyAudio(_bgmPlayer);
+            if (!_bgmPlayer.StreamPaused && !_bgmPlayer.Playing)
+                _bgmPlayer.Play();
+        }
+        catch (Exception ex)
+        {
+            GD.PushWarning($"[BGM] load failed: {ex.Message}");
+        }
     }
 
     /// <summary>
@@ -89,7 +166,20 @@ public partial class DeckManagementRoot : Control
         menu.OnDiyWorkshop    += ShowDiyWorkshop;
         menu.OnPackManager    += ShowPackManager;
         menu.OnCardGallery    += ShowCardGallery;
+        menu.OnSettings       += ShowSettings;
         menu.OnQuit           += () => GetTree().Quit();
+    }
+
+    private void ShowSettings()
+    {
+        _settings ??= Settings.GameSettings.Load();
+        var modal = new Settings.SettingsModal();
+        AddChild(modal);
+        modal.Boot(_settings, () =>
+        {
+            _settings.ApplyAudio(_bgmPlayer);
+            _settings.ApplyDisplay(allowWindowMode: true);
+        });
     }
 
     /// <summary>局域网 / Radmin 联机大厅：建房或加入房间，成功后进独立房间场景。</summary>
@@ -625,10 +715,6 @@ public partial class DeckManagementRoot : Control
 
         if (expanded) view.SetHandExpanded(true);
         if (badges) view.SpawnBadgeDemo();
-        if (Array.Exists(args, a => a == "--evolve-preview"))
-            view.PreviewLeaderEvolveForShot(0, 1.0f);
-        else if (Array.Exists(args, a => a == "--evolve-preview-enemy"))
-            view.PreviewLeaderEvolveForShot(1, 1.0f);
 
         // board 模式：确认换牌之后再放随从。
         // 反过来的话，SpawnBoardDemo 里的 Rebuild() 会先跑一遍，
@@ -641,9 +727,26 @@ public partial class DeckManagementRoot : Control
             GD.Print("[board] after confirm: mulligan=" + (view.Controller?.IsInMulligan)
                      + " phase=" + view.Controller?.Runner.Phase);
             view.SpawnBoardDemo();
-            if(director && Array.Exists(args,a=>a=="--leader-native-evolve" || a=="--leader-native-super"))
-                view.NativeLeaderEvolveForShot(Array.Exists(args,a=>a=="--leader-native-super"));
+            if (director && Array.Exists(args, a => a == "--leader-native-evolve" || a == "--leader-native-super"))
+            {
+                view.NativeLeaderEvolveForShot(Array.Exists(args, a => a == "--leader-native-super"),
+                    Array.Exists(args, a => a == "--leader-native-foe"),
+                    Array.Exists(args, a => a == "--leader-shot-clean"));
+                return;
+            }
         }
+        // Confirming a director mulligan can change the viewing seat.
+        int viewer = view.Controller?.MyPlayerId ?? 0;
+        if (Array.Exists(args, a => a == "--evolve-preview"))
+            view.PreviewLeaderEvolveForShot(viewer, 1.0f);
+        else if (Array.Exists(args, a => a == "--evolve-preview-enemy"))
+            view.PreviewLeaderEvolveForShot(1 - viewer, 1.0f);
+        else if (Array.Exists(args, a => a == "--evolve-slam-preview"))
+            view.PreviewEvolveSlamForShot(isSuper: false);
+        else if (Array.Exists(args, a => a == "--super-evolve-slam-preview"))
+            view.PreviewEvolveSlamForShot(isSuper: true);
+        else if (Array.Exists(args, a => a == "--evolve-frame-showcase"))
+            view.PreviewEvolveFrameShowcaseForShot();
     }
 
     /// <summary>开发期入口：在战斗界面制造一次伤害（截图用）。</summary>

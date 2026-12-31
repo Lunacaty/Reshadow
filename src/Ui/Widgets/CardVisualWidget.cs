@@ -261,9 +261,11 @@ public partial class CardVisualWidget : Control
             // 实时攻防：被 Buff/减益后手牌也要跟着变，否则玩家看到的还是印刷值。
             int shownAtk = _runtimeEntity?.Attack ?? Card.BaseAttack;
             int shownLife = _runtimeEntity?.Life ?? Card.BaseLife;
+            int shownMaxLife = _runtimeEntity?.MaxLife ?? Card.BaseLife;
             Color atkCol = shownAtk > Card.BaseAttack ? new Color("4ADE80")
                          : shownAtk < Card.BaseAttack ? new Color("F87171") : Colors.White;
-            Color lifeCol = shownLife > Card.BaseLife ? new Color("4ADE80")
+            Color lifeCol = shownLife < shownMaxLife ? new Color("F87171")
+                          : shownLife > Card.BaseLife ? new Color("4ADE80")
                           : shownLife < Card.BaseLife ? new Color("F87171") : Colors.White;
             SunCourt.StatBadge(this, new Vector2(frameL + 12, frameB - 14), true, shownAtk, font, atkCol, 1.45f);
             SunCourt.StatBadge(this, new Vector2(frameR - 12, frameB - 14), false, shownLife, font, lifeCol, 1.45f);

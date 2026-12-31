@@ -3,6 +3,7 @@ using Godot;
 using ShadowverseFan.KernelV3.Vm;
 using ShadowverseFan.Ui.Bridge;
 using ShadowverseFan.Ui.Live2D;
+using ShadowverseFan.Ui.Spine;
 using ShadowverseFan.Ui.Theme;
 
 namespace ShadowverseFan.Ui.Battle;
@@ -50,17 +51,30 @@ public partial class LeaderMedallionWidget : Control
     private int _playerId;
 
     private LeaderPortraitView _portraitView;
+    internal SpineViewportWidget BattleSpine =>
+        _portraitView != null && IsInstanceValid(_portraitView) ? _portraitView.BattleSpine : null;
+    internal Rect2 PortraitRectInParent => _portraitView != null && IsInstanceValid(_portraitView)
+        ? new Rect2(Position + _portraitView.Position * DisplayScale, _portraitView.Size * DisplayScale)
+        : FrameInParent;
     private Control _fgOverlay;
+    private LeaderTimelineEffectPlayer _exciteFx;
+    private float _exciteElapsed;
     private string _loadedLeaderCharacterId = "";
     private bool _hiddenForCutIn;
 
-    /// <summary>进化全屏演出期间暂时隐藏拱框内立绘，避免框内外双分身穿帮；收回时恢复显示。</summary>
-    public void SetPortraitHiddenForCutIn(bool hidden)
+    /// <summary>进化全屏演出期间暂时隐藏拱框内立绘，避免框内外双分身穿帮；收回时恢复显示（可选从下升起回框动画）。</summary>
+    public void SetPortraitHiddenForCutIn(bool hidden, bool animateReturn = false)
     {
         if (_hiddenForCutIn == hidden) return;
         _hiddenForCutIn = hidden;
         if (_portraitView != null && IsInstanceValid(_portraitView))
+        {
             _portraitView.Visible = !hidden && _portraitView.IsShowingPortrait;
+            if (!hidden && animateReturn && _portraitView.IsShowingPortrait)
+                _portraitView.PlayReturnFromBottom(0.52f);
+            else
+                _portraitView.ResetReturnVisual();
+        }
         QueueRedraw();
     }
 
@@ -113,8 +127,30 @@ public partial class LeaderMedallionWidget : Control
         QueueRedraw();
     }
 
+    public override void _ExitTree()
+    {
+        _exciteFx?.Stop();
+        _exciteFx = null;
+        base._ExitTree();
+    }
+
     public override void _Process(double delta)
     {
+        if (_exciteFx != null)
+        {
+            _exciteElapsed += (float)delta;
+            if (_exciteFx.IsFinished(_exciteElapsed))
+            {
+                _exciteFx.Stop();
+                _exciteFx = null;
+            }
+            else
+            {
+                var origin = new Vector2(FrameCx, FlipY(FrameT + FrameH * 0.52f));
+                _exciteFx.Draw(_exciteElapsed, origin, FrameH * 0.36f);
+            }
+        }
+
         // 攻击瞄准态同样需要呼吸动画：
         // 用突进随从指着敌方主战者、或敌方有守护随从时，主战者头像上
         // 也要有准星/红叉的脉动反馈，不能只在候选态才动。
@@ -130,7 +166,7 @@ public partial class LeaderMedallionWidget : Control
     private static readonly Vector2 SepOrbOffset = new(168f, 0f);
     private const float OrbRadius = 18.5f;
 
-    public void Setup(BattleSessionController ctrl, int playerId, bool isEnemy)
+    public void Setup(BattleSessionController ctrl, int playerId, bool isEnemy, bool evolved = false)
     {
         _ctrl = ctrl;
         _playerId = playerId;
@@ -146,8 +182,18 @@ public partial class LeaderMedallionWidget : Control
 
         EnsurePortraitLayers();
         SyncLeaderPortrait();
+        if (evolved) MarkGen1SkinEvolved();
         QueueRedraw();
         _fgOverlay?.QueueRedraw();
+    }
+
+    private void OnPortraitExciteStarted(string classId)
+    {
+        _exciteFx?.Stop();
+        _exciteFx = null;
+        _exciteElapsed = 0f;
+        if (string.IsNullOrWhiteSpace(classId)) return;
+        _exciteFx = LeaderTimelineEffectPlayer.TryCreate(this, classId, null, mode: "excite");
     }
 
     private void EnsurePortraitLayers()
@@ -161,6 +207,7 @@ public partial class LeaderMedallionWidget : Control
                 Size = new Vector2(FrameW - 10f, FrameH - 8f),
                 ZIndex = 0,
             };
+            _portraitView.OnExciteAnimationStarted += OnPortraitExciteStarted;
             AddChild(_portraitView);
         }
 
@@ -186,7 +233,8 @@ public partial class LeaderMedallionWidget : Control
             charId,
             LeaderPortraitView.FramingMode.Medallion,
             invertArchVertically: IsEnemy,
-            allowLive2D: true);
+            allowLive2D: true,
+            ownerId: _playerId);
     }
 
     private sealed partial class MedallionForegroundOverlay : Control

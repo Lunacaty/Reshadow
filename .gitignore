@@ -117,3 +117,9 @@ data/一代/
 data/二代/
 leaders/spine/
 leaders/spine_gen1/
+leaders/effects/
+leaders/thumbs/
+
+# Local API keys & redundant menu video duplicates (wallpapers live in leaders/live2d/*/)
+apikeys/
+src/Ui/MenuVideo/*.ogv

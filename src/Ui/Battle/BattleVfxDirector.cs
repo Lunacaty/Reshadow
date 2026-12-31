@@ -392,6 +392,26 @@ public partial class BattleVfxDirector : Control
                 isSuper ? new Color("C084FC") : new Color("F59E0B"), 0.65f,
                 isSuper ? "★ 超进化!" : "✦ 进化!");
 
+    /// <summary>手动超进化滞空蓄力紫金能量收缩环。</summary>
+    public void PlaySuperEvolveCharge(Vector2 airCenter, float duration = 0.30f)
+        => Push("evolve_charge_super", airCenter, new Color("C084FC"), Mathf.Clamp(duration, 0.16f, 0.42f));
+
+    /// <summary>
+    /// 随从进化猛砸落地冲击特效（无灰尘烟雾，三档清晰区分）：
+    ///   · 能力进化：轻量单环光效 + 微星；
+    ///   · 手动普通进化：金色双环透视冲击波 + 金色火星；
+    ///   · 手动超进化：三层紫金/虹白/耀金冲击波纹 + 地面放射状紫金裂纹残影 + 紫金十字星芒。
+    /// </summary>
+    public void PlayEvolveSlamImpact(Vector2 unitBottomCenter, bool isManual, bool isSuper)
+    {
+        string kind = isManual
+            ? (isSuper ? "evolve_slam_super" : "evolve_slam_manual")
+            : (isSuper ? "evolve_slam_ability_super" : "evolve_slam_ability");
+        float dur = isManual ? (isSuper ? 0.72f : 0.56f) : 0.36f;
+        Color col = isSuper ? new Color("C084FC") : new Color("F59E0B");
+        Push(kind, unitBottomCenter, col, dur);
+    }
+
     public void PlayTransform(Vector2 unitCenter)
         => Push("transform", unitCenter, new Color("22D3EE"), 0.48f, "❖ 变身");
 
@@ -696,6 +716,131 @@ public partial class BattleVfxDirector : Control
                                    HorizontalAlignment.Left, -1, 22, new Color(0.08f, 0.02f, 0.16f, alpha));
                         DrawString(font, tp, fx.Text,
                                    HorizontalAlignment.Left, -1, 22, new Color(1f, 0.96f, 0.72f, alpha));
+                    }
+                    break;
+                }
+                case "evolve_charge_super":
+                {
+                    // 手动超进化滞空蓄力：紫金能量环向随从中心高速收缩聚能 + 内收能量线
+                    float eIn = t * t;
+                    float vis = t < 0.82f ? Mathf.Clamp(t * 4f, 0f, 1f) : (1f - (t - 0.82f) / 0.18f);
+                    float rOuter = Mathf.Lerp(118f, 24f, eIn);
+                    float rInner = Mathf.Lerp(82f, 16f, t);
+                    DrawArc(fx.Pos, rOuter, 0f, Mathf.Tau, 48, new Color(0.76f, 0.46f, 1f, vis * 0.88f), 4.2f, antialiased: true);
+                    DrawArc(fx.Pos, rInner, 0f, Mathf.Tau, 40, new Color(1f, 0.90f, 0.48f, vis * 0.82f), 2.6f, antialiased: true);
+                    for (int i = 0; i < 10; i++)
+                    {
+                        float a = i * Mathf.Tau / 10f + t * 1.8f;
+                        Vector2 dir = new(Mathf.Cos(a), Mathf.Sin(a));
+                        DrawLine(fx.Pos + dir * (rOuter + 14f), fx.Pos + dir * Mathf.Max(14f, rOuter - 14f),
+                                 i % 2 == 0 ? new Color(0.86f, 0.62f, 1f, vis * 0.85f) : new Color(1f, 0.94f, 0.65f, vis * 0.85f),
+                                 2.4f);
+                    }
+                    break;
+                }
+                case "evolve_slam_manual":
+                case "evolve_slam_super":
+                case "evolve_slam_ability":
+                case "evolve_slam_ability_super":
+                {
+                    bool isManualSlam = fx.Kind is "evolve_slam_manual" or "evolve_slam_super";
+                    bool isSuperSlam = fx.Kind is "evolve_slam_super" or "evolve_slam_ability_super";
+                    float eOut = 1f - Mathf.Pow(1f - t, 3f);
+                    float eFast = 1f - Mathf.Pow(1f - t, 4f);
+
+                    // 1) 手动超进化专属：地面短暂放射状紫金能量裂纹与残影光晕
+                    if (isManualSlam && isSuperSlam)
+                    {
+                        float crackFade = t < 0.10f ? (t / 0.10f) : Mathf.Pow(1f - (t - 0.10f) / 0.90f, 1.25f);
+                        DrawSetTransform(fx.Pos, 0f, new Vector2(1f, 0.38f));
+                        DrawCircle(Vector2.Zero, 78f + eOut * 48f, new Color(0.62f, 0.28f, 0.96f, crackFade * 0.28f));
+                        for (int c = 0; c < 10; c++)
+                        {
+                            float ca = c * Mathf.Tau / 10f + 0.15f;
+                            float len = (68f + (c % 3) * 26f) * Mathf.Clamp(t * 6f, 0.25f, 1f);
+                            Vector2 d = new(Mathf.Cos(ca), Mathf.Sin(ca));
+                            Vector2 perp = new(-d.Y, d.X);
+                            Vector2 pMid = d * (len * 0.52f) + perp * ((c % 2 == 0 ? 1f : -1f) * 8f);
+                            Vector2 pEnd = d * len;
+                            DrawLine(Vector2.Zero, pMid, new Color(0.16f, 0.05f, 0.28f, crackFade * 0.85f), 5.2f);
+                            DrawLine(pMid, pEnd, new Color(0.16f, 0.05f, 0.28f, crackFade * 0.72f), 3.2f);
+                            DrawLine(Vector2.Zero, pMid, new Color(0.92f, 0.72f, 1f, crackFade * 0.95f), 2.4f);
+                            DrawLine(pMid, pEnd, new Color(1f, 0.94f, 0.65f, crackFade * 0.85f), 1.5f);
+                        }
+                        DrawSetTransform(fx.Pos, 0f, Vector2.One);
+                    }
+
+                    // 2) 砸地瞬间地面中心爆闪
+                    if (t < 0.22f)
+                    {
+                        float fl = 1f - t / 0.22f;
+                        float flSq = fl * fl;
+                        float flashRx = (isManualSlam ? (isSuperSlam ? 112f : 82f) : 42f) * (0.45f + 0.55f * (1f - fl));
+                        DrawSetTransform(fx.Pos, 0f, new Vector2(1f, 0.40f));
+                        DrawCircle(Vector2.Zero, flashRx, fx.PrimaryColor with { A = flSq * (isManualSlam ? 0.54f : 0.26f) });
+                        DrawCircle(Vector2.Zero, flashRx * 0.56f, new Color(1f, 0.98f, 0.88f, flSq * (isManualSlam ? 0.88f : 0.42f)));
+                        DrawSetTransform(fx.Pos, 0f, Vector2.One);
+                    }
+
+                    // 3) 地面透视椭圆冲击波纹（暗底衬托 + 主环；手动超进化双层紫金+虹白波纹）
+                    float ringA = Mathf.Pow(1f - t, 1.3f);
+                    float rx1 = isManualSlam ? (isSuperSlam ? 38f + eFast * 168f : 30f + eFast * 126f) : 18f + eFast * 60f;
+                    DrawSetTransform(fx.Pos, 0f, new Vector2(1f, 0.36f));
+                    if (isManualSlam)
+                    {
+                        DrawArc(Vector2.Zero, rx1, 0f, Mathf.Tau, 48,
+                                new Color(0.14f, 0.10f, 0.06f, ringA * 0.58f),
+                                (isSuperSlam ? 12f : 9f) * (1f - t * 0.45f), antialiased: true);
+                    }
+                    DrawArc(Vector2.Zero, rx1, 0f, Mathf.Tau, 48,
+                            fx.PrimaryColor with { A = ringA * (isManualSlam ? 0.96f : 0.62f) },
+                            (isManualSlam ? (isSuperSlam ? 7.2f : 5.2f) : 2.6f) * (1f - t * 0.50f), antialiased: true);
+                    if (isManualSlam)
+                    {
+                        float rx2 = 20f + eOut * (isSuperSlam ? 128f : 88f);
+                        Color ring2Col = isSuperSlam
+                            ? new Color(1f, 0.97f, 0.92f, ringA * 0.94f)
+                            : new Color(1f, 0.95f, 0.76f, ringA * 0.86f);
+                        DrawArc(Vector2.Zero, rx2, 0f, Mathf.Tau, 44, ring2Col,
+                                (isSuperSlam ? 4.4f : 3.2f) * (1f - t * 0.45f), antialiased: true);
+                        if (isSuperSlam)
+                        {
+                            float rx3 = 14f + eOut * 92f;
+                            DrawArc(Vector2.Zero, rx3, 0f, Mathf.Tau, 36,
+                                    new Color(1f, 0.86f, 0.36f, ringA * 0.82f), 2.8f * (1f - t * 0.45f), antialiased: true);
+                        }
+                    }
+                    DrawSetTransform(fx.Pos, 0f, Vector2.One);
+
+                    // 4) 飞溅金色火星与超进化紫金十字星芒（已移除全部灰尘/烟雾粒子）
+                    int sparkCount = isManualSlam ? (isSuperSlam ? 22 : 14) : 5;
+                    for (int i = 0; i < sparkCount; i++)
+                    {
+                        float side = (i % 2 == 0 ? 1f : -1f);
+                        float spread = 0.28f + ((i * 53) % 100) / 100f * 0.88f;
+                        float vx = side * (isManualSlam ? (isSuperSlam ? 175f : 142f) : 64f) * spread;
+                        float vy = -(isManualSlam ? (isSuperSlam ? 122f : 92f) : 42f) * (0.45f + ((i * 29) % 100) / 100f * 0.75f);
+                        float grav = isManualSlam ? 260f : 160f;
+                        Vector2 sp = fx.Pos + new Vector2(vx * t, vy * t + 0.5f * grav * t * t);
+                        float sFade = Mathf.Clamp(1f - t * 1.12f, 0f, 1f);
+                        if (sFade <= 0.01f) continue;
+
+                        if (isManualSlam && isSuperSlam && i % 3 == 0)
+                        {
+                            // 紫金十字星芒
+                            float star = 8.5f * (1f - t * 0.45f);
+                            Color sc = i % 6 == 0 ? new Color(1f, 0.94f, 0.62f, sFade) : new Color(0.88f, 0.64f, 1f, sFade);
+                            DrawLine(sp + new Vector2(-star, 0), sp + new Vector2(star, 0), sc, 2.2f);
+                            DrawLine(sp + new Vector2(0, -star), sp + new Vector2(0, star), sc, 2.2f);
+                        }
+                        else
+                        {
+                            Vector2 velDir = new Vector2(vx, vy + grav * t).Normalized();
+                            Color sc = (isSuperSlam && i % 2 == 1)
+                                ? new Color(0.86f, 0.56f, 1f, sFade * 0.96f)
+                                : new Color(1f, 0.88f, 0.40f, sFade * 0.96f);
+                            DrawLine(sp, sp - velDir * (isManualSlam ? (isSuperSlam ? 14f : 11f) : 5.5f), sc, isManualSlam ? 2.8f : 1.7f);
+                        }
                     }
                     break;
                 }

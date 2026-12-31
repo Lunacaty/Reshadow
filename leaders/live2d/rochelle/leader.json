@@ -1,9 +1,9 @@
-﻿{
+{
   "id": "rochelle",
   "name": "罗赛尔",
   "name_en": "Rochelle",
-  "medallion_zoom": 2.30,
-  "medallion_offset_y": 0.27,
-  "preview_zoom": 1.04,
+  "medallion_zoom": 3.36,
+  "medallion_offset_y": 0.288,
+  "preview_zoom": 1.044,
   "preview_offset_y": 0.0
 }

@@ -22,12 +22,13 @@ public partial class Live2DViewportWidget : Control
     private Vector2I _renderResolution = new(384, 384);
     private float _zoom = 1.15f;
     private float _offsetY = 0.08f;
+    private LeaderReturnMotion _returnMotion;
+    private bool _forcePose = true;
     private bool _clipToArch;
     private bool _invertArchVertically;
     private bool _mouseLookEnabled = true;
     private float _targetStep = 1f / 30f;
-    private float _frameAccum = 1f; // 首帧立即渲染
-
+    private float _frameAccum;
     private static Shader _maskNormalShader;
     private static Shader _maskAddShader;
     private static Shader _maskMulShader;
@@ -71,6 +72,9 @@ public partial class Live2DViewportWidget : Control
         var inst = CubismModelInstance.TryLoad(model3JsonPath);
         if (inst == null) return false;
         _model = inst;
+        _returnMotion = new LeaderReturnMotion(model3JsonPath);
+        _forcePose = true;
+        _frameAccum = 0f;
         BuildSceneGraph();
         return true;
     }
@@ -98,10 +102,29 @@ public partial class Live2DViewportWidget : Control
 
         _model?.Dispose();
         _model = null;
+        _returnMotion = null;
     }
 
     public void TriggerTapReaction() => _model?.TriggerTapReaction();
 
+    public void TriggerEvolveReturnMotion(float duration = 0.52f)
+    {
+        if (!IsLoaded) return;
+        _returnMotion.Begin(duration);
+        _model.PrepareForReturn(_returnMotion.Duration);
+        _frameAccum = 0f;
+        _forcePose = true;
+        // Do not show the cached pre-cut-in texture before the first pose.
+        _displayRect.Visible = false;
+    }
+
+    public void CancelEvolveReturnMotion()
+    {
+        if (_returnMotion?.Active != true) return;
+        _returnMotion.Cancel();
+        _displayRect.Visible = true;
+        _forcePose = true;
+    }
     public override void _ExitTree()
     {
         UnloadModel();
@@ -149,13 +172,15 @@ public partial class Live2DViewportWidget : Control
                     RenderTargetUpdateMode = SubViewport.UpdateMode.Once,
                     Msaa2D = Viewport.Msaa.Disabled,
                 };
-                AddChild(maskVp);
+                // Child viewports render before their parent. Otherwise the iris can be
+                // clipped by the previous frame's eyelid during fast vertical movement.
+                _mainViewport.AddChild(maskVp);
 
                 var group = new MaskGroup { Viewport = maskVp, MaskDrawableIndices = maskIds };
                 foreach (int mid in maskIds)
                 {
                     // 遮罩通道必须强制按不透明绘制（Cubism 官方规范：纯遮罩 ArtMesh 在主通道常为 opacity=0）
-                    var mNode = new DrawableCanvasNode(_model, mid, maskVp, () => _zoom, () => _offsetY, isMaskPass: true);
+                    var mNode = new DrawableCanvasNode(_model, mid, maskVp, this, isMaskPass: true);
                     maskVp.AddChild(mNode);
                     group.Nodes.Add(mNode);
                 }
@@ -166,7 +191,7 @@ public partial class Live2DViewportWidget : Control
         // 再为所有 Drawable 创建主渲染节点
         for (int i = 0; i < count; i++)
         {
-            var node = new DrawableCanvasNode(_model, i, _mainViewport, () => _zoom, () => _offsetY)
+            var node = new DrawableCanvasNode(_model, i, _mainViewport, this)
             {
                 TextureFilter = TextureFilterEnum.LinearWithMipmapsAnisotropic
             };
@@ -258,12 +283,14 @@ public partial class Live2DViewportWidget : Control
             return;
         }
 
-        // 离屏 Live2D 渲染按目标帧率节流（战斗拱框 30fps，预览 45fps），大幅降低录屏期 OpenGL 带宽压力
-        _frameAccum += Math.Clamp((float)delta, 0f, 0.08f);
-        if (_frameAccum < _targetStep) return;
+        // A forced redraw must not advance the simulation by a fictitious timestep.
+        // During a return the root, native pose and both mask passes run on the same clock.
+        _frameAccum += (float)Math.Max(delta, 0.0);
+        if (!_forcePose && !_returnMotion.Active && _frameAccum + 1e-6f < _targetStep) return;
         float stepDt = _frameAccum;
         _frameAccum = 0f;
-
+        _forcePose = false;
+        if (_returnMotion.Active) _returnMotion.Advance(stepDt);
         // 柔和鼠标视线跟随（仅当光标位于窗口内时）
         if (_mouseLookEnabled)
         {
@@ -282,7 +309,8 @@ public partial class Live2DViewportWidget : Control
             }
         }
 
-        _model.Update(stepDt);
+        _model.Update(stepDt, _returnMotion.Active ? _returnMotion : null);
+        _displayRect.Visible = true;
 
         // 按需单帧触发遮罩与主离屏 SubViewport 更新
         foreach (var mg in _maskGroups.Values)
@@ -338,8 +366,7 @@ public partial class Live2DViewportWidget : Control
         private readonly CubismModelInstance _model;
         private readonly int _drawableIndex;
         private readonly SubViewport _ownerViewport;
-        private readonly Func<float> _getZoom;
-        private readonly Func<float> _getOffsetY;
+        private readonly Live2DViewportWidget _widget;
         private readonly bool _isMaskPass;
 
         private int[] _indicesCache;
@@ -348,13 +375,12 @@ public partial class Live2DViewportWidget : Control
         private Color[] _colorsCache;
 
         public DrawableCanvasNode(CubismModelInstance model, int drawableIndex, SubViewport ownerViewport,
-                                  Func<float> getZoom, Func<float> getOffsetY, bool isMaskPass = false)
+                                  Live2DViewportWidget widget, bool isMaskPass = false)
         {
             _model = model;
             _drawableIndex = drawableIndex;
             _ownerViewport = ownerViewport;
-            _getZoom = getZoom;
-            _getOffsetY = getOffsetY;
+            _widget = widget;
             _isMaskPass = isMaskPass;
         }
 
@@ -407,16 +433,28 @@ public partial class Live2DViewportWidget : Control
             Vector2 vpSize = _ownerViewport.Size;
             float cw = _model.CanvasWidthUnits;
             float ch = _model.CanvasHeightUnits;
-            float scale = MathF.Min(vpSize.X / cw, vpSize.Y / ch) * _getZoom();
+            float scale = MathF.Min(vpSize.X / cw, vpSize.Y / ch) * _widget._zoom;
             float cx = vpSize.X * 0.5f;
-            float cy = vpSize.Y * 0.5f + _getOffsetY() * ch * scale;
-
+            float cy = vpSize.Y * 0.5f + _widget._offsetY * ch * scale;
             var mc = mulColors != null ? mulColors[_drawableIndex] : new CubismCoreNative.CsmVector4 { X = 1, Y = 1, Z = 1, W = 1 };
             var col = new Color(mc.X, mc.Y, mc.Z, Math.Clamp(mc.W * opacity, 0f, 1f));
 
+            var motion = _widget._returnMotion;
+            bool returning = motion.Active;
+            var placement = motion.Placement;
+            float invHeight = 1f / vpSize.Y;
             for (int v = 0; v < vCount; v++)
             {
-                _pointsCache[v] = new Vector2(cx + pos[v].X * scale, cy - pos[v].Y * scale);
+                float x = pos[v].X * scale;
+                float y = cy - pos[v].Y * scale;
+                if (returning)
+                {
+                    // Units of arch height, identical for the half-resolution eye masks.
+                    var p = placement.Project(x * invHeight, y * invHeight);
+                    x = p.X * vpSize.Y;
+                    y = p.Y * vpSize.Y;
+                }
+                _pointsCache[v] = new Vector2(cx + x, y);
                 _uvsCache[v] = new Vector2(uvs[v].X, 1.0f - uvs[v].Y);
                 _colorsCache[v] = col;
             }

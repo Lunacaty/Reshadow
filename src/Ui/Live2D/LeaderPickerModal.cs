@@ -31,8 +31,14 @@ public partial class LeaderPickerModal : Control
     private Label _previewBadge;
     private Label _previewHint;
 
-    // 卡片静态缩略图按帧分批解码队列（每帧最多解码 16 张，打开 500+ 列表 0ms 不卡顿）
-    private readonly Queue<(TextureRect rect, Label fallbackLbl, string id)> _thumbQueue = new();
+    // 卡片索引与复用样式：点击切换选中时仅局部更新 2 张卡片边框，绝不重建 500+ 卡片网格、不跳动滚动条
+    private readonly Dictionary<string, (PanelContainer card, Label nameLbl)> _cardViews = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (TextureRect rect, Label fallbackLbl)> _pendingThumbTargets = new(StringComparer.OrdinalIgnoreCase);
+    private StyleBoxFlat _cardNormalStyle;
+    private StyleBoxFlat _cardSelectedStyle;
+    private StyleBoxFlat _thumbFrameStyle;
+    private double _searchDebounce;
+    private bool _searchDirty;
 
     public void Setup(string currentLeaderId, string titleText = "选择主战角色（全职业通用）",
                       IEnumerable<string> allowedLeaderIds = null)
@@ -78,7 +84,7 @@ public partial class LeaderPickerModal : Control
         {
             Text = _allowedLeaderIds != null
                 ? $"联机共有模式：仅显示双方本地共有的外置主战（{_allowedLeaderIds.Count} 位）与默认职业纹章。"
-                : "所有职业均可自由选择任意外置主战（Live2D / 二代 Spine / 一代 Spine / 静态立绘）；选人界面使用轻量静态预览图，进战斗自动启用实时动态模型。",
+                : "所有职业均可自由选择任意外置主战（Live2D / 二代 Spine / 一代 Spine）；选人界面使用异步轻量预览图，进战斗自动启用实时动态模型。",
         };
         sub.AddThemeFontSizeOverride("font_size", 12);
         sub.AddThemeColorOverride("font_color", SvWbTheme.TextMuted);
@@ -200,26 +206,35 @@ public partial class LeaderPickerModal : Control
         confirm.Pressed += () => { OnConfirmed?.Invoke(_selectedId); QueueFree(); };
         bottom.AddChild(confirm);
 
+        _cardNormalStyle = SvWbTheme.MakePanelBox(SvWbTheme.BgSurface, SvWbTheme.BorderSubtle, 10, 1, 5);
+        _cardSelectedStyle = SvWbTheme.MakePanelBox(new Color(0.16f, 0.12f, 0.05f, 0.96f), SvWbTheme.AccentGold, 10, 2, 6);
+        _thumbFrameStyle = SvWbTheme.MakePanelBox(new Color(0.05f, 0.05f, 0.08f, 0.95f), SvWbTheme.BorderSubtle, 6, 1, 0);
+
         RebuildGrid();
         RefreshPreview();
     }
 
     public override void _Process(double delta)
     {
-        if (_thumbQueue.Count == 0) return;
-        int budget = 16;
-        while (budget-- > 0 && _thumbQueue.Count > 0)
+        if (_searchDirty)
         {
-            var (rect, fallbackLbl, id) = _thumbQueue.Dequeue();
-            if (rect == null || !IsInstanceValid(rect)) continue;
-            var tex = LeaderPortraitRegistry.GetLeaderThumb(id);
-            if (tex != null)
+            _searchDebounce -= delta;
+            if (_searchDebounce <= 0)
             {
-                rect.Texture = tex;
-                if (fallbackLbl != null && IsInstanceValid(fallbackLbl))
-                    fallbackLbl.Visible = false;
+                _searchDirty = false;
+                RebuildGrid();
             }
         }
+
+        if (_pendingThumbTargets.Count == 0) return;
+        LeaderPortraitRegistry.PumpReadyThumbs(4, (id, tex) =>
+        {
+            if (!_pendingThumbTargets.Remove(id, out var target)) return;
+            if (tex == null || target.rect == null || !IsInstanceValid(target.rect)) return;
+            target.rect.Texture = tex;
+            if (target.fallbackLbl != null && IsInstanceValid(target.fallbackLbl))
+                target.fallbackLbl.Visible = false;
+        });
     }
 
     private void RebuildFilterBar()
@@ -228,7 +243,7 @@ public partial class LeaderPickerModal : Control
         foreach (var c in _filterBar.GetChildren()) c.QueueFree();
 
         AddFilterBtn($"全部 ({LeaderPortraitRegistry.All.Count})", "ALL");
-        AddFilterBtn($"Live2D/立绘 ({LeaderPortraitRegistry.BuiltInOriginals.Count})", "ORIGINAL");
+        AddFilterBtn($"Live2D ({LeaderPortraitRegistry.BuiltInOriginals.Count})", "ORIGINAL");
         AddFilterBtn($"二代 Spine ({LeaderPortraitRegistry.Gen2SpineCount})", "SPINE2");
         AddFilterBtn($"一代 Spine ({LeaderPortraitRegistry.Gen1SpineCount})", "SPINE1");
 
@@ -242,7 +257,8 @@ public partial class LeaderPickerModal : Control
         search.TextChanged += txt =>
         {
             _searchQuery = (txt ?? "").Trim();
-            RebuildGrid();
+            _searchDirty = true;
+            _searchDebounce = 0.12;
         };
         _filterBar.AddChild(search);
 
@@ -274,7 +290,8 @@ public partial class LeaderPickerModal : Control
 
     private void RebuildGrid()
     {
-        _thumbQueue.Clear();
+        _pendingThumbTargets.Clear();
+        _cardViews.Clear();
         foreach (var c in _grid.GetChildren()) c.QueueFree();
 
         // 1) 符合当前筛选条件的主战角色
@@ -333,10 +350,7 @@ public partial class LeaderPickerModal : Control
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             MouseFilter = MouseFilterEnum.Stop,
         };
-        card.AddThemeStyleboxOverride("panel", SvWbTheme.MakePanelBox(
-            selected ? new Color(0.16f, 0.12f, 0.05f, 0.96f) : SvWbTheme.BgSurface,
-            selected ? SvWbTheme.AccentGold : SvWbTheme.BorderSubtle,
-            10, selected ? 2 : 1, selected ? 6 : 5));
+        card.AddThemeStyleboxOverride("panel", selected ? _cardSelectedStyle : _cardNormalStyle);
 
         var v = new VBoxContainer { MouseFilter = MouseFilterEnum.Ignore };
         v.AddThemeConstantOverride("separation", 4);
@@ -349,8 +363,7 @@ public partial class LeaderPickerModal : Control
             ClipContents = true,
             MouseFilter = MouseFilterEnum.Ignore,
         };
-        thumbFrame.AddThemeStyleboxOverride("panel", SvWbTheme.MakePanelBox(
-            new Color(0.05f, 0.05f, 0.08f, 0.95f), SvWbTheme.BorderSubtle, 6, 1, 0));
+        thumbFrame.AddThemeStyleboxOverride("panel", _thumbFrameStyle);
         v.AddChild(thumbFrame);
 
         if (!string.IsNullOrEmpty(id))
@@ -376,7 +389,19 @@ public partial class LeaderPickerModal : Control
             fallbackLbl.AddThemeColorOverride("font_color", SvWbTheme.TextMuted);
             thumbFrame.AddChild(fallbackLbl);
 
-            _thumbQueue.Enqueue((rect, fallbackLbl, id));
+            if (LeaderPortraitRegistry.TryGetCachedThumb(id, out var cached))
+            {
+                if (cached != null)
+                {
+                    rect.Texture = cached;
+                    fallbackLbl.Visible = false;
+                }
+            }
+            else
+            {
+                _pendingThumbTargets[id] = (rect, fallbackLbl);
+                LeaderPortraitRegistry.RequestThumbAsync(id);
+            }
         }
         else
         {
@@ -417,17 +442,30 @@ public partial class LeaderPickerModal : Control
         }
 
         string capId = id;
+        _cardViews[capId] = (card, nm);
         card.GuiInput += (InputEvent e) =>
         {
             if (e is InputEventMouseButton mb && mb.Pressed && mb.ButtonIndex == MouseButton.Left)
             {
+                if (string.Equals(_selectedId, capId, StringComparison.OrdinalIgnoreCase)) return;
+                string prevId = _selectedId;
                 _selectedId = capId;
-                RebuildGrid();
+                ApplyCardSelectedStyle(prevId, false);
+                ApplyCardSelectedStyle(_selectedId, true);
                 RefreshPreview();
             }
         };
 
         return card;
+    }
+
+    private void ApplyCardSelectedStyle(string id, bool selected)
+    {
+        if (!_cardViews.TryGetValue(id ?? "", out var view)) return;
+        if (view.card != null && IsInstanceValid(view.card))
+            view.card.AddThemeStyleboxOverride("panel", selected ? _cardSelectedStyle : _cardNormalStyle);
+        if (view.nameLbl != null && IsInstanceValid(view.nameLbl))
+            view.nameLbl.AddThemeColorOverride("font_color", selected ? new Color("FDE68A") : SvWbTheme.TextPrimary);
     }
 
     private void RefreshPreview()
@@ -444,7 +482,7 @@ public partial class LeaderPickerModal : Control
             return;
         }
 
-        var thumb = LeaderPortraitRegistry.GetLeaderThumb(def.Id);
+        var thumb = LeaderPortraitRegistry.GetLeaderPreviewThumb(def.Id);
         _previewTex.Texture = thumb;
         if (thumb != null)
         {

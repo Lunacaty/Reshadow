@@ -28,16 +28,96 @@ public partial class LeaderPortraitView : Control
     private SpineViewportWidget _spine;
     private Control _staticHost;
     private TextureRect _staticRect;
+    private int _ownerId = -1;
+    private bool _returnAnimating; // Static portrait fallback only.
+    private float _returnElapsed;
+    private float _returnDuration = 0.52f;
+
+    public event Action<string> OnExciteAnimationStarted;
+
+    // Live2D moves the model inside its fixed arch. Only flat artwork slides the texture.
+    public void PlayReturnFromBottom(float duration = 0.52f)
+    {
+        if (IsShowingSpine) return;
+        if (IsShowingLive2D)
+        {
+            _returnAnimating = false;
+            _live2D.TriggerEvolveReturnMotion(duration);
+            return;
+        }
+        _returnDuration = MathF.Max(0.16f, duration);
+        _returnElapsed = 0f;
+        _returnAnimating = true;
+        ApplyStaticReturn(0.95f, 0f);
+        SetProcess(true);
+    }
+
+    public void ResetReturnVisual()
+    {
+        _returnAnimating = false;
+        _returnElapsed = 0f;
+        if (IsShowingLive2D) _live2D.CancelEvolveReturnMotion();
+        ApplyStaticReturn(0f, 1f);
+    }
+
+    public override void _Process(double delta)
+    {
+        if (!_returnAnimating) return;
+        _returnElapsed += Math.Clamp((float)delta, 0f, 0.06f);
+        float u = Math.Clamp(_returnElapsed / _returnDuration, 0f, 1f);
+
+        // 三段式弹性惯性升起：0..0.46 冲起并向上过冲(-0.075) → 0.46..0.78 惯性回落(+0.022) → 0.78..1.0 稳停归零
+        float slideY;
+        if (u < 0.46f)
+        {
+            float p = u / 0.46f;
+            float ease = 1f - MathF.Pow(1f - p, 3f);
+            slideY = Mathf.Lerp(0.95f, -0.075f, ease);
+        }
+        else if (u < 0.78f)
+        {
+            float p = (u - 0.46f) / 0.32f;
+            float ease = p * p * (3f - 2f * p); // SmoothStep
+            slideY = Mathf.Lerp(-0.075f, 0.022f, ease);
+        }
+        else
+        {
+            float p = (u - 0.78f) / 0.22f;
+            float ease = p * p * (3f - 2f * p);
+            slideY = Mathf.Lerp(0.022f, 0f, ease);
+        }
+
+        float fadeAlpha = Math.Clamp(u / 0.26f, 0f, 1f);
+        ApplyStaticReturn(slideY, fadeAlpha);
+        if (u >= 1f)
+        {
+            _returnAnimating = false;
+            ApplyStaticReturn(0f, 1f);
+        }
+    }
+
+    private void ApplyStaticReturn(float slideY, float fadeAlpha)
+    {
+        if (_staticRect != null && IsInstanceValid(_staticRect) && _staticRect.Material is ShaderMaterial sm)
+        {
+            // 静态立绘同样禁止向上过冲露底边黑缝
+            sm.SetShaderParameter("slide_y", MathF.Max(0f, slideY));
+            sm.SetShaderParameter("fade_alpha", fadeAlpha);
+        }
+    }
 
     public bool IsShowingPortrait { get; private set; }
     public bool IsShowingLive2D => _live2D != null && IsInstanceValid(_live2D) && _live2D.IsLoaded;
     public bool IsShowingSpine => _spine != null && IsInstanceValid(_spine) && _spine.IsLoaded;
+    internal SpineViewportWidget BattleSpine => IsShowingSpine ? _spine : null;
     public string ActiveSpineIdleAnim => IsShowingSpine ? _spine.ActiveIdleAnimation : "";
 
-    public void SetCharacter(string characterId, FramingMode mode, bool invertArchVertically = false, bool allowLive2D = true)
+    public void SetCharacter(string characterId, FramingMode mode, bool invertArchVertically = false,
+        bool allowLive2D = true, int ownerId = -1)
     {
         string norm = characterId?.Trim() ?? "";
         if (string.Equals(_currentId, norm, StringComparison.OrdinalIgnoreCase)
+            && _ownerId == ownerId
             && _mode == mode
             && _invertArchVertically == invertArchVertically
             && _allowLive2D == allowLive2D
@@ -47,6 +127,7 @@ public partial class LeaderPortraitView : Control
         }
 
         _currentId = norm;
+        _ownerId = ownerId;
         _mode = mode;
         _invertArchVertically = invertArchVertically;
         _allowLive2D = allowLive2D;
@@ -80,6 +161,7 @@ public partial class LeaderPortraitView : Control
 
     private void ClearChildren()
     {
+        _returnAnimating = false;
         if (_live2D != null && IsInstanceValid(_live2D))
         {
             _live2D.UnloadModel();
@@ -169,6 +251,7 @@ public partial class LeaderPortraitView : Control
             var spWidget = new SpineViewportWidget();
             spWidget.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
             spWidget.MouseFilter = MouseFilterEnum.Ignore;
+            spWidget.OnExciteAnimationStarted += id => OnExciteAnimationStarted?.Invoke(id);
 
             if (_mode == FramingMode.Medallion)
             {
@@ -192,6 +275,12 @@ public partial class LeaderPortraitView : Control
 
             AddChild(spWidget);
             bool foe = _mode == FramingMode.Medallion && _invertArchVertically;
+            if (foe && SpineLeaderCatalog.OpponentModel(def.Id) is { } basis
+                && LeaderPortraitRegistry.Find(basis.Id) is { HasSpineModel: true } opponent)
+            {
+                GD.Print($"[leader-motion] role=enemy variant={def.Id} base={basis.Id} missing=b");
+                def = opponent;
+            }
             bool flipGen1 = def.IsGen1Spine && foe && def.BattleSkinReverse;
             if (spWidget.LoadModel(def.SpineSkelPath, def.SpineAtlasPath, isGen1: def.IsGen1Spine,
                 flipX: flipGen1, isGen1EvolveSkin: def.IsEvolveSkin,
@@ -275,22 +364,28 @@ public partial class LeaderPortraitView : Control
             uniform float zoom = 1.40;
             uniform float focus_y = 0.15;
             uniform float tex_aspect = 1.0;
+            uniform float slide_y = 0.0;
+            uniform float fade_alpha = 1.0;
             varying vec4 v_color;
             void vertex() {
                 v_color = COLOR;
             }
             void fragment() {
                 vec2 uv = UV;
+                float dir = invert_y ? -1.0 : 1.0;
+                float shifted_y = uv.y - dir * slide_y;
                 // 在 138:100 (1.38) 框内按贴图真实宽高比等比取样，聚焦角色头部/上半身，零拉伸变形
                 float span_x = 1.0 / max(zoom, 0.5);
                 float span_y = span_x * (tex_aspect / 1.38);
-                vec2 sample_uv = vec2(
-                    0.5 + (uv.x - 0.5) * span_x,
-                    clamp(focus_y * 0.25 + uv.y * span_y, 0.0, 1.0)
-                );
                 vec4 c = vec4(0.0);
-                if (sample_uv.x >= 0.0 && sample_uv.x <= 1.0 && sample_uv.y >= 0.0 && sample_uv.y <= 1.0) {
-                    c = texture(TEXTURE, sample_uv) * v_color;
+                if (shifted_y >= 0.0 && shifted_y <= 1.0) {
+                    vec2 sample_uv = vec2(
+                        0.5 + (uv.x - 0.5) * span_x,
+                        clamp(focus_y * 0.25 + shifted_y * span_y, 0.0, 1.0)
+                    );
+                    if (sample_uv.x >= 0.0 && sample_uv.x <= 1.0 && sample_uv.y >= 0.0 && sample_uv.y <= 1.0) {
+                        c = texture(TEXTURE, sample_uv) * v_color;
+                    }
                 }
                 // 严格对齐 LeaderMedallionWidget 内拱 7 顶点多边形（138×100 局部像素空间）
                 float sx = abs(UV.x - 0.5) * 138.0;
@@ -301,7 +396,7 @@ public partial class LeaderPortraitView : Control
                 float sd_slope2 = dot(vec2(sx - 46.2944, sy - 11.36), vec2(0.784936, -0.619576));
                 float sd = max(max(sd_side, sd_bot), max(sd_slope1, sd_slope2));
                 float mask = 1.0 - smoothstep(-0.7, 0.3, sd);
-                c.a *= mask;
+                c.a *= mask * fade_alpha;
                 COLOR = c;
             }
             """

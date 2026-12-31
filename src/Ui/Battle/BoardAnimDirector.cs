@@ -17,7 +17,13 @@ public struct UnitMotion
     public Vector2 LayoutOffset;
 
     public float Scale;
+    public float SquashX;
+    public float SquashY;
     public float FlipX;
+    /// <summary>有符号 3D 绕竖轴偏航角（弧度，[-π/2..π/2]），非零时由 BoardUnitWidget 3D 透视着色器驱动近大远小与金属反光。</summary>
+    public float FlipYaw;
+    /// <summary>3D 翻面反光色调强度（0=普通进化暖金，1=超进化星界紫白）。</summary>
+    public float FlipSheenSuper;
     public float Alpha;
     public float TriggerGlow;
 
@@ -26,7 +32,11 @@ public struct UnitMotion
         Offset = Vector2.Zero,
         LayoutOffset = Vector2.Zero,
         Scale = 1f,
+        SquashX = 0f,
+        SquashY = 0f,
         FlipX = 0f,
+        FlipYaw = 0f,
+        FlipSheenSuper = 0f,
         Alpha = 1f,
         TriggerGlow = 0f,
     };
@@ -34,7 +44,10 @@ public struct UnitMotion
     public bool IsIdle => Offset == Vector2.Zero
                          && LayoutOffset == Vector2.Zero
                          && Mathf.IsEqualApprox(Scale, 1f)
+                         && Mathf.IsEqualApprox(SquashX, 0f)
+                         && Mathf.IsEqualApprox(SquashY, 0f)
                          && Mathf.IsEqualApprox(FlipX, 0f)
+                         && Mathf.IsEqualApprox(FlipYaw, 0f)
                          && Mathf.IsEqualApprox(Alpha, 1f)
                          && Mathf.IsEqualApprox(TriggerGlow, 0f);
 }
@@ -111,6 +124,7 @@ public sealed class BoardAnimDirector
                 t.Motion.Offset = Vector2.Zero;
                 t.Motion.Scale = 1f;
                 t.Motion.FlipX = 0f;
+                t.Motion.FlipYaw = 0f;
                 t.Motion.Alpha = 1f;
             }
         }
@@ -139,6 +153,7 @@ public sealed class BoardAnimDirector
             t.Motion.Offset = Vector2.Zero;
             t.Motion.Scale = 1f;
             t.Motion.FlipX = 0f;
+            t.Motion.FlipYaw = 0f;
             t.Motion.Alpha = 1f;
         }
     }
@@ -384,57 +399,192 @@ public sealed class BoardAnimDirector
     public bool IsTrackRunning(long entityId)
         => _tracks.TryGetValue(entityId, out var t) && t.Running.Count > 0;
 
-    public void PlayEvolve(long entityId, bool super, float duration = 0.72f,
-                           Action onFlipMidpoint = null, Action onFinished = null)
+    public void PlayEvolve(long entityId, bool super, bool isManual = true, float duration = 0.72f,
+                           Action onFlipMidpoint = null, Action onWindupStart = null,
+                           Action onSlamImpact = null, Action onFinished = null,
+                           Vector2? peakOffsetOverride = null)
     {
         var t = TrackOf(entityId);
         t.Running.Clear();
 
         float dur = Mathf.Max(0.58f, duration);
-        float rise = super ? 112f : 92f;
-        float peakScale = super ? 1.28f : 1.22f;
+        float rise = isManual
+            ? (super ? 124f : 108f)
+            : (super ? 88f : 74f);
+        Vector2 peakOffset = peakOffsetOverride ?? new Vector2(0f, -rise);
+        bool isAllyUpperLeft = peakOffsetOverride.HasValue;
+        float peakScale = isAllyUpperLeft
+            ? (super ? 2.10f : 1.95f)
+            : (isManual
+                ? (super ? 1.32f : 1.24f)
+                : (super ? 1.18f : 1.14f));
+        float tremorAmp = isManual
+            ? (super ? 6.2f : 4.4f)
+            : (super ? 3.2f : 2.6f);
+
+        // 6 段式节奏（起浮即递进抖动 → ~0.10s 极速 3D 甩翻 → 舒展 3D 惯性回弹 → 短展示 → 起手短慢大加速度猛砸钉地）：
+        //   1. Rise        起浮瞬间 (t=0) 即同步开始由小到大递进抖动（己方手动移至左上角放大，敌方/能力原位上浮）
+        //   2. Windup      悬停点继续递进抖动蓄能至峰值（手动超进化同步播紫金收缩聚能环）
+        //   3. Flip        0.095~0.105s 极速爆发 3D 甩翻（过中点瞬间切进化态与光爆）
+        //   4. Settle      真实 3D 刚性卡片绕中线惯性过冲 + 2~3 次弹性阻尼回弹稳住（己方手动 0.92~0.96s / 敌方手动 0.88~0.92s / 能力自动 0.56~0.62s）
+        //   5. PostHold    己方手动在左上角清晰展示进化新卡面，与主战者回框精准衔接
+        //   6. Slam+NailIn 起手短慢蓄势、后段极高加速度狠砸回棋盘槽位（手动 k^5，能力 k^4.2，无回弹）+ 触地钉死
+        float nailDur = isManual ? (super ? 0.14f : 0.11f) : 0.08f;
+        float slamDur = isManual ? (super ? 0.16f : 0.15f) : 0.14f;
+        float flipDur = isManual ? (super ? 0.095f : 0.105f) : 0.105f;
+        float settleDur = isAllyUpperLeft
+            ? (super ? 0.96f : 0.92f)
+            : (isManual
+                ? (super ? 0.92f : 0.88f)
+                : (super ? 0.62f : 0.56f));
+        // 从原展示段匀出 0.5s 给舒展回弹，总落地时机仍与主战者回框精准同步
+        float postHoldDur = (isAllyUpperLeft && dur > 2.2f)
+            ? Mathf.Clamp((dur - 2.15f) * 0.36f, 0.36f, 0.55f)
+            : 0.04f;
+        float fixedTail = flipDur + settleDur + postHoldDur + slamDur + nailDur;
+        dur = Mathf.Max(dur, fixedTail + 0.24f);
+
+        float preDur = dur - fixedTail;
+        float riseDur = isManual
+            ? Mathf.Clamp(preDur * 0.40f, 0.24f, 0.48f)
+            : Mathf.Clamp(preDur * 0.55f, 0.14f, 0.26f);
+        float windupDur = Mathf.Max(0.06f, preDur - riseDur);
+
+        float tRiseEnd = riseDur / dur;
+        float tWindupEnd = (riseDur + windupDur) / dur;
+        float tFlipEnd = (riseDur + windupDur + flipDur) / dur;
+        float tSettleEnd = (riseDur + windupDur + flipDur + settleDur) / dur;
+        float tPostHoldEnd = (riseDur + windupDur + flipDur + settleDur + postHoldDur) / dur;
+        float tSlamEnd = (riseDur + windupDur + flipDur + settleDur + postHoldDur + slamDur) / dur;
+
+        float overshootRad = isAllyUpperLeft
+            ? (super ? 1.15f : 1.05f)   // 己方手动：~66° / ~60°
+            : (isManual
+                ? (super ? 1.08f : 0.98f) // 敌方手动：~62° / ~56°
+                : (super ? 0.90f : 0.82f)); // 能力自动：~52° / ~47°
+        float bounceCycles = isManual ? 2.5f : 2.25f;
+        float bounceDecay = isManual ? 2.45f : 2.60f;
+
         bool midFired = false;
+        bool windupFired = false;
+        bool impactFired = false;
 
         Play(entityId, new Anim(dur, Ease.Linear, v =>
         {
             t.Motion.Alpha = 1f;
+            t.Motion.SquashX = 0f;
+            t.Motion.SquashY = 0f;
+            t.Motion.FlipSheenSuper = super ? 1f : 0f;
 
-            // 三段同步节奏：
-            //   [0.00 ~ 0.30] 上浮并蓄力放大（仍显示未进化态），与主战出框同步；
-            //   [0.30 ~ 0.62] 高空高速翻转，在正中侧身瞬间 (v=0.46) 切换为进化态 + 爆发进化光效；
-            //   [0.62 ~ 1.00] 展示进化新姿并平滑落下着陆，与主战收回拱框同帧完成！
-            if (v < 0.30f)
+            if (v < tWindupEnd)
             {
-                float k = Ease.OutCubic(v / 0.30f);
-                t.Motion.Offset = new Vector2(0f, -rise * k);
+                // 1+2) 起浮瞬间 (t=0) 即立刻叠加明显可见的递进蓄力抖动（初幅 28% 起步并平滑递进至 100% 峰值）
+                float u = v / Mathf.Max(0.001f, tWindupEnd);
+                float ramp = 0.28f + 0.72f * (u * u);
+                float jx = Mathf.Sin(u * 96f) * tremorAmp * ramp;
+                float jy = Mathf.Cos(u * 121f) * tremorAmp * 0.48f * ramp;
+
+                if (v < tRiseEnd)
+                {
+                    float kRise = Ease.OutCubic(v / Mathf.Max(0.001f, tRiseEnd));
+                    t.Motion.Offset = peakOffset * kRise + new Vector2(jx, jy);
+                    t.Motion.Scale = 1f + (peakScale - 1f) * kRise;
+                }
+                else
+                {
+                    if (!windupFired)
+                    {
+                        windupFired = true;
+                        onWindupStart?.Invoke();
+                    }
+                    t.Motion.Offset = peakOffset + new Vector2(jx, jy);
+                    t.Motion.Scale = peakScale;
+                }
                 t.Motion.FlipX = 0f;
-                t.Motion.Scale = 1f + (peakScale - 1f) * k;
+                t.Motion.FlipYaw = 0f;
             }
-            else if (v < 0.62f)
+            else if (v < tFlipEnd)
             {
-                float k = (v - 0.30f) / 0.32f;
-                t.Motion.Offset = new Vector2(0f, -rise - 8f * Mathf.Sin(k * Mathf.Pi));
-                t.Motion.FlipX = Ease.InOutCubic(k);
-                t.Motion.Scale = peakScale + 0.08f * Mathf.Sin(k * Mathf.Pi);
+                // 3) 0.10s 极速 3D 甩翻：前 50% 从 0° → +88° 甩向侧面，中点瞬间切换进化卡面，后 50% 从 -88° → 0° 甩入正面
+                if (!windupFired)
+                {
+                    windupFired = true;
+                    onWindupStart?.Invoke();
+                }
+                float k = (v - tWindupEnd) / Mathf.Max(0.001f, tFlipEnd - tWindupEnd);
+                t.Motion.Offset = peakOffset;
+                t.Motion.FlipX = 0f;
+                const float maxHalf = 1.54f; // ~88.2° 防 cos==0 除零退化
+                t.Motion.FlipYaw = k < 0.50f
+                    ? (k * 2f) * maxHalf
+                    : ((k - 0.50f) * 2f - 1f) * maxHalf;
+                t.Motion.Scale = peakScale + (isManual ? 0.12f : 0.05f) * Mathf.Sin(k * Mathf.Pi);
                 if (!midFired && k >= 0.50f)
                 {
                     midFired = true;
                     onFlipMidpoint?.Invoke();
                 }
             }
-            else
+            else if (v < tSettleEnd)
             {
+                // 4) 纯粹绕卡片垂直中线的真实 3D 刚性卡片惯性回弹（60°~66° 过冲 + 2.5 周期阻尼衰减，零位移漂移、零额外缩放干扰）
                 if (!midFired)
                 {
                     midFired = true;
                     onFlipMidpoint?.Invoke();
                 }
-                float k = (v - 0.62f) / 0.38f;
-                // 前 35% 空中短暂定格展示进化形态，后 65% 平滑加速落下着陆
-                float fall = k < 0.35f ? 0f : Ease.InCubic((k - 0.35f) / 0.65f);
-                t.Motion.Offset = new Vector2(0f, -rise * (1f - fall));
+                float u = (v - tFlipEnd) / Mathf.Max(0.001f, tSettleEnd - tFlipEnd);
+                float deltaRad = overshootRad * MathF.Exp(-bounceDecay * u) * MathF.Sin(MathF.Tau * bounceCycles * u);
+                t.Motion.Offset = peakOffset;
                 t.Motion.FlipX = 0f;
-                t.Motion.Scale = Mathf.Lerp(peakScale, 1f, fall);
+                t.Motion.FlipYaw = deltaRad;
+                t.Motion.Scale = peakScale;
+            }
+            else if (v < tPostHoldEnd)
+            {
+                // 5) 翻面回弹稳住后在左上角清晰展示进化新卡面，与主战者收尾节奏自然衔接
+                if (!midFired)
+                {
+                    midFired = true;
+                    onFlipMidpoint?.Invoke();
+                }
+                t.Motion.Offset = peakOffset;
+                t.Motion.FlipX = 0f;
+                t.Motion.FlipYaw = 0f;
+                t.Motion.Scale = peakScale;
+            }
+            else if (v < tSlamEnd)
+            {
+                // 6a) 起手短慢蓄势、后段大加速度狠砸回位（位移与缩放同步走高次幂加速度曲线，无抖动、无回弹）
+                if (!midFired)
+                {
+                    midFired = true;
+                    onFlipMidpoint?.Invoke();
+                }
+                float k = (v - tPostHoldEnd) / Mathf.Max(0.001f, tSlamEnd - tPostHoldEnd);
+                float slam = isManual ? MathF.Pow(k, 5.0f) : MathF.Pow(k, 4.2f);
+                t.Motion.Offset = peakOffset * (1f - slam);
+                t.Motion.FlipX = 0f;
+                t.Motion.FlipYaw = 0f;
+                t.Motion.Scale = Mathf.Lerp(peakScale, 1f, slam);
+            }
+            else
+            {
+                // 5) 砸地瞬间稳稳钉死原位（零压扁、零回弹）
+                if (!midFired)
+                {
+                    midFired = true;
+                    onFlipMidpoint?.Invoke();
+                }
+                if (!impactFired)
+                {
+                    impactFired = true;
+                    onSlamImpact?.Invoke();
+                }
+                t.Motion.Offset = Vector2.Zero;
+                t.Motion.FlipX = 0f;
+                t.Motion.FlipYaw = 0f;
+                t.Motion.Scale = 1f;
             }
         }, () =>
         {
@@ -442,6 +592,11 @@ public sealed class BoardAnimDirector
             {
                 midFired = true;
                 onFlipMidpoint?.Invoke();
+            }
+            if (!impactFired)
+            {
+                impactFired = true;
+                onSlamImpact?.Invoke();
             }
             ResetKeepLayout(t);
             onFinished?.Invoke();

@@ -42,7 +42,8 @@ public partial class SpineViewportWidget : Control
     private bool _clipToArch;
     private bool _invertArchVertically;
     private float _targetStep = 1f / 30f;
-    private float _frameAccum = 1f; // 首帧立即渲染
+    private float _frameAccum;
+    private bool _firstFrame;
 
     // 自动包围盒（Spine 坐标系：Y 向上）
     // _bounds*     = 可见非特效主体的包围盒（供全身预览）
@@ -63,6 +64,9 @@ public partial class SpineViewportWidget : Control
     public event Action<string> OnVoiceEvent;
 
     private string _skelBaseName = "";
+    private string _assetKey;
+    private TrackEntry _returnedTrack;
+    private float _backVisibleUntil;
     private bool _isGen1;
     private bool _isGen1EvolveSkin;
     private bool _gen1Evolved;
@@ -98,6 +102,7 @@ public partial class SpineViewportWidget : Control
         try
         {
             _skelBaseName = Path.GetFileNameWithoutExtension(skelPath) ?? "";
+            _assetKey = cached.Key;
             _isGen1 = isGen1;
             _isGen1EvolveSkin = isGen1EvolveSkin;
             _gen1Evolved = false;
@@ -114,7 +119,8 @@ public partial class SpineViewportWidget : Control
             if(!isGen1 && _nativeMain!=null)GD.Print($"[leader-native-prefab] {_skelBaseName} front={_nativeMain.FileName} scale={_nativeMain.ScaleXY()} back={_nativeBack?.FileName??"-"}");
             _skeletonData = cached.SkeletonData;
             _skeleton = new Skeleton(_skeletonData);
-            ApplyPreferredSkin(_skeleton, _skeletonData, initialSkin ?? _nativeMain?.Skin ?? _leaderParam?.InitialSkinName);
+            ApplyPreferredSkin(_skeleton, _skeletonData, initialSkin ?? _nativeMain?.Skin ?? _leaderParam?.InitialSkinName,
+                isGen1 || initialSkin != null ? null : _skelBaseName);
             bool mirror = flipX ^ ((_nativeMain?.FlipX ?? _leaderParam?.MainInitialFlipX) == true);
             _skeleton.ScaleX = mirror ? -1f : 1f;
             _skeleton.ScaleY = (_nativeMain?.FlipY ?? _leaderParam?.MainInitialFlipY) == true ? -1f : 1f;
@@ -232,8 +238,13 @@ public partial class SpineViewportWidget : Control
         if (_animState != null)
             _animState.Event -= OnSpineAnimationEvent;
         _skeletonData = null;
+        _assetKey = null;
+        _returnedTrack = null;
+        _backVisibleUntil = 0f;
         _skeleton = null;
         _animState = null;
+        _frameAccum = 0f;
+        _firstFrame = true;
         _idleAnimName = null;
         _skelBaseName = "";
         _tapAnimNames.Clear();
@@ -328,6 +339,9 @@ public partial class SpineViewportWidget : Control
         return SetMotion(loseAnim, 0.03f);
     }
 
+    /// <summary>当点击互动播放 09_excite / 09_excite_b 表情动作时触发，供外部热加载 Excite 粒子特效同步播放。</summary>
+    public event Action<string> OnExciteAnimationStarted;
+
     // The click is our UI convenience; the selected response is the actual
     // original character emotion row (motion + face), never a random clip.
     public void TriggerTapReaction()
@@ -345,7 +359,10 @@ public partial class SpineViewportWidget : Control
             return;
         }
         if (_tapAnimNames.Count == 0) return;
-        SetMotion(_tapAnimNames[_rng.Next(_tapAnimNames.Count)], mixDuration: 0.03f);
+        string chosen = _tapAnimNames[_rng.Next(_tapAnimNames.Count)];
+        SetMotion(chosen, mixDuration: 0.03f);
+        if (chosen.StartsWith("09_excite", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(_skelBaseName))
+            OnExciteAnimationStarted?.Invoke(_skelBaseName);
     }
 
     internal static bool ApplyExactGen1Face(Skeleton skeleton,string face)
@@ -356,6 +373,46 @@ public partial class SpineViewportWidget : Control
         skeleton.SetSkin(skin);
         skeleton.SetSlotsToSetupPose();
         return true;
+    }
+
+    // Keep the exact cut-in pose and the unplayed portion of its track.
+    // The portrait switches to idle only after the track's last key.
+    internal void ResumeAfterCutIn(string assetKey, Skeleton front, AnimationState state,
+        Skeleton back, AnimationState backState)
+    {
+        if (!IsLoaded || _assetKey != assetKey || string.IsNullOrEmpty(_idleAnimName)
+            || state?.GetCurrent(0) is not { } track
+            || front?.Data.FindAnimation(_idleAnimName) == null) return;
+        _animState.Event -= OnSpineAnimationEvent;
+        _skeleton = front;
+        _skeletonData = front.Data;
+        _animState = state;
+        _animState.Event += OnSpineAnimationEvent;
+        _returnedTrack = track;
+        _backVisibleUntil = 0f;
+        _gen1FaceResetPending = _isGen1;
+        _gen1IdleFaceHold = 0f;
+        _showBack = _isGen1 && _backSkeleton != null;
+        if (_showBack && backState != null && !string.IsNullOrEmpty(_backIdle)
+            && back?.Data.FindAnimation(_backIdle) != null)
+        {
+            _backSkeleton = back;
+            _backState = backState;
+            ReturnToIdle(_backState, _backIdle);
+        }
+        GD.Print($"[leader-return] {_skelBaseName} clip={track.Animation.Name} time={track.TrackTime:F3} duration={track.AnimationEnd:F3} idle={_idleAnimName}");
+        ReturnToIdle(state, _idleAnimName);
+        _frameAccum = 0f;
+        QueuePortraitFrame();
+    }
+
+    private static void ReturnToIdle(AnimationState state, string idleName, float minTime = 0f)
+    {
+        var current = state.GetCurrent(0);
+        if (current == null || string.IsNullOrEmpty(idleName)) return;
+        state.Data.SetMix(current.Animation.Name, idleName, 0f);
+        float release = MathF.Max(current.AnimationEnd, minTime);
+        state.AddAnimation(0, idleName, true, release);
     }
 
     internal void MarkGen1SkinEvolved()
@@ -397,6 +454,17 @@ public partial class SpineViewportWidget : Control
         _gen1FaceResetPending=true;
         _gen1IdleFaceHold=request.IsIdle?idleFaceHold:0f;
         float duration=request.IsIdle?idleFaceHold:clip.Duration/MathF.Max(.01f,_animState.TimeScale);
+        if (!request.IsIdle && request.EmotionId is >= 17 and <= 19)
+        {
+            // AddAnimation(delay: 0) subtracts the mix duration. Evolution
+            // tracks must reach the last key before the idle mix starts.
+            if (_animState.GetCurrent(0)?.Next is { } idle) idle.Delay = clip.Duration;
+            if (_backState?.GetCurrent(0) is { Next: { } backIdle } back && back.Animation.Name == clip.Name)
+            {
+                backIdle.Delay = back.AnimationEnd;
+                duration = MathF.Max(duration, back.AnimationEnd / _backState.TimeScale);
+            }
+        }
         GD.Print($"[leader-motion] gen1 {_skelBaseName} emotion={request.EmotionId} motion={clip.Name} face={request.FaceName??"-"} faceApplied={applied} evolved={_gen1Evolved} duration={duration:F3}");
         return duration;
     }
@@ -438,10 +506,27 @@ public partial class SpineViewportWidget : Control
             return 0f;
         }
         var clip = ResolveAnimation(chosen);
-        if (clip == null || !SetMotion(clip.Name, mixDuration: 0.03f)) return 0f;
-        float duration = clip.Duration / MathF.Max(0.01f, _animState.TimeScale);
-        GD.Print($"[leader-motion] {_skelBaseName} role={(isEnemy ? "enemy" : "ally")} clip={clip.Name} degraded={degraded} duration={duration:F3}");
-        return duration;
+        if (clip == null) return 0f;
+        float duration = clip.Duration / MathF.Max(.01f, _animState.TimeScale);
+        var (delay, _) = SpineParamCatalog.EvolutionTiming(_skelBaseName, _leaderParam, clip.Name, duration);
+        _frameAccum = 0f;
+        var entry = _animState.SetAnimation(0, clip, false);
+        entry.MixDuration = 0f;
+        entry.Delay = delay * _animState.TimeScale;
+        _returnedTrack = entry;
+        _backVisibleUntil = 0f;
+        if (_backState != null && ShouldShowBack(clip.Name)
+            && ResolveAnimation(_backSkeleton.Data, clip.Name) is { } back)
+        {
+            _backState.SetAnimation(0, back, false).MixDuration = 0f;
+            float backDuration = back.Duration / _backState.TimeScale;
+            duration = MathF.Max(duration, backDuration);
+            _backVisibleUntil = backDuration * _animState.TimeScale;
+            ReturnToIdle(_backState, _backIdle);
+        }
+        ReturnToIdle(_animState, _idleAnimName, duration * _animState.TimeScale);
+        GD.Print($"[leader-motion] {_skelBaseName} role={(isEnemy ? "enemy" : "ally")} clip={clip.Name} degraded={degraded} duration={duration:F3} delay={delay:F3} backUntil={_backVisibleUntil:F3}");
+        return delay + duration;
     }
 
     public override void _ExitTree()
@@ -680,7 +765,8 @@ public partial class SpineViewportWidget : Control
             Size = _renderResolution,
             TransparentBg = true,
             RenderTargetUpdateMode = SubViewport.UpdateMode.Once,
-            Msaa2D = Viewport.Msaa.Msaa4X,
+            Msaa2D = RenderingServer.GetCurrentRenderingMethod() == "gl_compatibility"
+                ? Viewport.Msaa.Disabled : Viewport.Msaa.Msaa4X,
             CanvasItemDefaultTextureFilter = Viewport.DefaultCanvasItemTextureFilter.LinearWithMipmaps,
         };
         AddChild(_mainViewport);
@@ -726,11 +812,19 @@ public partial class SpineViewportWidget : Control
         }
     }
 
-    internal static void ApplyPreferredSkin(Skeleton skeleton, SkeletonData data, string preferredSkinName = null)
+    internal static void ApplyPreferredSkin(Skeleton skeleton, SkeletonData data, string preferredSkinName = null,
+        string gen2FrontId = null)
     {
         if (skeleton == null || data == null || data.Skins.Count <= 1) return;
-        // 优先遵循 leader_params_all.json 中的 initialSkinName（二代通常为 "JP"），一代主战者面部在 "skin_01" 中
-        // Empty is an authored default skin, null is unavailable metadata.
+        // LeaderSkinSpineObject.SetIsEnglish(false) runs after prefab setup on the front rig.
+        // The local battle voice set is Japanese. Only the six special rigs retain default.
+        // Both callers reset the slots with SetToSetupPose immediately after selecting a skin.
+        if (gen2FrontId?.StartsWith("class_", StringComparison.OrdinalIgnoreCase) == true)
+        {
+            string skin = gen2FrontId.Contains("10000", StringComparison.Ordinal) ||
+                          gen2FrontId is "class_1105" or "class_100012" ? "default" : "JP";
+            if (data.FindSkin(skin) != null) preferredSkinName = skin;
+        }
         if (preferredSkinName != null)
         {
             if (preferredSkinName.Length == 0) return;
@@ -765,13 +859,26 @@ public partial class SpineViewportWidget : Control
             return;
         }
 
-        // 按目标帧率节流按需单帧渲染（战斗拱框 30fps，预览 45fps），为录屏留足 GPU 带宽
+        // Match the cut-in clock while playing the remainder of an evolve
+        // clip. Throttle idle portraits and model previews as usual.
         _frameAccum += Math.Clamp((float)delta, 0f, 0.08f);
-        if (_frameAccum < _targetStep) return;
+        if (!_firstFrame && _returnedTrack == null && !_gen1FaceResetPending && _frameAccum < _targetStep) return;
+        _firstFrame = false;
         float dt = _frameAccum;
         _frameAccum = 0f;
 
+        UpdatePortrait(dt);
+    }
+
+    private void UpdatePortrait(float dt)
+    {
         _animState.Update(dt);
+        var current = _animState.GetCurrent(0);
+        if (_returnedTrack != null && current != _returnedTrack)
+        {
+            GD.Print($"[leader-timeline] {_skelBaseName} resumed={current?.Animation?.Name} time={current?.TrackTime:F3}");
+            _returnedTrack = null;
+        }
         if(_gen1FaceResetPending)
         {
             _gen1IdleFaceHold=MathF.Max(0f,_gen1IdleFaceHold-dt);
@@ -787,16 +894,25 @@ public partial class SpineViewportWidget : Control
         _skeleton.UpdateWorldTransform(Skeleton.Physics.Update);
         if (_backState != null)
         {
-            _showBack = ShouldShowBack(_animState.GetCurrent(0)?.Animation?.Name);
+            bool timedBack = !_isGen1 && _returnedTrack != null;
+            _showBack = timedBack
+                ? current.Delay <= 0 && current.TrackTime < _backVisibleUntil
+                : ShouldShowBack(current?.Animation?.Name);
             if (_showBack)
             {
-                _backState.Update(dt);
+                float backDt = timedBack ? MathF.Min(dt, current.TrackTime / _animState.TimeScale) : dt;
+                _backState.Update(backDt);
                 _backState.Apply(_backSkeleton);
-                _backSkeleton.Update(dt);
+                _backSkeleton.Update(backDt);
                 _backSkeleton.UpdateWorldTransform(Skeleton.Physics.Update);
             }
         }
 
+        QueuePortraitFrame();
+    }
+
+    private void QueuePortraitFrame()
+    {
         if (_mainViewport != null && IsInstanceValid(_mainViewport))
             _mainViewport.RenderTargetUpdateMode = SubViewport.UpdateMode.Once;
         if (_backRenderNode != null)
@@ -805,6 +921,20 @@ public partial class SpineViewportWidget : Control
             if (_showBack) _backRenderNode.SyncAndQueueRedraw();
         }
         _renderNode?.SyncAndQueueRedraw();
+    }
+
+    // The out-of-frame renderer starts and ends on this exact projection.
+    internal (float Scale, Vector2 Origin) PortraitProjection(Rect2 area)
+    {
+        ComputeTransform(area.Size, out float scale, out float x, out float y);
+        return (scale, area.Position + new Vector2(x, y));
+    }
+
+    internal Gen2NativePrefabCatalog.Projection? BattleProjection(Rect2 area)
+    {
+        if (_nativeHost == null || _nativeMain == null) return null;
+        var p = _nativeHost.MakeProjection(_nativeMain, area.Size);
+        return p with { Origin = area.Position + p.Origin };
     }
 
     /// <summary>计算 Spine 世界坐标到 SubViewport 像素坐标的仿射缩放与偏移。</summary>
@@ -954,15 +1084,15 @@ public partial class SpineViewportWidget : Control
                 bool pma;
                 float r, g, b, a;
 
+                // Spine resolves sequence frames and UVs in ComputeWorldVertices, before the texture lookup.
                 if (att is RegionAttachment region)
                 {
+                    EnsureVerts(8);
+                    region.ComputeWorldVertices(slot, _worldVerts, 0, 2);
                     var atlasRegion = region.Region as AtlasRegion;
                     tex = atlasRegion?.page?.rendererObject as Texture2D;
                     if (tex == null) { _clipper.ClipEnd(slot); continue; }
                     pma = atlasRegion.page.pma;
-
-                    EnsureVerts(8);
-                    region.ComputeWorldVertices(slot, _worldVerts, 0, 2);
                     worldVertsLen = 8;
                     uvs = region.UVs;
                     triangles = QuadTriangles;
@@ -970,14 +1100,13 @@ public partial class SpineViewportWidget : Control
                 }
                 else if (att is MeshAttachment mesh)
                 {
+                    worldVertsLen = mesh.WorldVerticesLength;
+                    EnsureVerts(worldVertsLen);
+                    mesh.ComputeWorldVertices(slot, 0, worldVertsLen, _worldVerts, 0, 2);
                     var atlasRegion = mesh.Region as AtlasRegion;
                     tex = atlasRegion?.page?.rendererObject as Texture2D;
                     if (tex == null) { _clipper.ClipEnd(slot); continue; }
                     pma = atlasRegion.page.pma;
-
-                    worldVertsLen = mesh.WorldVerticesLength;
-                    EnsureVerts(worldVertsLen);
-                    mesh.ComputeWorldVertices(slot, 0, worldVertsLen, _worldVerts, 0, 2);
                     uvs = mesh.UVs;
                     triangles = mesh.Triangles;
                     r = mesh.R; g = mesh.G; b = mesh.B; a = mesh.A;
@@ -1191,7 +1320,7 @@ public partial class SpineViewportWidget : Control
             return blend switch
             {
                 BlendMode.Additive => new CanvasItemMaterial { BlendMode = CanvasItemMaterial.BlendModeEnum.Add },
-                BlendMode.Multiply => new CanvasItemMaterial { BlendMode = CanvasItemMaterial.BlendModeEnum.Mul },
+                BlendMode.Multiply => StraightMultiplyMaterial(),
                 BlendMode.Screen => new CanvasItemMaterial { BlendMode = CanvasItemMaterial.BlendModeEnum.Add },
                 _ => null,
             };
@@ -1265,6 +1394,24 @@ public partial class SpineViewportWidget : Control
                 COLOR = vec4(light + dark, t.a * v_color.a);
             }
             """
+    };
+
+    // The separate RGB and alpha atlases contain colour outside the mask.
+    // With blend_mul, transparent pixels must multiply the destination by
+    // white. COLOR in fragment already includes both slot and texture alpha.
+    private static Shader _straightMultiply;
+    internal static ShaderMaterial StraightMultiplyMaterial() => new()
+    {
+        Shader = _straightMultiply ??= new Shader
+        {
+            Code = """
+                shader_type canvas_item;
+                render_mode blend_mul, unshaded;
+                void fragment() {
+                    COLOR = vec4(mix(vec3(1.0), COLOR.rgb, COLOR.a), 1.0);
+                }
+                """
+        }
     };
 
     private static Shader GetPmaMulShader() => _pmaMulShader ??= new Shader

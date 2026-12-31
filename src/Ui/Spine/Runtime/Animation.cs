@@ -286,6 +286,7 @@ namespace Spine {
 		public const int LINEAR = 0, STEPPED = 1, BEZIER = 2, BEZIER_SIZE = 18;
 
 		internal float[] curves;
+		internal bool normalized38;
 		/// <summary>The number of key frames for this timeline.</summary>
 
 		/// <param name="bezierCount">The maximum number of Bezier curves. See <see cref="Shrink(int)"/>.</param>
@@ -370,6 +371,15 @@ namespace Spine {
 		/// <param name="valueOffset">The offset from <c>frameIndex</c> to the value this curve is used for.</param>
 		/// <param name="i">The index of the Bezier segments. See <see cref="GetCurveType(int)"/>.</param>
 		public float GetBezierValue (float time, int frameIndex, int valueOffset, int i) {
+			if (normalized38) {
+				// Normalize time before interpolation. Rounding absolute handles to
+				// floats loses significant detail near steep, one-frame motion.
+				int next = frameIndex + FrameEntries;
+				float end = frames[next];
+				float t = MathUtils.Clamp(1 - (time - end) / (frames[frameIndex] - end), 0, 1);
+				float value = frames[frameIndex + valueOffset];
+				return value + (frames[next + valueOffset] - value) * NormalizedPercent(t, i - (valueOffset - 1) * BEZIER_SIZE);
+			}
 			float[] curves = this.curves;
 			if (curves[i] > time) {
 				float x = frames[frameIndex], y = frames[frameIndex + valueOffset];
@@ -387,6 +397,17 @@ namespace Spine {
 				float x = curves[n - 2], y = curves[n - 1];
 				return y + (time - x) / (frames[frameIndex] - x) * (frames[frameIndex + valueOffset] - y);
 			}
+		}
+
+		float NormalizedPercent (float t, int i) {
+			float x = 0, y = 0;
+			for (int end = i + BEZIER_SIZE; i < end; i += 2) {
+				float nextX = curves[i], nextY = curves[i + 1];
+				if (nextX >= t && nextX > x) return y + (nextY - y) * (t - x) / (nextX - x);
+				x = nextX;
+				y = nextY;
+			}
+			return x >= 1 ? y : y + (1 - y) * (t - x) / (1 - x);
 		}
 	}
 

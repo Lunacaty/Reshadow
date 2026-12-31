@@ -1,0 +1,37 @@
+{
+  "Version": 3,
+  "FileReferences": {
+    "Moc": "angelica.moc3",
+    "Textures": [
+      "angelica.4096/texture_00.png"
+    ],
+    "DisplayInfo": "angelica.cdi3.json",
+    "Physics": "angelica.physics3.json",
+    "Motions": {
+      "Idle": [
+        {
+          "File": "animations/angelica_idle.motion3.json",
+          "FadeInTime": 0.4,
+          "FadeOutTime": 0.42
+        }
+      ]
+    }
+  },
+  "Groups": [
+    {
+      "Target": "Parameter",
+      "Name": "EyeBlink",
+      "Ids": [
+        "ParamEyeLOpen",
+        "ParamEyeROpen"
+      ]
+    },
+    {
+      "Target": "Parameter",
+      "Name": "LipSync",
+      "Ids": [
+        "ParamMouthOpenY"
+      ]
+    }
+  ]
+}

@@ -218,6 +218,8 @@ public sealed unsafe class CubismModelInstance : IDisposable
         if (!_paramIndices.ContainsKey("ParamEyeLSmile")) _idxEyeLSmile = -1;
         if (!_paramIndices.ContainsKey("ParamEyeRSmile")) _idxEyeRSmile = -1;
 
+        // Only the matching wind channels receive this second gust. Sleeves,
+        // wing roots and equipment have their own tuned physics3 chains.
         _hairBreezeParams.Clear();
         AddHairParam("ParamHairFront",   0.00f, 0.24f);
         AddHairParam("ParamHairFront1",  0.00f, 0.22f);
@@ -254,8 +256,46 @@ public sealed unsafe class CubismModelInstance : IDisposable
         _tapImpulse = 1.0f;
     }
 
-    /// <summary>推进一帧待机动画 + 物理计算 + 模型网格更新。</summary>
-    public void Update(float deltaTime)
+    // A return pose sits above the continuously running idle simulation. In these
+    // rigs the physics outputs also own AngleX/Y/Z, the torso and the eyes.
+    internal readonly ref struct Pose
+    {
+        private readonly Dictionary<string, int> _indices;
+        private readonly float* _values;
+        private readonly float* _mins;
+        private readonly float* _maxs;
+
+        internal Pose(Dictionary<string, int> indices, float* values, float* mins, float* maxs)
+        {
+            _indices = indices;
+            _values = values;
+            _mins = mins;
+            _maxs = maxs;
+        }
+
+        internal void Blend(string id, float target, float weight)
+        {
+            if (!_indices.TryGetValue(id, out int i)) return;
+            float v = Math.Clamp(target, _mins[i], _maxs[i]);
+            _values[i] += (v - _values[i]) * weight;
+        }
+    }
+
+    internal interface IPoseLayer
+    {
+        void Apply(Pose pose);
+    }
+
+    internal void PrepareForReturn(float duration)
+    {
+        _tapImpulse = _blinkPhase = 0f;
+        _doubleBlinkPending = false;
+        _blinkTimer = MathF.Max(_blinkTimer, duration + 0.65f);
+    }
+
+    public void Update(float deltaTime) => Update(deltaTime, null);
+
+    internal void Update(float deltaTime, IPoseLayer layer)
     {
         if (!IsValid) return;
         float dt = Math.Clamp(deltaTime, 0f, 0.08f);
@@ -295,7 +335,6 @@ public sealed unsafe class CubismModelInstance : IDisposable
         float angleX = idleHeadX + _lookCurX * 14.0f;
         float angleY = idleHeadY + _lookCurY * 10.0f - tapNod;
         float angleZ = idleHeadZ + _lookCurX * -4.0f;
-
         SetParam(values, mins, maxs, _idxAngleX, angleX);
         SetParam(values, mins, maxs, _idxAngleY, angleY);
         SetParam(values, mins, maxs, _idxAngleZ, angleZ);
@@ -303,7 +342,6 @@ public sealed unsafe class CubismModelInstance : IDisposable
         SetParam(values, mins, maxs, _idxBodyX, angleX * 0.28f + 1.2f * MathF.Sin(t * 0.31f));
         SetParam(values, mins, maxs, _idxBodyY, (breath - 0.5f) * 2.2f + _lookCurY * 2.5f);
         SetParam(values, mins, maxs, _idxBodyZ, angleZ * 0.32f);
-
         // 5) 眼球轻微游动 + 跟随
         float eyeX = Math.Clamp(_lookCurX * 0.65f + 0.15f * MathF.Sin(t * 0.67f), -1f, 1f);
         float eyeY = Math.Clamp(_lookCurY * 0.55f + 0.10f * MathF.Cos(t * 0.49f), -1f, 1f);
@@ -315,15 +353,14 @@ public sealed unsafe class CubismModelInstance : IDisposable
         foreach (int idx in _eyeBlinkParamIndices)
             SetParam(values, mins, maxs, idx, eyeOpen);
 
-        // 轻微点击微笑
-        if (_tapImpulse > 0.01f)
+        float smile = _tapImpulse > 0.01f ? MathF.Sin(_tapImpulse * MathF.PI) * 0.45f : 0f;
+        if (smile > 0.005f)
         {
-            float smile = MathF.Sin(_tapImpulse * MathF.PI) * 0.45f;
             SetParam(values, mins, maxs, _idxEyeLSmile, smile);
             SetParam(values, mins, maxs, _idxEyeRSmile, smile);
         }
 
-        // 7) 物理模拟（注入温和低频微风，周期 ~3.5~5.8s，自然带动前后发与裙摆绝不高频抖动）
+        // Let the ordinary breeze continue under the gesture so its phase survives the cut.
         if (_physics != null)
         {
             float windX = 0.14f * MathF.Sin(t * 1.08f) + 0.07f * MathF.Sin(t * 1.72f + 0.8f);
@@ -332,7 +369,6 @@ public sealed unsafe class CubismModelInstance : IDisposable
             _physics.Evaluate(dt, values, mins, maxs, defs, paramCount);
         }
 
-        // 7.5) 为刘海与胸前侧发叠加相位错开的柔和微风余摆（确保战斗拱框内清晰灵动、绝不僵硬）
         for (int h = 0; h < _hairBreezeParams.Count; h++)
         {
             var (idx, lag, ampRatio) = _hairBreezeParams[h];
@@ -343,7 +379,7 @@ public sealed unsafe class CubismModelInstance : IDisposable
             values[idx] = Math.Clamp(values[idx] + boost, mins[idx], maxs[idx]);
         }
 
-        // 8) 提交给 Cubism Core 更新顶点网格
+        layer?.Apply(new Pose(_paramIndices, values, mins, maxs));
         CubismCoreNative.csmUpdateModel(_model);
     }
 

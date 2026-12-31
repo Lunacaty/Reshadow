@@ -3,7 +3,7 @@ using ShadowverseFan.Ui.Theme;
 
 namespace ShadowverseFan.Ui.Widgets;
 
-internal enum MenuSymbol { Battle, Lan, Deck, Book, Replay, Director, Quill, Pack, Exit }
+internal enum MenuSymbol { Battle, Lan, Deck, Book, Replay, Director, Quill, Pack, Settings, Exit }
 
 internal partial class CourtMenuButton : BaseButton
 {
@@ -137,6 +137,14 @@ internal partial class CourtMenuButton : BaseButton
             case MenuSymbol.Pack:
                 Path(new(0,12),new(11,6),new(11,-6),new(0,-12),new(-11,-6),new(-11,6),new(0,12),new(0,0),
                     new(-11,-6),new(0,0),new(11,-6));
+                break;
+            case MenuSymbol.Settings:
+                Ring(0, 0, 5.2f);
+                for (int i = 0; i < 6; ++i)
+                {
+                    var dir = Vector2.Right.Rotated(i * Mathf.Tau / 6f);
+                    Path(dir * 7.2f, dir * 10.8f);
+                }
                 break;
             case MenuSymbol.Exit:
                 Path(new(2,-5),new(2,-11),new(-10,-11),new(-10,11),new(2,11),new(2,5));

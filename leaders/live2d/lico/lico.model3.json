@@ -1,0 +1,37 @@
+{
+  "Version": 3,
+  "FileReferences": {
+    "Moc": "lico.moc3",
+    "Textures": [
+      "lico.4096/texture_00.png"
+    ],
+    "DisplayInfo": "lico.cdi3.json",
+    "Physics": "lico.physics3.json",
+    "Motions": {
+      "Idle": [
+        {
+          "File": "animations/lico_idle.motion3.json",
+          "FadeInTime": 0.4,
+          "FadeOutTime": 0.42
+        }
+      ]
+    }
+  },
+  "Groups": [
+    {
+      "Target": "Parameter",
+      "Name": "EyeBlink",
+      "Ids": [
+        "ParamEyeLOpen",
+        "ParamEyeROpen"
+      ]
+    },
+    {
+      "Target": "Parameter",
+      "Name": "LipSync",
+      "Ids": [
+        "ParamMouthOpenY"
+      ]
+    }
+  ]
+}

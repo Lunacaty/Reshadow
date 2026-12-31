@@ -9,16 +9,131 @@ internal static class SunCourt
     public static readonly Color Ink = new("271510"), Gold = new("E2AE61"), Light = new("FFF0C5"),
         Bronze = new("88502B"), Wine = new("89252A"), Clear = new("27151000");
 
-    private static Font _roman, _display;
+    private static Font _roman, _display, _statNumber;
     public static Font Roman => _roman ??= new SystemFont { FontNames = ["Baskerville Old Face", "Georgia", "Times New Roman", "serif"] };
     public static Font Display => _display ??= new SystemFont { FontNames = ["STZhongsong", "SimSun", "Songti SC", "Noto Serif CJK SC"], FontWeight = 650 };
+    public static Font StatNumberFont => _statNumber ??= CreateStatNumberFont();
+
+    private static Font CreateStatNumberFont()
+    {
+        using var stream = typeof(SunCourt).Assembly.GetManifestResourceStream("Reshadow.Fonts.CinzelDecorative-Bold.ttf");
+        if (stream != null)
+        {
+            var bytes = new byte[checked((int)stream.Length)];
+            stream.ReadExactly(bytes);
+            return new FontFile
+            {
+                Data = bytes,
+                Oversampling = 2.0f,
+            };
+        }
+        return new SystemFont
+        {
+            FontNames = ["Georgia", "Cambria", "Times New Roman"],
+            FontWeight = 800,
+            Oversampling = 2.0f,
+        };
+    }
 
     private static Texture2D _court;
-    private static readonly string[] MenuNames = ["Clockwork", "Airmail", "Dawn", "Lotus", "Shrine", "Tideglass", "Starweaver"];
-    private static readonly Texture2D[] _menu = new Texture2D[MenuNames.Length];
-    // 菜单第一次打开时解码一次，切图时只变更绘制透明度。
-    public static Texture2D MenuPainting(int id) => _menu[id] ??= LoadPainting(MenuNames[id]);
-    internal static string MenuVideoPath(int id) => $"res://src/Ui/MenuVideo/{MenuNames[id]}.ogv";
+    private sealed record MenuWallpaperEntry(string Name, string VideoPath, string StillPath);
+    private static readonly string[] DefaultMenuOrder = ["Claire", "Sylfreya", "Malu", "Velary", "Lico", "Carmilla", "Angelica", "Rochelle"];
+    private static System.Collections.Generic.List<MenuWallpaperEntry> _menuEntries;
+    private static Texture2D[] _menu;
+
+    private static System.Collections.Generic.List<MenuWallpaperEntry> EnsureMenuEntries()
+    {
+        if (_menuEntries != null) return _menuEntries;
+        var list = new System.Collections.Generic.List<MenuWallpaperEntry>();
+        var seen = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void TryAddFolder(string dir)
+        {
+            if (!System.IO.Directory.Exists(dir)) return;
+            string name = System.IO.Path.GetFileName(dir);
+            if (string.IsNullOrEmpty(name) || !seen.Add(name)) return;
+            string vid = FindInDir(dir, "wallpaper.ogv", $"{name}-wallpaper.ogv");
+            string png = FindInDir(dir, "wallpaper.png", $"{name}-wallpaper.png");
+            if (!string.IsNullOrEmpty(vid) || !string.IsNullOrEmpty(png))
+                list.Add(new MenuWallpaperEntry(name, vid, png));
+        }
+
+        static string FindInDir(string dir, params string[] names)
+        {
+            foreach (var n in names)
+            {
+                string p = System.IO.Path.Combine(dir, n);
+                if (System.IO.File.Exists(p)) return p;
+            }
+            return "";
+        }
+
+        string root = ContentPaths.Root ?? "";
+        // 1) 优先按默认顺序扫描 8 位原创主战的自包含目录 leaders/live2d/<name>/
+        foreach (var defName in DefaultMenuOrder)
+            TryAddFolder(System.IO.Path.Combine(root, "leaders", "live2d", defName.ToLowerInvariant()));
+
+        // 2) 自动扫描所有其他自包含主战目录（leaders/live2d/*/ 与 leaders/custom/*/）
+        foreach (var parent in new[]
+        {
+            System.IO.Path.Combine(root, "leaders", "live2d"),
+            System.IO.Path.Combine(root, "leaders", "custom"),
+        })
+        {
+            if (!System.IO.Directory.Exists(parent)) continue;
+            var dirs = System.IO.Directory.GetDirectories(parent);
+            Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
+            foreach (var sub in dirs) TryAddFolder(sub);
+        }
+
+        // 3) 向下兼容旧的 leaders/wallpapers/<Name>-wallpaper.ogv|.png 与内置回退
+        foreach (var defName in DefaultMenuOrder)
+        {
+            if (!seen.Add(defName)) continue;
+            string vid = ContentPaths.FilePath("leaders", "wallpapers", $"{defName}-wallpaper.ogv");
+            string png = ContentPaths.FilePath("leaders", "wallpapers", $"{defName}-wallpaper.png");
+            list.Add(new MenuWallpaperEntry(
+                defName,
+                System.IO.File.Exists(vid) ? vid : $"res://src/Ui/MenuVideo/{defName}.ogv",
+                System.IO.File.Exists(png) ? png : ""));
+        }
+
+        _menuEntries = list;
+        _menu = new Texture2D[list.Count];
+        return _menuEntries;
+    }
+
+    internal static int MenuSceneCount => EnsureMenuEntries().Count;
+    // 菜单第一次打开时从外置热加载目录解码一次，切图时只变更绘制透明度。
+    public static Texture2D MenuPainting(int id)
+    {
+        var entries = EnsureMenuEntries();
+        if (entries.Count == 0) return Court;
+        if ((uint)id >= (uint)entries.Count) id = 0;
+        return _menu[id] ??= LoadMenuWallpaperStill(entries[id]);
+    }
+    internal static string MenuVideoPath(int id)
+    {
+        var entries = EnsureMenuEntries();
+        if (entries.Count == 0) return "";
+        if ((uint)id >= (uint)entries.Count) id = 0;
+        var e = entries[id];
+        if (!string.IsNullOrEmpty(e.VideoPath)) return e.VideoPath;
+        return $"res://src/Ui/MenuVideo/{e.Name}.ogv";
+    }
+    private static Texture2D LoadMenuWallpaperStill(MenuWallpaperEntry entry)
+    {
+        if (!string.IsNullOrEmpty(entry.StillPath) && System.IO.File.Exists(entry.StillPath))
+        {
+            using var img = new Image();
+            if (img.Load(entry.StillPath) == Error.Ok)
+            {
+                img.GenerateMipmaps();
+                return ImageTexture.CreateFromImage(img);
+            }
+        }
+        return LoadPainting(entry.Name);
+    }
     public static Texture2D Court => _court ??= LoadPainting("Courtyard");
 
     private static readonly string[] BattleNames = ["Courtyard", "BattleFrost", "BattleForest", "BattleAstral"];
@@ -137,31 +252,172 @@ internal static class SunCourt
     }
 
     // 攻击用剑尖轮廓，生命用盾形，色弱玩家也能依靠形状和左右位置区分。
-    public static void StatBadge(CanvasItem c, Vector2 pos, bool attack, int value, Font font, Color number, float scale = 1)
+    // 纯代码按 SunCourt 统一几何金属画风分层绘制（无翅膀装饰）：
+    //   evolveTier == 0: 素雅古铜/精钢单层剑盾
+    //   evolveTier == 1: 锻金双层阶梯切角剑盾（1.08x）+ 顶部暖金小菱面
+    //   evolveTier >= 2: 星界紫金+铂白双层锐棱剑盾（1.14x）+ 顶部白金小菱钻
+    public static void StatBadge(CanvasItem c, Vector2 pos, bool attack, int value, Font font, Color number, float scale = 1, int evolveTier = 0)
     {
-        Vector2[] face = attack
-            ? [new(0,-19), new(14,-3), new(11,10), new(0,15), new(-11,10), new(-14,-3)]
-            : [new(0,-16), new(14,-11), new(13,4), new(8,11), new(0,17), new(-8,11), new(-13,4), new(-14,-11)];
-        Color tint = attack ? new("107789") : new("B21F35");
-        var colors = new Color[face.Length];
-        for (int i = 0; i < face.Length; i++)
+        float tierScale = evolveTier switch
         {
-            colors[i] = face[i].Y < 0 ? tint.Lightened(i == 0 ? .35f : .04f) : tint.Darkened(.52f);
-            face[i] = pos + face[i] * scale;
+            >= 2 => 1.14f,
+            1    => 1.08f,
+            _    => 1.00f,
+        };
+        float s = scale * tierScale;
+
+        Vector2[] raw = attack
+            ? [new(0, -21f), new(16f, -5f), new(13f, 12f), new(0, 18f), new(-13f, 12f), new(-16f, -5f)]
+            : [new(0, -18f), new(16f, -12f), new(15f, 5f), new(9f, 13f), new(0, 19f), new(-9f, 13f), new(-15f, 5f), new(-16f, -12f)];
+
+        static Vector2[] BuildPoly(Vector2[] src, Vector2 center, float mul, Vector2 offset = default)
+        {
+            var dst = new Vector2[src.Length];
+            for (int i = 0; i < src.Length; i++)
+                dst[i] = center + offset + src[i] * mul;
+            return dst;
         }
-        Vector2[] edge = [..face,face[0]];
-        c.DrawPolyline(edge, Ink, 4 * scale, true);
-        c.DrawPolygon(face, colors);
-        c.DrawPolyline(edge, Gold, 2 * scale, true);
-        c.DrawPolyline([face[^1],face[0],face[1]], Light, scale, true);
-        Center(c, font, value.ToString(), pos, (int)((value >= 100 ? 11 : value >= 10 ? 15 : 19) * scale), number, 4);
+        static Vector2[] Close(Vector2[] poly) => [..poly, poly[0]];
+
+        // 1) 柔和底影 + 纤细紧致的深墨外廓
+        var shadowPoly = BuildPoly(raw, pos, s * 1.11f, new Vector2(0f, 1.5f * scale));
+        c.DrawColoredPolygon(shadowPoly, new Color("12070672"));
+        if (evolveTier >= 2)
+        {
+            var haloPoly = BuildPoly(raw, pos, s * 1.17f);
+            c.DrawColoredPolygon(haloPoly, new Color("8B5CF630"));
+        }
+
+        float outerMul = evolveTier >= 1 ? 1.095f : 1.06f;
+        var inkOuter = BuildPoly(raw, pos, s * outerMul);
+        c.DrawColoredPolygon(inkOuter, Ink);
+
+        // 2) 纤细精致的金属边框（厚度收窄约 25~30%，把更多空间留给通透的中心宝石底面）
+        var metalOuter = BuildPoly(raw, pos, s * (evolveTier >= 1 ? 1.035f : 1.00f));
+        var metalCols = new Color[metalOuter.Length];
+        if (evolveTier >= 2)
+        {
+            // 超进化：外层深紫金 → 铂白紫晶锐棱渐变
+            for (int i = 0; i < raw.Length; i++)
+                metalCols[i] = raw[i].Y < -6f ? new Color("F3E8FF")
+                             : raw[i].Y < 4f  ? new Color("C084FC")
+                             : new Color("5B21B6");
+        }
+        else if (evolveTier == 1)
+        {
+            // 普通进化：精致暖鎏金双层阶梯
+            for (int i = 0; i < raw.Length; i++)
+                metalCols[i] = raw[i].Y < -6f ? new Color("FFF3B0")
+                             : raw[i].Y < 4f  ? new Color("F2B93B")
+                             : new Color("8A5212");
+        }
+        else
+        {
+            // 未进化：温润有质感的古铜单层金属边（不发白抢眼，亦不发黑发暗）
+            for (int i = 0; i < raw.Length; i++)
+                metalCols[i] = raw[i].Y < -6f ? new Color("E4BE88")
+                             : raw[i].Y < 4f  ? new Color("BC8B52")
+                             : new Color("754E27");
+        }
+        c.DrawPolygon(metalOuter, metalCols);
+        c.DrawPolyline(Close(metalOuter),
+            evolveTier >= 2 ? new Color("E9D5FFD4") : evolveTier == 1 ? new Color("FDE68AD4") : new Color("EDD0A4BB"),
+            1.0f * scale, true);
+
+        // 进化 / 超进化纤细双层阶梯凹槽与内金属刃
+        if (evolveTier >= 1)
+        {
+            var groove = BuildPoly(raw, pos, s * 0.96f);
+            c.DrawColoredPolygon(groove, evolveTier >= 2 ? new Color("27104A") : new Color("3A1F0A"));
+
+            var stepRim = BuildPoly(raw, pos, s * 0.93f);
+            var stepCols = new Color[stepRim.Length];
+            for (int i = 0; i < raw.Length; i++)
+            {
+                if (evolveTier >= 2)
+                    stepCols[i] = raw[i].Y < 0f ? new Color("FFFFFF") : new Color("A855F7");
+                else
+                    stepCols[i] = raw[i].Y < 0f ? new Color("FFF7CC") : new Color("D98A1A");
+            }
+            c.DrawPolygon(stepRim, stepCols);
+        }
+
+        // 3) 珐琅内腔：纯正高饱和「上暗下明」宝石渐变（绝不掺白、不见白）
+        //    左剑（攻击）：未进化=纯钴蓝 / 普通进化=醇暖金 / 超进化=纯紫晶
+        //    右盾（生命）：三档统一醇厚绯红宝石底面，靠古铜/锻金/紫金铂白框体区分精致度
+        float cavityMul = evolveTier >= 1 ? 0.875f : 0.90f;
+        var cavity = BuildPoly(raw, pos, s * cavityMul);
+        Color topTint, midTint, botTint, botRimTint;
+        if (attack)
+        {
+            if (evolveTier >= 2)
+            {
+                topTint = new Color("2E1065");
+                midTint = new Color("6D28D9");
+                botTint = new Color("9F5CF6");
+                botRimTint = new Color("A86BF788");
+            }
+            else if (evolveTier == 1)
+            {
+                topTint = new Color("5E2804");
+                midTint = new Color("B8660A");
+                botTint = new Color("E8A818");
+                botRimTint = new Color("F0B42488");
+            }
+            else
+            {
+                topTint = new Color("0A274A");
+                midTint = new Color("135898");
+                botTint = new Color("2B8CE0");
+                botRimTint = new Color("3598EA88");
+            }
+        }
+        else
+        {
+            topTint = new Color("450A14");
+            midTint = new Color("9F152D");
+            botTint = new Color("D9364E");
+            botRimTint = new Color("E2445C88");
+        }
+        var cavityCols = new Color[cavity.Length];
+        for (int i = 0; i < raw.Length; i++)
+            cavityCols[i] = raw[i].Y < -6f ? topTint : raw[i].Y < 5f ? midTint : botTint;
+        c.DrawPolygon(cavity, cavityCols);
+
+        // 纤细内腔边缘刻线 + 同色系极轻微底沿收边（不叠白色反光面、不混白）
+        int botIdx = attack ? 3 : 4;
+        c.DrawPolyline(Close(cavity),
+            evolveTier >= 2 ? new Color("C4B5FD99") : evolveTier == 1 ? new Color("F5C85C99") : new Color("D6AE7C80"),
+            (evolveTier >= 2 ? 1.0f : 0.9f) * scale, true);
+        c.DrawPolyline([cavity[botIdx - 1], cavity[botIdx], cavity[botIdx + 1]],
+            botRimTint, 0.95f * scale, true);
+
+        // 4) 进化 / 超进化顶部顶点简洁小菱面点缀（绝无翅膀）
+        if (evolveTier >= 1)
+        {
+            Vector2 apex = metalOuter[0] + new Vector2(0f, -0.4f * scale);
+            float rx = (evolveTier >= 2 ? 3.8f : 3.1f) * scale;
+            float ry = (evolveTier >= 2 ? 4.4f : 3.6f) * scale;
+            Vector2[] dOut = [apex + new Vector2(0, -ry - 1.0f * scale), apex + new Vector2(rx + 1.0f * scale, 0),
+                              apex + new Vector2(0, ry + 1.0f * scale), apex + new Vector2(-rx - 1.0f * scale, 0)];
+            c.DrawColoredPolygon(dOut, Ink);
+            Gem(c, apex, rx, ry, evolveTier >= 2 ? new Color("E0F2FE") : new Color("FDE047"));
+        }
+
+        // 5) 内嵌 CinzelDecorative-Bold 攻防数字（饱满大气填满徽章中心，粗深墨描边 #1A0C06 确保 100% 高对比清晰）
+        var numFont = StatNumberFont;
+        var numColor = number == Colors.White ? new Color("FFFDF6") : number;
+        int strokePx = Mathf.Max(4, Mathf.RoundToInt((attack && evolveTier == 1 ? 7.0f : 6.5f) * scale));
+        float yOff = (attack ? 1.2f : 0.6f) * scale;
+        int fontSize = Mathf.Max(12, Mathf.RoundToInt((value >= 100 ? 17f : value >= 10 ? 24f : 31f) * scale));
+        Center(c, numFont, value.ToString(), pos + new Vector2(0f, yOff), fontSize, numColor, strokePx, new Color("1A0C06"));
     }
 
-    public static void Center(CanvasItem c, Font font, string text, Vector2 p, int size, Color color, int stroke = 0)
+    public static void Center(CanvasItem c, Font font, string text, Vector2 p, int size, Color color, int stroke = 0, Color? strokeColor = null)
     {
         float w = font.GetStringSize(text, HorizontalAlignment.Left, -1, size).X;
         var pos = (p + new Vector2(-w * .5f, (font.GetAscent(size) - font.GetDescent(size)) * .5f)).Round();
-        if (stroke > 0) c.DrawStringOutline(font, pos, text, HorizontalAlignment.Left, -1, size, stroke, Ink);
+        if (stroke > 0) c.DrawStringOutline(font, pos, text, HorizontalAlignment.Left, -1, size, stroke, strokeColor ?? Ink);
         c.DrawString(font, pos, text, HorizontalAlignment.Left, -1, size, color);
     }
 }

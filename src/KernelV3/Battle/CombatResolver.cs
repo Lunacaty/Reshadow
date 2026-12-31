@@ -427,14 +427,16 @@ public sealed class CombatResolver
     public int ApplyDamage(RuntimeEntity target, int amount, int sourcePlayerId,
                            CardVm vm = null,
                            DamageSourceMask source = DamageSourceMask.Ability,
-                           RuntimeEntity sourceEntity = null)
-        => ApplyDamage(target, amount, sourcePlayerId, vm, source, sourceEntity, out _);
+                           RuntimeEntity sourceEntity = null,
+                           bool knockedBackBySuperEvolve = false)
+        => ApplyDamage(target, amount, sourcePlayerId, vm, source, sourceEntity, out _, knockedBackBySuperEvolve);
 
     public int ApplyDamage(RuntimeEntity target, int amount, int sourcePlayerId,
                            CardVm vm,
                            DamageSourceMask source,
                            RuntimeEntity sourceEntity,
-                           out bool blockedByBarrier)
+                           out bool blockedByBarrier,
+                           bool knockedBackBySuperEvolve = false)
     {
         blockedByBarrier = false;
         bool resolveZero = _state.Rules.ResolveZeroDamageEvents;
@@ -568,6 +570,7 @@ public sealed class CombatResolver
             Amount = amount,
             SecondaryAmount = preCapAmount,
             VisualAbilityDamage = source == DamageSourceMask.None ? null : (source & DamageSourceMask.Combat) == 0,
+            KnockedBackBySuperEvolve = knockedBackBySuperEvolve,
         });
         return amount;
     }

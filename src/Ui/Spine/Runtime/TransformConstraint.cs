@@ -89,7 +89,8 @@ namespace Spine {
 		}
 
 		public void Update (Physics physics) {
-			if (mixRotate == 0 && mixX == 0 && mixY == 0 && mixScaleX == 0 && mixScaleY == 0 && mixShearY == 0) return;
+			if (mixRotate == 0 && mixX == 0 && mixY == 0 && mixScaleX == 0 && mixScaleY == 0 && mixShearY == 0
+				&& !(data.local && target.skeleton.data.Legacy38RawBoneUpdates)) return;
 			if (data.local) {
 				if (data.relative)
 					ApplyRelativeLocal();
@@ -101,6 +102,11 @@ namespace Spine {
 				else
 					ApplyAbsoluteWorld();
 			}
+		}
+
+		// 3.8 ignores negative scale mixes on world constraints (e.g. floating rocks).
+		bool MixWorldScale (float amount) {
+			return target.skeleton.data.Legacy38RawBoneUpdates ? amount > 0 : amount != 0;
 		}
 
 		void ApplyAbsoluteWorld () {
@@ -139,13 +145,13 @@ namespace Spine {
 					bone.worldY += (ty - bone.worldY) * mixY;
 				}
 
-				if (mixScaleX != 0) {
+				if (MixWorldScale(mixScaleX)) {
 					float s = (float)Math.Sqrt(bone.a * bone.a + bone.c * bone.c);
 					if (s != 0) s = (s + ((float)Math.Sqrt(ta * ta + tc * tc) - s + data.offsetScaleX) * mixScaleX) / s;
 					bone.a *= s;
 					bone.c *= s;
 				}
-				if (mixScaleY != 0) {
+				if (MixWorldScale(mixScaleY)) {
 					float s = (float)Math.Sqrt(bone.b * bone.b + bone.d * bone.d);
 					if (s != 0) s = (s + ((float)Math.Sqrt(tb * tb + td * td) - s + data.offsetScaleY) * mixScaleY) / s;
 					bone.b *= s;
@@ -206,12 +212,12 @@ namespace Spine {
 					bone.worldY += ty * mixY;
 				}
 
-				if (mixScaleX != 0) {
+				if (MixWorldScale(mixScaleX)) {
 					float s = ((float)Math.Sqrt(ta * ta + tc * tc) - 1 + data.offsetScaleX) * mixScaleX + 1;
 					bone.a *= s;
 					bone.c *= s;
 				}
-				if (mixScaleY != 0) {
+				if (MixWorldScale(mixScaleY)) {
 					float s = ((float)Math.Sqrt(tb * tb + td * td) - 1 + data.offsetScaleY) * mixScaleY + 1;
 					bone.b *= s;
 					bone.d *= s;
@@ -234,6 +240,13 @@ namespace Spine {
 			}
 		}
 
+		// 3.8 chooses the shortest signed arc before weighting a local
+		// rotation or shear. The exact half-turn convention matters.
+		float LocalAngleDelta (float delta) {
+			if (!target.skeleton.data.Legacy38RawBoneUpdates) return delta;
+			return delta - (16384 - (int)(16384.499999999996 - (double)(delta / 360f))) * 360;
+		}
+
 		void ApplyAbsoluteLocal () {
 			float mixRotate = this.mixRotate, mixX = this.mixX, mixY = this.mixY, mixScaleX = this.mixScaleX,
 			mixScaleY = this.mixScaleY, mixShearY = this.mixShearY;
@@ -245,7 +258,7 @@ namespace Spine {
 				Bone bone = bones[i];
 
 				float rotation = bone.arotation;
-				if (mixRotate != 0) rotation += (target.arotation - rotation + data.offsetRotation) * mixRotate;
+				if (mixRotate != 0) rotation += LocalAngleDelta(target.arotation - rotation + data.offsetRotation) * mixRotate;
 
 				float x = bone.ax, y = bone.ay;
 				x += (target.ax - x + data.offsetX) * mixX;
@@ -258,7 +271,7 @@ namespace Spine {
 					scaleY = (scaleY + (target.ascaleY - scaleY + data.offsetScaleY) * mixScaleY) / scaleY;
 
 				float shearY = bone.ashearY;
-				if (mixShearY != 0) shearY += (target.ashearY - shearY + data.offsetShearY) * mixShearY;
+				if (mixShearY != 0) shearY += LocalAngleDelta(target.ashearY - shearY + data.offsetShearY) * mixShearY;
 
 				bone.UpdateWorldTransform(x, y, rotation, scaleX, scaleY, bone.ashearX, shearY);
 			}

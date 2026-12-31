@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Threading.Tasks;
 using Godot;
 using ShadowverseFan.Ui.Spine;
 
@@ -86,7 +88,133 @@ public static class LeaderPortraitRegistry
     private static readonly Dictionary<string, LeaderCharacterDef> _byId = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, Texture2D> _staticCache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, Texture2D> _thumbCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, Texture2D> _previewCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, byte> _thumbInFlight = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentQueue<(string id, Image img)> _readyThumbImages = new();
+    private static volatile bool _prewarmStarted;
     private static bool _initialized;
+
+    /// <summary>在主菜单后台线程预热全部外置主战目录与 Spine 参数表，消除首次打开选人/进对局卡顿。</summary>
+    public static void PrewarmCatalogsAsync()
+    {
+        if (_prewarmStarted) return;
+        _prewarmStarted = true;
+        Task.Run(() =>
+        {
+            try
+            {
+                EnsureLoaded();
+                _ = SpineParamCatalog.LoadedCount;
+                _ = Gen2NativePrefabCatalog.LoadedCount;
+            }
+            catch { }
+        });
+    }
+
+    /// <summary>后台预热指定主战者的 Spine 图集解码，降低进入对局时的首帧卡顿。</summary>
+    public static void PrewarmLeaderAssetsAsync(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return;
+        var def = Find(id);
+        if (def == null || !def.HasSpineModel) return;
+        SpineAssetCache.PrewarmAtlasAsync(def.SpineAtlasPath);
+        if (!string.IsNullOrWhiteSpace(def.SpineBgAtlasPath))
+            SpineAssetCache.PrewarmAtlasAsync(def.SpineBgAtlasPath);
+    }
+
+    public static bool TryGetCachedThumb(string id, out Texture2D tex)
+    {
+        tex = null;
+        if (string.IsNullOrWhiteSpace(id)) return false;
+        lock (SyncLock)
+            return _thumbCache.TryGetValue(id.Trim(), out tex);
+    }
+
+    /// <summary>在后台线程解码并缩放缩略图（最大 220px），彻底消除选人界面主线程 PNG 解码卡顿。</summary>
+    public static void RequestThumbAsync(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return;
+        string norm = id.Trim();
+        lock (SyncLock)
+        {
+            if (_thumbCache.ContainsKey(norm)) return;
+        }
+        if (!_thumbInFlight.TryAdd(norm, 1)) return;
+
+        Task.Run(() =>
+        {
+            Image img = null;
+            try
+            {
+                string path = ResolveThumbPath(norm);
+                if (!string.IsNullOrEmpty(path) && File.Exists(path))
+                {
+                    var bytes = File.ReadAllBytes(path);
+                    var decoded = new Image();
+                    if (decoded.LoadPngFromBuffer(bytes) == Error.Ok)
+                    {
+                        const int MaxGridThumb = 220;
+                        int w = decoded.GetWidth();
+                        int h = decoded.GetHeight();
+                        if (w > MaxGridThumb || h > MaxGridThumb)
+                        {
+                            float k = (float)MaxGridThumb / Math.Max(w, h);
+                            decoded.Resize(Math.Max(16, (int)MathF.Round(w * k)),
+                                Math.Max(16, (int)MathF.Round(h * k)),
+                                Image.Interpolation.Bilinear);
+                        }
+                        img = decoded;
+                    }
+                    else
+                    {
+                        decoded.Dispose();
+                    }
+                }
+            }
+            catch { img?.Dispose(); img = null; }
+            _readyThumbImages.Enqueue((norm, img));
+        });
+    }
+
+    /// <summary>主线程每帧轻量上传少量已解码缩略图到 GPU 纹理缓存。</summary>
+    public static void PumpReadyThumbs(int maxPerFrame, Action<string, Texture2D> onUploaded)
+    {
+        int budget = maxPerFrame;
+        while (budget-- > 0 && _readyThumbImages.TryDequeue(out var item))
+        {
+            _thumbInFlight.TryRemove(item.id, out _);
+            Texture2D tex = null;
+            try
+            {
+                if (item.img != null)
+                {
+                    tex = ImageTexture.CreateFromImage(item.img);
+                    item.img.Dispose();
+                }
+            }
+            catch { item.img?.Dispose(); }
+
+            lock (SyncLock)
+                _thumbCache[item.id] = tex;
+            onUploaded?.Invoke(item.id, tex);
+        }
+    }
+
+    /// <summary>选人界面右侧高清大图预览（单张按需加载并缓存）。</summary>
+    public static Texture2D GetLeaderPreviewThumb(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return null;
+        string norm = id.Trim();
+        lock (SyncLock)
+        {
+            if (_previewCache.TryGetValue(norm, out var cached)) return cached;
+        }
+        string path = ResolveThumbPath(norm);
+        Texture2D tex = !string.IsNullOrEmpty(path) ? LoadTextureFromDisk(path) : null;
+        lock (SyncLock)
+            _previewCache[norm] = tex;
+        return tex;
+    }
 
     public static string ThumbsDirectory => Path.Combine(ContentPaths.Root ?? "", "leaders", "thumbs");
 
@@ -103,13 +231,24 @@ public static class LeaderPortraitRegistry
     public static string ResolveThumbPath(string id)
     {
         if (string.IsNullOrWhiteSpace(id)) return "";
+        // 1) 若角色自身文件夹内自带 thumb.png / portrait.png，优先使用（一角色一目录自包含）
+        var def = Find(id);
+        if (def != null && !string.IsNullOrWhiteSpace(def.Live2DModelPath))
+        {
+            string dir = Path.GetDirectoryName(def.Live2DModelPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                string ownThumb = Path.Combine(dir, "thumb.png");
+                if (File.Exists(ownThumb)) return ownThumb;
+            }
+        }
+        // 2) 回退共享缩略图缓存 leaders/thumbs/<safe_id>.png
         string file = ThumbFileNameOf(id);
         if (!string.IsNullOrEmpty(file))
         {
             string p = Path.Combine(ThumbsDirectory, file);
             if (File.Exists(p)) return p;
         }
-        var def = Find(id);
         if (def != null && !string.IsNullOrWhiteSpace(def.StaticPortraitPath) && File.Exists(def.StaticPortraitPath))
             return def.StaticPortraitPath;
         return "";
@@ -180,6 +319,9 @@ public static class LeaderPortraitRegistry
             _byId.Clear();
             _staticCache.Clear();
             _thumbCache.Clear();
+            _previewCache.Clear();
+            _thumbInFlight.Clear();
+            while (_readyThumbImages.TryDequeue(out var stale)) stale.img?.Dispose();
         }
         EnsureLoaded();
     }
@@ -242,10 +384,12 @@ public static class LeaderPortraitRegistry
         var portraitFiles = DiscoverPortraitFiles(root, out var portraitNames);
         var evolveVideos = DiscoverEvolveVideos(root);
 
-        // 1) 扫描外置 Live2D 主战目录：leaders/live2d/<id>/*.model3.json（兼容旧 assets/live2d/models/<id>/）
+        // 1) 扫描外置 Live2D 主战目录（支持一角色一目录自包含）：
+        //    leaders/live2d/<id>/、leaders/custom/<id>/（兼容旧 assets/live2d/models/<id>/）
         var live2dDirs = new[]
         {
             Path.Combine(root, "leaders", "live2d"),
+            Path.Combine(root, "leaders", "custom"),
             Path.Combine(root, "assets", "live2d", "models"),
         };
 
@@ -265,14 +409,16 @@ public static class LeaderPortraitRegistry
                 var meta = ReadLive2DMeta(Path.Combine(sub, "leader.json"), folderId);
                 if (!seenOriginalIds.Add(meta.id)) continue;
 
-                portraitFiles.TryGetValue(meta.id, out var staticPng);
+                // 静态立绘：优先读角色自身目录（portrait.png / thumb.png / <id>.png），再回退 leaders/portraits/
+                string staticPng = FindSelfContainedPortrait(sub, meta.id);
                 if (string.IsNullOrEmpty(staticPng))
-                {
-                    staticPng = Directory.GetFiles(sub, "*.png")
-                        .FirstOrDefault(p => !p.EndsWith("texture_00.png", StringComparison.OrdinalIgnoreCase)) ?? "";
-                }
+                    portraitFiles.TryGetValue(meta.id, out staticPng);
 
-                evolveVideos.TryGetValue(meta.id, out var l2dEvoVid);
+                // 进化视频：优先读角色自身目录（evolve.ogv / <id>_evolve.ogv），再回退 leaders/videos/
+                string l2dEvoVid = FindSelfContainedEvolveVideo(sub, meta.id);
+                if (string.IsNullOrEmpty(l2dEvoVid))
+                    evolveVideos.TryGetValue(meta.id, out l2dEvoVid);
+
                 var def = new LeaderCharacterDef
                 {
                     Id = meta.id,
@@ -293,27 +439,9 @@ public static class LeaderPortraitRegistry
             }
         }
 
-        // 2) 扫描外置静态立绘主战：leaders/portraits/*.png
-        foreach (var kv in portraitFiles.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
-        {
-            if (!seenOriginalIds.Add(kv.Key)) continue;
-            string zhName = portraitNames.TryGetValue(kv.Key, out var nm) && !string.IsNullOrWhiteSpace(nm)
-                ? nm
-                : Capitalize(kv.Key);
-            evolveVideos.TryGetValue(kv.Key, out var staticEvoVid);
-            var def = new LeaderCharacterDef
-            {
-                Id = kv.Key,
-                DisplayNameZh = zhName,
-                DisplayNameEn = Capitalize(kv.Key),
-                ClassHintZh = "静态立绘",
-                StaticPortraitPath = kv.Value,
-                EvolveVideoPath = staticEvoVid ?? "",
-            };
-            RegisterDefLocked(def, isOriginal: true);
-        }
+        // 注：不再注册仅有单张静态 PNG 而无 Live2D/Spine 活模型的副本主战（仅保留真实可动模型）。
 
-        // 3) 扫描外置 Spine 主战（二代 4.2 + 一代 3.8.97）
+        // 2) 扫描外置 Spine 主战（二代 4.2 + 一代 3.8.97）
         foreach (var sp in SpineLeaderCatalog.All)
         {
             if (_byId.ContainsKey(sp.Id)) continue;
@@ -408,12 +536,38 @@ public static class LeaderPortraitRegistry
         return files;
     }
 
+    private static string FindSelfContainedPortrait(string dir, string id)
+    {
+        string[] preferred = { "portrait.png", $"{id}_clean.png", $"{id}.png", "thumb.png" };
+        foreach (var name in preferred)
+        {
+            string p = Path.Combine(dir, name);
+            if (File.Exists(p)) return p;
+        }
+        return Directory.GetFiles(dir, "*.png")
+            .FirstOrDefault(p =>
+            {
+                string fn = Path.GetFileName(p);
+                return !fn.StartsWith("texture_", StringComparison.OrdinalIgnoreCase)
+                    && !fn.Contains("wallpaper", StringComparison.OrdinalIgnoreCase);
+            }) ?? "";
+    }
+
+    private static string FindSelfContainedEvolveVideo(string dir, string id)
+    {
+        string[] preferred = { "evolve.ogv", $"{id}_evolve.ogv" };
+        foreach (var name in preferred)
+        {
+            string p = Path.Combine(dir, name);
+            if (File.Exists(p)) return p;
+        }
+        return Directory.GetFiles(dir, "*evolve*.ogv").FirstOrDefault() ?? "";
+    }
+
     private static Dictionary<string, string> DiscoverEvolveVideos(string root)
     {
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         string videoDir = Path.Combine(root, "leaders", "videos");
-        try { Directory.CreateDirectory(videoDir); } catch { }
-
         if (!Directory.Exists(videoDir)) return map;
         try
         {

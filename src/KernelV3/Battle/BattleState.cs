@@ -2714,7 +2714,8 @@ public sealed partial class BattleState : IVmWorld
         if (CurrentCombat != null)
         {
             CurrentCombat.ApplyDamage(foeLeader, dmg, attacker.PlayerId, null,
-                                      Ast.DamageSourceMask.Ability, attacker);
+                                      Ast.DamageSourceMask.Ability, attacker,
+                                      knockedBackBySuperEvolve: true);
         }
         else
         {

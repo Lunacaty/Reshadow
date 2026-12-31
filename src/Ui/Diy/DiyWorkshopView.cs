@@ -515,14 +515,9 @@ public partial class DiyWorkshopView : Control
         pane.AddChild(tabs);
 
         AddEndpointTab(tabs, "① 表单向导端", DiyEndpointKind.Form);
-        AddEndpointTab(tabs, "② Scratch 积木", DiyEndpointKind.Block);
-        // ③ 端在 204/206 号文档落地后换成了 PyAST DSL（规范 AST 语法），
-        // 与卡包 source_format: "py_ast" 共用同一份打印器与解析器。
-        AddEndpointTab(tabs, "③ AST 规范语法", DiyEndpointKind.Script);
-        AddEndpointTab(tabs, "④ 官方英文", DiyEndpointKind.EnglishCnl);
-        // ⑤ AAD（AI 辅助 DIY）—— 185 号文档 专题二。
-        // 不是「第四种表达」，而是「让模型帮你写 ③ 端代码」，
-        // 生成结果仍走 CompileFromCanonicalAst / CompileFromScript 回填。
+        // ② AST 规范语法（PyAST DSL），与卡包 source_format: "py_ast" 共用同一份打印器与解析器。
+        // 积木端与自然语言端已下线，仅保留表单端、AST 端与 AI 辅助（生成 AST）。
+        AddEndpointTab(tabs, "② AST 规范语法", DiyEndpointKind.Script);
         AddEndpointTab(tabs, "🤖 AI 辅助 (AAD)", DiyEndpointKind.AiAssistant);
 
         // 不再给 _endpointHost 套外层 ScrollContainer：
@@ -555,12 +550,12 @@ public partial class DiyWorkshopView : Control
         row.AddThemeConstantOverride("separation", 12);
         bar.AddChild(row);
 
-        var compileBtn = new Button { Text = "🔄 立即编译并同步四端" };
+        var compileBtn = new Button { Text = "🔄 立即编译并同步" };
         SvWbTheme.StyleButton(compileBtn, isPrimary: true);
         compileBtn.Pressed += OnCompileCurrent;
         row.AddChild(compileBtn);
 
-        var isoBtn = new Button { Text = "🧪 四端同构自检" };
+        var isoBtn = new Button { Text = "🧪 AST 往返自检" };
         SvWbTheme.StyleButton(isoBtn, customAccent: SvWbTheme.AccentPurple);
         isoBtn.Pressed += OnVerify;
         row.AddChild(isoBtn);
@@ -875,13 +870,15 @@ public partial class DiyWorkshopView : Control
         _blockEditor = null;
         _aadPanel = null;
 
+        if (_active is DiyEndpointKind.Block or DiyEndpointKind.EnglishCnl)
+            _active = DiyEndpointKind.Script;
+
         switch (_active)
         {
             case DiyEndpointKind.Script: BuildScriptEndpoint(); break;
             case DiyEndpointKind.Form: BuildFormEndpoint(); break;
             case DiyEndpointKind.AiAssistant: BuildAadEndpoint(); break;
-            case DiyEndpointKind.Block: BuildBlockEndpoint(); break;
-            case DiyEndpointKind.EnglishCnl: BuildEnglishEndpoint(); break;
+            default: BuildScriptEndpoint(); break;
         }
     }
 
@@ -1034,7 +1031,7 @@ public partial class DiyWorkshopView : Control
             var wl = new Label
             {
                 Text = "⚠ 本卡有超出表单表达能力的效果（下列基础属性仍可改，" +
-                       "但效果只能在脚本端/积木端编辑）：\n" + _ctrl.FormReadOnlyReason,
+                       "但效果只能在 AST 规范语法端编辑）：\n" + _ctrl.FormReadOnlyReason,
                 AutowrapMode = TextServer.AutowrapMode.WordSmart,
             };
             wl.AddThemeFontSizeOverride("font_size", 12);
@@ -1379,7 +1376,7 @@ public partial class DiyWorkshopView : Control
         bool ok = _ctrl.VerifyRoundTripIsomorphism(out string diff);
         if (ok)
         {
-            _statusLabel.Text = "✔ 四端同构校验 PASS";
+            _statusLabel.Text = "✔ AST 往返校验 PASS";
             _statusLabel.AddThemeColorOverride("font_color", SvWbTheme.StatusValid);
         }
         else

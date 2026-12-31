@@ -17,6 +17,7 @@ public partial class MainMenuView : Control
     public event Action OnDiyWorkshop;
     public event Action OnPackManager;
     public event Action OnCardGallery;
+    public event Action OnSettings;
     public event Action OnQuit;
 
     /// <summary>启动参数 --join-local=&lt;卡池&gt;：第二实例自动以 127.0.0.1 进入加入态。</summary>
@@ -51,14 +52,8 @@ public partial class MainMenuView : Control
 
     private readonly Control _nav = new() { MouseFilter = MouseFilterEnum.Ignore };
     private readonly MenuMotes _motes = new();
-    private readonly HBoxContainer _gallery = new() { MouseFilter = MouseFilterEnum.Ignore };
-    private static readonly string[] Titles = ["发条工坊", "飞行信使", "日曜之城", "魔导夜车", "风铃神社", "潮汐观测站", "织星工坊"];
-    private static readonly Vector2[] Focus = [new(.56f,.23f), new(.49f,.25f), new(.4f,.29f), new(.72f,.34f), new(.69f,.34f), new(.70f,.38f), new(.69f,.35f)];
-    private const float GalleryStep = 36;
-    private static float GalleryWidth => (Titles.Length + 1) * GalleryStep;
-    private const float HoldTime = 14f, FadeTime = 1.4f;
-    private static bool _paused;
-    private static int _remembered;
+    private static readonly Vector2 WallpaperFocus = new(.5f, .5f);
+    private const float HoldTime = 8.0f, FadeTime = 1.2f;
     private int _current, _next;
     private float _age, _fade;
     private float _scale;
@@ -104,12 +99,18 @@ public partial class MainMenuView : Control
         StopVideo(slot);
         slot.Scene = scene;
         var path = SunCourt.MenuVideoPath(scene);
-        // Imported VideoStreamTheora resources reside in the PCK. The original
-        // silent-compatible still is always available even if a resource is absent.
-        if (!ResourceLoader.Exists(path)) return;
         try
         {
-            var stream = ResourceLoader.Load<VideoStream>(path);
+            VideoStream stream = null;
+            if (!path.StartsWith("res://", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!System.IO.File.Exists(path)) return;
+                stream = new VideoStreamTheora { File = path };
+            }
+            else if (ResourceLoader.Exists(path))
+            {
+                stream = ResourceLoader.Load<VideoStream>(path);
+            }
             if (stream == null) return;
             slot.Player.Stream = stream;
             slot.Player.Play();
@@ -137,15 +138,23 @@ public partial class MainMenuView : Control
         => slot?.Scene == scene && slot.Frame != null ? slot.Frame : SunCourt.MenuPainting(scene);
 
 
+    private static int PickRandomNext(int exclude)
+    {
+        int n = SunCourt.MenuSceneCount;
+        if (n <= 1) return 0;
+        if (exclude < 0 || exclude >= n) return Random.Shared.Next(n);
+        int pick = Random.Shared.Next(n - 1);
+        return pick >= exclude ? pick + 1 : pick;
+    }
+
     private void BuildMenu()
     {
         TextureFilter = TextureFilterEnum.LinearWithMipmaps;
-        _current = _next = _motes.Scene = _remembered;
+        _current = _next = _motes.Scene = PickRandomNext(-1);
         _videoCurrent = NewVideoSlot();
         _videoNext = NewVideoSlot();
         StartVideo(_videoCurrent, _current);
         AddChild(_motes);
-        BuildGallery();
         AddChild(_nav);
         _nav.Size = new Vector2(476, 720);
 
@@ -169,61 +178,19 @@ public partial class MainMenuView : Control
         Entry(MenuSymbol.Director, "导演编排", 244, 487, 170, 46, () => OnDirectorStudio?.Invoke());
         Entry(MenuSymbol.Quill, "造卡工坊", 62, 538, 170, 46, () => OnDiyWorkshop?.Invoke());
         Entry(MenuSymbol.Pack, "卡包管理", 244, 538, 170, 46, () => OnPackManager?.Invoke());
-        Entry(MenuSymbol.Exit, "退出游戏", 4, 645, 136, 44, () => OnQuit?.Invoke());
+        Entry(MenuSymbol.Exit, "退出游戏", 4, 645, 130, 44, () => OnQuit?.Invoke());
+        Entry(MenuSymbol.Settings, "游戏设置", 140, 645, 130, 44, () => OnSettings?.Invoke());
         _nav.Modulate = new Color(1, 1, 1, 0);
         CreateTween().TweenProperty(_nav, "modulate:a", 1f, .32).SetTrans(Tween.TransitionType.Sine);
     }
 
-    private void BuildGallery()
-    {
-        AddChild(_gallery);
-        _gallery.AddThemeConstantOverride("separation", 0);
-        for (int i = 0; i <= Titles.Length; i++)
-        {
-            int id = i;
-            bool pause = id == Titles.Length;
-            string title = pause ? "暂停或继续轮换" : Titles[id];
-            var button = new Button
-            {
-                Flat = true, CustomMinimumSize = new Vector2(GalleryStep, 40),
-                AccessibilityName = title, TooltipText = title,
-                MouseDefaultCursorShape = CursorShape.PointingHand
-            };
-            foreach (var state in new[] { "normal", "hover", "pressed", "focus" })
-                button.AddThemeStyleboxOverride(state, new StyleBoxEmpty());
-            button.Pressed += () => {
-                if (!pause) { SelectScene(id); return; }
-                _paused = !_paused;
-                button.QueueRedraw();
-            };
-            button.Draw += () =>
-            {
-                var c = button.Size * .5f;
-                var gold = button.IsHovered() || button.HasFocus() ? Colors.White : SunCourt.Light;
-                if (!pause)
-                {
-                    bool on = _next == id;
-                    SunCourt.Gem(button, c, on ? 8 : 4, on ? 8 : 4, on ? SunCourt.Gold : SunCourt.Ink);
-                    if (on || button.IsHovered() || button.HasFocus()) SunCourt.Star(button, c, 5, gold);
-                }
-                else if (_paused)
-                    button.DrawColoredPolygon([c + new Vector2(-4,-7), c + new Vector2(7,0), c + new Vector2(-4,7)], gold);
-                else
-                    foreach (int x in new[] { -3, 3 })
-                        button.DrawLine(c + new Vector2(x,-6), c + new Vector2(x,6), gold, 2.6f, true);
-            };
-            _gallery.AddChild(button);
-        }
-    }
-
     internal void SelectSceneForShot(int id)
     {
-        if ((uint)id >= (uint)Titles.Length) return;
+        if ((uint)id >= (uint)SunCourt.MenuSceneCount) return;
         _current = _next = id; _age = 0; _fade = 1;
         StopVideo(_videoNext);
         StartVideo(_videoCurrent, id);
         _motes.Blend(id, id, 1);
-        foreach (Control btn in _gallery.GetChildren()) btn.QueueRedraw();
         QueueRedraw();
     }
 
@@ -236,12 +203,11 @@ public partial class MainMenuView : Control
             _current = _next;
             PromoteVideo();
         }
-        _next = _remembered = id;
+        _next = id;
         if (_current == _next) StopVideo(_videoNext);
         else StartVideo(_videoNext, _next);
         _motes.Blend(_current, _next, 0);
         _fade = 0;
-        foreach (Control btn in _gallery.GetChildren()) btn.QueueRedraw();
         QueueRedraw();
     }
 
@@ -251,7 +217,8 @@ public partial class MainMenuView : Control
         if (PollVideo(_videoCurrent) | PollVideo(_videoNext)) QueueRedraw();
         if (_current == _next)
         {
-            if (!_paused && (_age += (float)delta) >= HoldTime) SelectScene((_current + 1) % Titles.Length);
+            if ((_age += (float)delta) >= HoldTime)
+                SelectScene(PickRandomNext(_current));
             return;
         }
         _fade = Mathf.Min(1, _fade + (float)delta / FadeTime);
@@ -270,17 +237,15 @@ public partial class MainMenuView : Control
         _origin = new Vector2(Size.X * .215f - 238 * _scale, (Size.Y - 720 * _scale) * .5f).Round();
         _nav.Scale = Vector2.One * _scale;
         _nav.Position = _origin;
-        _gallery.Scale = Vector2.One * _scale;
-        _gallery.Position = (Size - new Vector2(GalleryWidth + 34, 72) * _scale).Round();
         QueueRedraw();
     }
 
     public override void _Draw()
     {
         if (_scale <= 0) return;
-        SunCourt.Cover(this, SceneFrame(_videoCurrent, _current), Focus[_current]);
+        SunCourt.Cover(this, SceneFrame(_videoCurrent, _current), WallpaperFocus);
         if (_next != _current)
-            SunCourt.Cover(this, SceneFrame(_videoNext, _next), Focus[_next],
+            SunCourt.Cover(this, SceneFrame(_videoNext, _next), WallpaperFocus,
                 new Color(Colors.White, Mathf.SmoothStep(0, 1, _fade)));
         float x = _origin.X + 280 * _scale;
         var veil = new Color("21100DE0");
@@ -289,8 +254,6 @@ public partial class MainMenuView : Control
         SunCourt.Fade(this, new Rect2(0, Size.Y - 112 * _scale, Size.X, 112 * _scale),
             SunCourt.Clear, new Color("170906A0"));
 
-        SunCourt.Plaque(this, new Rect2(_gallery.Position - new Vector2(6, 0) * _scale,
-            new Vector2(GalleryWidth + 12, 40) * _scale), new Color("271510B8"), new Color("E0BD7FAD"), 12 * _scale);
         DrawSetTransform(_origin, 0, Vector2.One * _scale);
         Vector2 sun = new(238, 61);
         for (int i = 0; i < 24; ++i)
@@ -315,7 +278,7 @@ public partial class MainMenuView : Control
 
         int cards = _store?.Catalog?.AllCards?.Count ?? 0;
         int decks = _store?.SavedDecks?.Count ?? 0;
-        SunCourt.Center(this, ThemeDB.FallbackFont, $"{cards} 张卡  ·  {decks} 副牌组", new(332, 667),
+        SunCourt.Center(this, ThemeDB.FallbackFont, $"{cards} 张卡  ·  {decks} 副牌组", new(382, 667),
             14, new Color("DBC3A2"), 2);
     }
 
@@ -326,18 +289,6 @@ public partial class MainMenuView : Control
         async System.Threading.Tasks.Task Frames(int n)
         {
             for (int i=0;i<n;i++) await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
-        }
-        async System.Threading.Tasks.Task Click(int index)
-        {
-            var button = (Control)_gallery.GetChild(index);
-            var ptr = GetViewport().GetFinalTransform() * button.GetGlobalRect().GetCenter();
-            Input.ParseInputEvent(new InputEventMouseMotion { Position=ptr, GlobalPosition=ptr });
-            Input.ParseInputEvent(new InputEventMouseButton { Position=ptr, GlobalPosition=ptr,
-                ButtonIndex=MouseButton.Left, Pressed=true, ButtonMask=MouseButtonMask.Left });
-            Input.FlushBufferedEvents(); await Frames(1);
-            Input.ParseInputEvent(new InputEventMouseButton { Position=ptr, GlobalPosition=ptr,
-                ButtonIndex=MouseButton.Left, Pressed=false });
-            Input.FlushBufferedEvents(); await Frames(4);
         }
         string TextureHash()
         {
@@ -385,38 +336,19 @@ public partial class MainMenuView : Control
         }
         try
         {
-            await CheckMotion(0);
-            double previous = _videoCurrent.Player.StreamPosition;
-            bool wrap = false;
-            for (int n=0;n<720 && _current==0;n++)
+            int first = _current;
+            await CheckMotion(first);
+            for (int n=0;n<640 && (_current==first && _next==first);n++) await Frames(1);
+            int second = _next;
+            Check(second != first, "automatic random transition did not pick another scene");
+            await WaitForScene(second);
+            GD.Print($"[menu-video] automatic random transition {first+1} -> {second+1}");
+            for (int i=0;i<SunCourt.MenuSceneCount;i++)
             {
-                await Frames(1);
-                double now = _videoCurrent.Player.StreamPosition;
-                if (previous > 6.5 && now < 1.0)
-                {
-                    Check(_videoCurrent.Ready && _videoCurrent.Player.IsPlaying(), "loop fell back or stopped");
-                    GD.Print($"[menu-video] loop scene=1 {previous:F3}->{now:F3}");
-                    Snapshot("scene1-loop");
-                    wrap=true; break;
-                }
-                previous=now;
-            }
-            Check(wrap,"scene 1 did not loop");
-            for (int n=0;n<640 && (_current!=1 || _next!=1);n++) await Frames(1);
-            await WaitForScene(1);
-            GD.Print("[menu-video] normal automatic carousel advanced to scene 2");
-            await Click(Titles.Length);
-            Check(_paused,"carousel pause click failed");
-            await CheckMotion(1);
-            for (int i=2;i<Titles.Length;i++)
-            {
-                await Click(i);
+                SelectScene(i);
                 await CheckMotion(i);
             }
-            await Click(Titles.Length);
-            Check(!_paused,"carousel resume click failed");
-            GD.Print("[menu-video] PASS all seven decoded, actual carousel clicks, automatic transition and in-place loop");
-            // The fallback branch is verified without modifying any bundled resource.
+            GD.Print("[menu-video] PASS all 8 leader wallpapers decoded and random 8s transition verified");
             StopVideo(_videoCurrent);
             Check(ReferenceEquals(SceneFrame(_videoCurrent,_current),SunCourt.MenuPainting(_current)), "static fallback missing");
             QueueRedraw(); await Frames(3); Snapshot("fallback");

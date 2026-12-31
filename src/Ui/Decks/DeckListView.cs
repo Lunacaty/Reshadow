@@ -5,6 +5,7 @@ using Godot;
 using ShadowverseFan.KernelV3.Ast;
 using ShadowverseFan.KernelV3.Packs;
 using ShadowverseFan.Ui.Bridge;
+using ShadowverseFan.Ui.Live2D;
 using ShadowverseFan.Ui.Theme;
 
 namespace ShadowverseFan.Ui.Decks;
@@ -262,7 +263,7 @@ public partial class DeckListView : Control
     /// <summary>第一格：新建牌组引导卡。</summary>
     private Control BuildNewDeckTile()
     {
-        var box = new PanelContainer { CustomMinimumSize = new Vector2(280, 180) };
+        var box = new PanelContainer { CustomMinimumSize = new Vector2(280, 212) };
         box.AddThemeStyleboxOverride("panel", SvWbTheme.MakePanelBox(
             new Color(0.02f, 0.08f, 0.12f, 0.9f), SvWbTheme.AccentCyan, 12, 2, 8));
         box.MouseDefaultCursorShape = CursorShape.PointingHand;
@@ -307,7 +308,7 @@ public partial class DeckListView : Control
         int total = deck.Cards.Sum(c => c.count);
 
         Color clanCol = SvWbTheme.ClanColor(deck.LeaderClan);
-        var box = new PanelContainer { CustomMinimumSize = new Vector2(280, 180) };
+        var box = new PanelContainer { CustomMinimumSize = new Vector2(280, 212) };
         box.AddThemeStyleboxOverride("panel", SvWbTheme.MakePanelBox(
             SvWbTheme.BgPanel, SvWbTheme.BorderSubtle, 12, 1, 6));
 
@@ -406,6 +407,27 @@ public partial class DeckListView : Control
         var spacer = new Control { SizeFlagsVertical = SizeFlags.ExpandFill };
         outer.AddChild(spacer);
 
+        // 默认主战选择入口：与职业解耦，任选 Live2D / 二代 Spine / 一代 Spine 或默认职业纹章，
+        // 选中后即时落盘，使用该牌组开局时自动生效。
+        bool hasLeader = !string.IsNullOrWhiteSpace(deck.LeaderCharacterId);
+        string leaderName = hasLeader
+            ? LeaderPortraitRegistry.DisplayNameOf(deck.LeaderCharacterId)
+            : "默认职业纹章";
+        var leaderBtn = new Button
+        {
+            Text = $"★ 默认主战：{leaderName}",
+            Alignment = HorizontalAlignment.Left,
+            ClipText = true,
+            CustomMinimumSize = new Vector2(0, 28),
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            TooltipText = "点击为该牌组选择默认主战角色（开局自动生效）",
+        };
+        leaderBtn.AddThemeFontSizeOverride("font_size", 12);
+        SvWbTheme.StyleButton(leaderBtn, isPrimary: false,
+            customAccent: hasLeader ? SvWbTheme.AccentGold : SvWbTheme.AccentCyan);
+        leaderBtn.Pressed += () => OpenDeckLeaderPicker(deck, leaderBtn);
+        outer.AddChild(leaderBtn);
+
         // 下部：状态徽章 + 操作按钮。
         //
         // 这一行原本是 HBox + 弹性垫片，6 个元素（状态/垫片/出战/编辑/复制/删除）
@@ -471,6 +493,28 @@ public partial class DeckListView : Control
         bottom.AddChild(delBtn);
 
         return box;
+    }
+
+    private void OpenDeckLeaderPicker(ConstructedDeck deck, Button leaderBtn)
+    {
+        if (deck == null) return;
+        var modal = new LeaderPickerModal();
+        modal.Setup(deck.LeaderCharacterId ?? "", $"选择默认主战（{deck.Name}）");
+        modal.OnConfirmed += chosenId =>
+        {
+            var updated = _store.SetDeckLeaderCharacter(deck, chosenId);
+            if (updated != null) _store.SaveDeck(updated);
+            LeaderPortraitRegistry.PrewarmLeaderAssetsAsync(chosenId);
+            if (leaderBtn != null && IsInstanceValid(leaderBtn))
+            {
+                bool hasL = !string.IsNullOrWhiteSpace(chosenId);
+                string nm = hasL ? LeaderPortraitRegistry.DisplayNameOf(chosenId) : "默认职业纹章";
+                leaderBtn.Text = $"★ 默认主战：{nm}";
+                SvWbTheme.StyleButton(leaderBtn, isPrimary: false,
+                    customAccent: hasL ? SvWbTheme.AccentGold : SvWbTheme.AccentCyan);
+            }
+        };
+        AddChild(modal);
     }
 
     public void OpenDeckOverviewForShot()
